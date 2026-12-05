@@ -11,7 +11,8 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         token,
         "codex-cli",
     );
-    if let Some(account) = string(&creds["tokens"]["account_id"]) {
+    let account = string(&creds["tokens"]["account_id"]);
+    if let Some(account) = account {
         req = req.set("ChatGPT-Account-Id", account);
     }
     let mut summary = TokenSummary::default();
@@ -28,11 +29,14 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         }
     }
     s.local_tokens = Some(summary);
-    match response(req.call()).and_then(|v| parse(&v, false, s)) {
+    match response(req.call()).and_then(|v| {
+        let monthly = account.and_then(|account| fetch_monthly(a, token, account));
+        parse(&v, false, monthly, s)
+    }) {
         Ok(()) => Ok(()),
         Err(error) => {
             if let Some(v) = fallback {
-                parse(&v, true, s)?;
+                parse(&v, true, None, s)?;
                 s.note = Some("Last recorded session limits".into());
                 Ok(())
             } else {
@@ -69,9 +73,14 @@ impl Session {
         }
     }
 }
-fn parse(data: &Value, stale: bool, s: &mut ProviderSnapshot) -> Result<()> {
+fn parse(
+    data: &Value,
+    stale: bool,
+    monthly: Option<UsageBar>,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
     let limits = if stale { data } else { &data["rate_limit"] };
-    let mut bars = vec![];
+    let mut bars: Vec<_> = monthly.into_iter().collect();
     for (live, local, default) in [
         ("primary_window", "primary", "5h Session"),
         ("secondary_window", "secondary", "7d Weekly"),
@@ -112,12 +121,6 @@ fn parse(data: &Value, stale: bool, s: &mut ProviderSnapshot) -> Result<()> {
         _ => None,
     }
     .map(str::to_owned);
-    let credits = &data["credits"];
-    if credits["has_credits"] == true {
-        s.badge = number(&credits["balance"])
-            .filter(|n| *n > 0.)
-            .map(|n| format!("${n:.2} credits"));
-    }
     s.status = if stale {
         ProviderStatus::Stale
     } else if reached {
@@ -127,6 +130,29 @@ fn parse(data: &Value, stale: bool, s: &mut ProviderSnapshot) -> Result<()> {
     };
     Ok(())
 }
+fn fetch_monthly(a: &Agent, token: &str, account: &str) -> Option<UsageBar> {
+    if !account
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let url = format!("https://chatgpt.com/backend-api/accounts/{account}/spend-controls/current-user/monthly-usage?supports_usage_limit_modes=true");
+    let req = auth(a.get(&url), token, "codex-cli").set("ChatGPT-Account-Id", account);
+    monthly_bar(&response(req.call()).ok()?)
+}
+
+fn monthly_bar(data: &Value) -> Option<UsageBar> {
+    if data["balance_unit"] != "credit" {
+        return None;
+    }
+    let limit = number(&data["effective_monthly_limit"]["limit"]).filter(|n| *n > 0.)?;
+    let used = number(&data["current_month_usage"]).filter(|n| *n >= 0.)?;
+    let mut monthly = bar("Monthly", used / limit * 100., None);
+    monthly.detail = Some(format!("{:.0}/{limit} credits", used.round()));
+    Some(monthly)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,13 +160,23 @@ mod tests {
     #[test]
     fn live_limits_and_credit_string() {
         let mut s = snapshot(ProviderId::Codex);
-        parse(&json!({"plan_type":"education","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":80,"reset_at":123},"secondary_window":{"used_percent":99}},"credits":{"has_credits":true,"balance":"79.4"}}),false,&mut s).unwrap();
+        parse(&json!({"plan_type":"education","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":80,"reset_at":123},"secondary_window":{"used_percent":99}},"credits":{"has_credits":true,"balance":"79.4"}}),false,None,&mut s).unwrap();
         assert_eq!(s.plan.as_deref(), Some("Edu"));
         assert_eq!(s.status, ProviderStatus::RateLimited);
-        assert_eq!(s.badge.as_deref(), Some("$79.40 credits"));
+        assert!(s.badge.is_none());
         assert_eq!(s.bars[0].resets_at.unwrap().timestamp(), 123);
         assert_eq!(s.bars[1].label, "7d Weekly");
     }
+    #[test]
+    fn shared_monthly_allowance() {
+        let mut data = json!({"balance_unit":"credit","effective_monthly_limit":{"limit":250,"limit_mode":"amount_credits"},"current_month_usage":170.603});
+        let monthly = monthly_bar(&data).unwrap();
+        assert!((monthly.used_percent - 68.2412).abs() < 0.0001);
+        assert_eq!(monthly.detail.as_deref(), Some("171/250 credits"));
+        data["effective_monthly_limit"] = Value::Null;
+        assert!(monthly_bar(&data).is_none());
+    }
+
     #[test]
     fn session_deltas_and_fallback() {
         let now = Utc::now();
@@ -160,7 +196,7 @@ mod tests {
             (15, 25, true)
         );
         let mut s = snapshot(ProviderId::Codex);
-        parse(&session.latest.unwrap(), true, &mut s).unwrap();
+        parse(&session.latest.unwrap(), true, None, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Stale);
         assert_eq!(s.bars[0].label, "1h Window");
         assert_eq!(s.bars[0].used_percent, 8.);

@@ -11,6 +11,7 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
 - **Single standalone `~1.6 MB` `.exe`** — Zero runtime dependencies, instant startup, **~4 MB private RAM** idle in tray (~14.5 MB while flyout is open; Direct2D target is released when hidden).
 - **Zero-config auto-detection** — Reads existing local credentials from your installed AI tools automatically.
+- **Smooth native animations** — Cards slide in, bars and numbers tween to fresh values, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
 - **Minimal monochrome UI** — Clean black-and-white design with a single Electric Sage accent, Dark & Light modes, `% Used` / `% Left` toggle, and Windows 11 native rounded corners.
 - **Strict local privacy** — Tokens are read on demand, kept strictly in memory, never logged, never persisted by Hoversage, and sent only to each provider's official usage endpoint.
 
@@ -19,8 +20,8 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 | Provider | What It Shows | Auto-Detected From |
 | :--- | :--- | :--- |
 | **Claude Code** | 5h session & 7d weekly quota, Opus/Sonnet/Extra usage, reset timers, today & 7d local tokens | `~/.claude/.credentials.json` + `~/.claude/projects/` |
-| **OpenAI Codex** | 5h & 7d rate limits, reset timers, credit balance, today & 7d local tokens (+ cached session fallback) | `~/.codex/auth.json` + `~/.codex/sessions/` |
-| **Google Antigravity** | Plan tier, grouped Claude & Gemini model quota pools, reset timers | Antigravity OAuth refresh config (`acp_token.json`) |
+| **OpenAI Codex** | Shared monthly credit allowance, 5h & 7d rate limits, reset timers, today & 7d local tokens (+ cached session fallback) | `~/.codex/auth.json` + `~/.codex/sessions/` |
+| **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app (local quota summary), else Antigravity OAuth refresh config (`acp_token.json`) |
 | **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
 | **Gemini CLI** | Cloud Code Assist quota pools (shown when an active token is present) | `~/.gemini/oauth_creds.json` |
 
@@ -31,6 +32,7 @@ Disconnected providers stay hidden by default so the popup never feels cluttered
 1. Download **`hoversage.exe`** from the [latest GitHub Release](https://github.com/sscoob/Hoversage/releases/latest).
 2. Double-click `hoversage.exe` — it appears immediately in your Windows system tray.
 3. Hover the tray icon for a quick usage glance, left-click to open the flyout, or right-click to refresh, enable **Start with Windows**, or quit.
+4. Drag the flyout by its header to put it anywhere; it remembers the spot. Double-click the header to snap it back to the tray.
 
 ### Optional CLI Flags
 

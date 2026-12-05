@@ -4,9 +4,29 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
+/// One animation frame of the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IconFrame {
+    /// Gauge fill in [0, 1].
+    pub fill: f32,
+    /// Peak used percent, picks the accent color.
+    pub peak: Option<f64>,
+    /// Spinner phase in [0, 1) while syncing.
+    pub spin: Option<f32>,
+    /// Hover glow in [0, 1].
+    pub glow: f32,
+}
+
+/// Gauge fill for a peak used percent (kept visible even when usage is tiny).
+pub fn fill_for(peak_used_percent: Option<f64>) -> f32 {
+    peak_used_percent
+        .map(|p| (p / 100.0).clamp(0.18, 1.0) as f32)
+        .unwrap_or(0.72)
+}
+
 /// Build a crisp anti-aliased 32x32 BGRA tray/window icon in memory:
 /// Minimalist dark badge with a clean monochrome ring and an electric sage gauge arc.
-pub fn create_tray_icon(peak_used_percent: Option<f64>) -> Option<HICON> {
+pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
     const SIZE: i32 = 32;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
 
@@ -14,15 +34,15 @@ pub fn create_tray_icon(peak_used_percent: Option<f64>) -> Option<HICON> {
     let cy = (SIZE as f32 - 1.0) * 0.5;
 
     // Accent color shifts gently if nearing quota limit
-    let (ar, ag, ab): (f32, f32, f32) = match peak_used_percent {
+    let (ar, ag, ab): (f32, f32, f32) = match frame.peak {
         Some(p) if p >= 95.0 => (239.0, 68.0, 68.0),   // Crimson
         Some(p) if p >= 80.0 => (245.0, 158.0, 11.0),  // Amber
         _ => (16.0, 232.0, 138.0),                     // Electric Sage
     };
-
-    let fill_frac = peak_used_percent
-        .map(|p| (p / 100.0).clamp(0.18, 1.0) as f32)
-        .unwrap_or(0.72);
+    let fill_frac = frame.fill.clamp(0.0, 1.0);
+    let glow = frame.glow.clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let dot_r = 3.1 + 1.2 * glow;
 
     // 4x4 supersampling for razor-sharp anti-aliased icon on HiDPI taskbars
     for y in 0..SIZE {
@@ -57,11 +77,11 @@ pub fn create_tray_icon(peak_used_percent: Option<f64>) -> Option<HICON> {
                         cb = 18.0;
                         ca = 1.0;
 
-                        // Subtle 1px light border
+                        // Subtle 1px light border (lights up in accent on hover)
                         if squircle_dist >= 4.4 {
-                            cr = 56.0;
-                            cg = 56.0;
-                            cb = 64.0;
+                            cr = lerp(56.0, ar, glow);
+                            cg = lerp(56.0, ag, glow);
+                            cb = lerp(64.0, ab, glow);
                         }
 
                         // Circular gauge track (radius 7.2..10.4)
@@ -72,16 +92,16 @@ pub fn create_tray_icon(peak_used_percent: Option<f64>) -> Option<HICON> {
                                 angle += std::f32::consts::TAU;
                             }
                             let frac = angle / std::f32::consts::TAU;
-                            if frac <= fill_frac {
-                                cr = ar;
-                                cg = ag;
-                                cb = ab;
-                            } else {
-                                cr = 58.0;
-                                cg = 58.0;
-                                cb = 66.0;
+                            // Track, then gauge fill, then a bright comet while syncing
+                            let mut k = if frac <= fill_frac { 1.0 } else { 0.0 };
+                            if let Some(phase) = frame.spin {
+                                let behind = (phase - frac).rem_euclid(1.0);
+                                k = k * 0.35 + (1.0 - behind / 0.3).max(0.0) * 0.65;
                             }
-                        } else if dist <= 3.1 {
+                            cr = lerp(58.0, ar, k);
+                            cg = lerp(58.0, ag, k);
+                            cb = lerp(66.0, ab, k);
+                        } else if dist <= dot_r {
                             // Crisp white center dot (sage eye)
                             cr = 248.0;
                             cg = 248.0;
@@ -153,5 +173,32 @@ pub fn create_tray_icon(peak_used_percent: Option<f64>) -> Option<HICON> {
         let _ = DeleteObject(color_bmp);
         let _ = DeleteObject(mask_bmp);
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+    #[test]
+    fn every_animation_frame_builds_an_icon() {
+        assert_eq!(fill_for(Some(5.0)), 0.18);
+        assert_eq!(fill_for(Some(50.0)), 0.5);
+        assert_eq!(fill_for(None), 0.72);
+        for spin in [None, Some(0.0), Some(0.5), Some(0.99)] {
+            for glow in [0.0, 1.0] {
+                let icon = create_tray_icon(IconFrame {
+                    fill: 0.4,
+                    peak: Some(90.0),
+                    spin,
+                    glow,
+                })
+                .expect("icon");
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
     }
 }

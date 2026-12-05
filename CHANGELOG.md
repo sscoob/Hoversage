@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- Animated flyout: cards and settings sections slide and fade in, usage bars and percentages tween to new values, a heartbeat pulse on live providers, a spinning refresh button and a light sweep across bars while syncing, a skeleton card during the first sync, and smooth hover fades.
+- Animated tray icon: the gauge sweeps to new values, a comet spins around the ring while syncing, and the icon glows when hovered.
+- Drag the flyout by its header. The spot is remembered; double-click the header to snap it back to the tray.
+- Codex: shared monthly credit allowance bar (e.g. `171/250 credits`), matching the ChatGPT usage page.
+- Antigravity: separate 5h and weekly windows for Gemini models and for Claude & GPT models, read from the same quota summary the Antigravity app shows.
+
+### Fixed
+
+- The flyout no longer jumps to another spot when data refreshes, when Settings opens, or when providers are shown or hidden.
+- Codex no longer shows the monthly credit allowance as a fake `$` balance.
+- Claude percentages now round the same way as the Claude usage page.
+- Rows scrolled under the header or footer can no longer be clicked through.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

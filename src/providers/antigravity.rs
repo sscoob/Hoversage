@@ -6,6 +6,7 @@ use std::{
     fs,
     sync::{Mutex, OnceLock},
 };
+use std::{os::windows::process::CommandExt, process::Command};
 
 #[derive(Deserialize, PartialEq)]
 struct Config {
@@ -78,11 +79,120 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     Ok(token)
 }
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    if desktop_quota(a, home, s).is_some() {
+        return Ok(());
+    }
     let Some(config) = discover(home) else {
         return Ok(());
     };
     google(a, &access(a, config)?, s)
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Hub {
+    pid: u32,
+    http_port: u16,
+    csrf_token: String,
+}
+
+fn desktop_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()> {
+    let dir = fs::read_dir(home.join(".gemini/antigravity/daemon")).ok()?;
+    // Closed hubs leave discovery files behind. Only send the hub credential
+    // to the loopback listener still owned by that file's process.
+    let netstat = Path::new(&std::env::var_os("SystemRoot")?).join("System32/netstat.exe");
+    let output = Command::new(netstat)
+        .args(["-ano", "-p", "TCP"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
+    let listeners = String::from_utf8_lossy(&output.stdout);
+    let mut files: Vec<_> = dir
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("hub_") && name.ends_with(".json")
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
+    for file in files {
+        let Some(hub) = read(&file.path()).and_then(|v| serde_json::from_value::<Hub>(v).ok())
+        else {
+            continue;
+        };
+        let addr = format!("127.0.0.1:{}", hub.http_port);
+        if !owns_listener(&listeners, &addr, hub.pid) {
+            continue;
+        }
+        let rpc = |method, body| {
+            let url =
+                format!("http://{addr}/exa.language_server_pb.LanguageServerService/{method}");
+            response(
+                a.post(&url)
+                    .set("x-codeium-csrf-token", &hub.csrf_token)
+                    .send_json(body),
+            )
+        };
+        if let Ok(data) = rpc("RetrieveUserQuotaSummary", json!({"request":{}})) {
+            let bars = summary_bars(&data["response"]);
+            if !bars.is_empty() {
+                s.bars = bars;
+                s.status = ProviderStatus::Connected;
+                if let Ok(status) = rpc("GetUserStatus", json!({})) {
+                    let user = &status["userStatus"];
+                    s.plan = string(&user["userTier"]["name"])
+                        .or_else(|| string(&user["planStatus"]["planInfo"]["planName"]))
+                        .map(|v| v.trim_start_matches("Google ").to_owned());
+                }
+                return Some(());
+            }
+        }
+    }
+    None
+}
+
+fn owns_listener(listeners: &str, addr: &str, pid: u32) -> bool {
+    listeners.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("TCP")
+            && fields.next() == Some(addr)
+            && fields.next() == Some("0.0.0.0:0")
+            && fields.last().and_then(|v| v.parse().ok()) == Some(pid)
+    })
+}
+
+fn summary_bars(data: &Value) -> Vec<UsageBar> {
+    let mut bars = Vec::new();
+    for group in data["groups"].as_array().into_iter().flatten() {
+        let Some(name) = string(&group["displayName"]) else {
+            continue;
+        };
+        let family = match name {
+            "Gemini Models" => "Gemini",
+            "Claude and GPT models" => "Claude & GPT",
+            other => other,
+        };
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        for (window, label) in [("5h", "5h"), ("weekly", "Weekly")] {
+            if let Some((fraction, reset)) = buckets.iter().find_map(|v| {
+                if v["window"] != window || v["disabled"] == true {
+                    return None;
+                }
+                Some((number(&v["remainingFraction"])?, date(&v["resetTime"])))
+            }) {
+                bars.push(bar(
+                    &format!("{family} · {label}"),
+                    (1. - fraction) * 100.,
+                    reset,
+                ));
+            }
+        }
+    }
+    bars
+}
+
 pub(super) fn google(a: &Agent, token: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let ua = if s.id == ProviderId::Antigravity {
         "antigravity/1.0"
@@ -121,6 +231,14 @@ fn load(
         .or_else(|| string(&project["id"]))
         .ok_or("Google project unavailable")?;
     let body = json!({"project":id});
+    if s.id == ProviderId::Antigravity {
+        s.bars = summary_bars(&post("retrieveUserQuotaSummary", body)?);
+        if s.bars.is_empty() {
+            return Err("Antigravity quota summary unavailable");
+        }
+        s.status = ProviderStatus::Connected;
+        return Ok(());
+    }
     let quota = post("retrieveUserQuota", body.clone())?;
     let mut rows = vec![];
     if let Some(buckets) = quota["buckets"].as_array() {
@@ -216,15 +334,12 @@ mod tests {
     use super::*;
     #[test]
     fn google_workflow_uses_project_and_falls_back_to_models() {
-        for id in [ProviderId::Antigravity, ProviderId::GeminiCli] {
-            let mut s = snapshot(id);
-            let mut calls = vec![];
-            load(&mut s, |method, body| {
+        let mut s = snapshot(ProviderId::GeminiCli);
+        let mut calls = vec![];
+        load(&mut s, |method, body| {
                 calls.push(method.to_owned());
                 if method == "loadCodeAssist" {
-                    let expected = if id == ProviderId::GeminiCli {
-                        json!({"ideType":"IDE_UNSPECIFIED","pluginType":"GEMINI"})
-                    } else { json!({"ideType":"ANTIGRAVITY"}) };
+                    let expected = json!({"ideType":"IDE_UNSPECIFIED","pluginType":"GEMINI"});
                     assert_eq!(body["metadata"], expected);
                     return Ok(json!({"paidTier":{"name":"Google AI Pro"},"currentTier":{"name":"Antigravity"},"cloudaicompanionProject":"fixture"}));
                 }
@@ -235,18 +350,53 @@ mod tests {
                     _ => panic!("Unexpected method"),
                 })
             }).unwrap();
-            assert_eq!(
-                calls,
-                [
-                    "loadCodeAssist",
-                    "retrieveUserQuota",
-                    "fetchAvailableModels"
-                ]
-            );
-            assert_eq!(s.plan.as_deref(), Some("AI Pro"));
-            assert_eq!(s.bars[0].used_percent, 25.);
-            assert_eq!(s.status, ProviderStatus::Connected);
-        }
+        assert_eq!(
+            calls,
+            [
+                "loadCodeAssist",
+                "retrieveUserQuota",
+                "fetchAvailableModels"
+            ]
+        );
+        assert_eq!(s.plan.as_deref(), Some("AI Pro"));
+        assert_eq!(s.bars[0].used_percent, 25.);
+        assert_eq!(s.status, ProviderStatus::Connected);
+    }
+    #[test]
+    fn desktop_summary_matches_each_model_window() {
+        let bucket = |window, fraction| json!({"window":window,"remainingFraction":fraction,"resetTime":"2026-12-05T10:45:11Z"});
+        let groups = json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[bucket("weekly",0.33),bucket("5h",0.73)]},
+            {"displayName":"Claude and GPT models","buckets":[bucket("weekly",0.54),bucket("5h",0.09)]}
+        ]});
+        let bars = summary_bars(&groups);
+        assert_eq!(
+            bars.iter()
+                .map(|b| (b.label.as_str(), b.used_percent.round() as i32))
+                .collect::<Vec<_>>(),
+            [
+                ("Gemini · 5h", 27),
+                ("Gemini · Weekly", 67),
+                ("Claude & GPT · 5h", 91),
+                ("Claude & GPT · Weekly", 46)
+            ]
+        );
+        assert!(bars.iter().all(|b| b.resets_at.is_some()));
+        let mut s = snapshot(ProviderId::Antigravity);
+        load(&mut s, |method, _| match method {
+            "loadCodeAssist" => Ok(json!({"cloudaicompanionProject":"fixture"})),
+            "retrieveUserQuotaSummary" => Ok(json!({"groups":[groups["groups"][1]]})),
+            _ => panic!("unexpected endpoint"),
+        })
+        .unwrap();
+        assert_eq!(s.bars.len(), 2);
+        assert_eq!(s.bars[0].label, "Claude & GPT · 5h");
+    }
+    #[test]
+    fn stale_hub_cannot_match_a_reused_port() {
+        let row = " TCP 127.0.0.1:12345   0.0.0.0:0   LISTENING   5432";
+        assert!(owns_listener(row, "127.0.0.1:12345", 5432));
+        assert!(!owns_listener(row, "127.0.0.1:12345", 7777));
     }
     #[test]
     fn families_dedupe_and_preview_filter() {

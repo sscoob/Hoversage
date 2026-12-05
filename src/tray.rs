@@ -1,10 +1,10 @@
 use crate::autostart;
 use crate::config::{AppConfig, PercentDisplay, ThemeMode};
-use crate::icon::create_tray_icon;
+use crate::icon::{create_tray_icon, fill_for, IconFrame};
 use crate::providers;
 use crate::types::{ProviderStatus, UsageReport};
 use crate::ui::renderer::{
-    D2dRenderer, HitZone, UiAction, UiState, ViewMode, POPUP_WIDTH_DIP,
+    D2dRenderer, HitZone, UiAction, UiState, ViewMode, HEADER_H, POPUP_WIDTH_DIP,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, HDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,6 +38,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowRect, HTCAPTION, HTCLIENT, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
@@ -58,6 +59,23 @@ const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_TICK_ID: usize = 2;
+const TIMER_ANIM_ID: usize = 3;
+const TIMER_ICON_ID: usize = 4;
+const ICON_FRAME_MS: u32 = 40;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Where to place the popup when sizing it.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Fresh open: the user's dragged spot, else near the tray (cursor-centered if `cursor`).
+    Open { cursor: bool },
+    /// Keep the current left/bottom edge; only the height changes.
+    Keep,
+}
 
 const MENU_OPEN: usize = 1001;
 const MENU_REFRESH: usize = 1002;
@@ -90,6 +108,15 @@ struct AppState {
     taskbar_created_msg: u32,
     last_hide_at: Option<Instant>,
     keep_open: bool,
+    started: Instant,
+    shown_at: Instant,
+    intro_at: Instant,
+    /// Current popup animation timer interval in ms (0 = stopped).
+    anim_interval: u32,
+    /// Tray gauge tween: (from, to, start).
+    icon_fill: (f32, f32, Instant),
+    icon_hover_at: Option<Instant>,
+    icon_timer_on: bool,
 }
 
 impl AppState {
@@ -193,8 +220,59 @@ impl AppState {
         }
     }
 
+    fn icon_frame(&self) -> (IconFrame, bool) {
+        let now = Instant::now();
+        let (from, to, start) = self.icon_fill;
+        let p = now.duration_since(start).as_secs_f32() / 0.9;
+        let fill = from + (to - from) * ease_out_cubic(p);
+        let glow_t = self
+            .icon_hover_at
+            .map_or(1.0, |t| now.duration_since(t).as_secs_f32() / 0.9);
+        let glow = if glow_t < 1.0 {
+            (std::f32::consts::PI * glow_t).sin()
+        } else {
+            0.0
+        };
+        let spin = self
+            .is_refreshing
+            .then(|| (now.duration_since(self.started).as_secs_f32() / 1.1).fract());
+        let active = p < 1.0 || glow_t < 1.0 || spin.is_some();
+        (
+            IconFrame {
+                fill,
+                peak: self.peak_usage_percent(),
+                spin,
+                glow,
+            },
+            active,
+        )
+    }
+
+    /// Redraw the tray icon for the current animation frame and keep its timer running only while needed.
+    fn tick_icon(&mut self) {
+        self.set_tray(false, false);
+    }
+
     fn add_or_update_tray(&mut self, add_new: bool) {
-        let new_icon = create_tray_icon(self.peak_usage_percent());
+        let target = fill_for(self.peak_usage_percent());
+        if (self.icon_fill.1 - target).abs() > 1e-4 {
+            let (current, _) = self.icon_frame();
+            self.icon_fill = (current.fill, target, Instant::now());
+        }
+        self.set_tray(add_new, true);
+    }
+
+    fn set_tray(&mut self, add_new: bool, with_tip: bool) {
+        let (frame, active) = self.icon_frame();
+        unsafe {
+            if active && !self.icon_timer_on {
+                SetTimer(self.hwnd, TIMER_ICON_ID, ICON_FRAME_MS, None);
+            } else if !active && self.icon_timer_on {
+                let _ = KillTimer(self.hwnd, TIMER_ICON_ID);
+            }
+        }
+        self.icon_timer_on = active;
+        let new_icon = create_tray_icon(frame);
         let old_icon = if new_icon.is_some() {
             std::mem::replace(&mut self.tray_icon, new_icon)
         } else {
@@ -205,20 +283,26 @@ impl AppState {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uFlags: if with_tip {
+                NIF_MESSAGE | NIF_ICON | NIF_TIP
+            } else {
+                NIF_ICON
+            },
             uCallbackMessage: WM_APP_TRAY,
             hIcon: self.tray_icon.unwrap_or_default(),
             ..Default::default()
         };
 
-        let tip = self.build_tooltip();
-        let wide: Vec<u16> = tip.encode_utf16().take(127).collect();
-        for (i, ch) in wide.into_iter().enumerate() {
-            nid.szTip[i] = ch;
+        if with_tip {
+            let tip = self.build_tooltip();
+            let wide: Vec<u16> = tip.encode_utf16().take(127).collect();
+            for (i, ch) in wide.into_iter().enumerate() {
+                nid.szTip[i] = ch;
+            }
         }
 
         unsafe {
-            if add_new || !self.tray_added {
+            if add_new || (!self.tray_added && with_tip) {
                 let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
                 if ok {
                     self.tray_added = true;
@@ -255,6 +339,7 @@ impl AppState {
             return;
         }
         self.is_refreshing = true;
+        self.tick_icon();
         self.request_repaint();
 
         let shared = Arc::clone(&self.shared_result);
@@ -286,27 +371,8 @@ impl AppState {
         }
     }
 
-    fn position_and_resize(&mut self, anchor_cursor: bool, show: bool) {
+    fn position_and_resize(&mut self, place: Place, show: bool) {
         unsafe {
-            let mut cursor = POINT { x: 0, y: 0 };
-            let _ = GetCursorPos(&mut cursor);
-
-            let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                mi.rcWork
-            } else {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1040,
-                }
-            };
-
             let dpi = self.dpi();
             let scale = dpi / 96.0;
             let phys_w = (POPUP_WIDTH_DIP * scale).round() as i32;
@@ -315,13 +381,51 @@ impl AppState {
             let phys_h = (desired_h_dip * scale).round() as i32;
             let margin = (12.0 * scale).round() as i32;
 
-            let x = if anchor_cursor {
-                (cursor.x - phys_w / 2).clamp(work.left + margin, (work.right - phys_w - margin).max(work.left))
-            } else {
-                (work.right - phys_w - margin).max(work.left + margin)
+            let mut cursor = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut cursor);
+            let mut current = RECT::default();
+            let keep = matches!(place, Place::Keep)
+                && GetWindowRect(self.hwnd, &mut current).is_ok()
+                && current.right > current.left;
+            let saved = match place {
+                Place::Open { .. } => self.config.popup_pos,
+                Place::Keep => None,
             };
 
-            let y = (work.bottom - phys_h - margin).max(work.top + margin);
+            // Anchor (left, bottom) the popup grows upward from, and the monitor it lives on.
+            let (anchor, mon) = if keep {
+                (
+                    Some((current.left, current.bottom)),
+                    MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                )
+            } else if let Some((x, bottom)) = saved {
+                let probe = POINT {
+                    x: x + phys_w / 2,
+                    y: bottom - 1,
+                };
+                (Some((x, bottom)), MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST))
+            } else {
+                (None, MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
+            };
+            let work = work_area(mon);
+
+            let (x, y) = match anchor {
+                Some((x, bottom)) => (
+                    x.clamp(work.left, (work.right - phys_w).max(work.left)),
+                    (bottom - phys_h).clamp(work.top, (work.bottom - phys_h).max(work.top)),
+                ),
+                None => {
+                    let x = if matches!(place, Place::Open { cursor: true }) {
+                        (cursor.x - phys_w / 2).clamp(
+                            work.left + margin,
+                            (work.right - phys_w - margin).max(work.left + margin),
+                        )
+                    } else {
+                        (work.right - phys_w - margin).max(work.left + margin)
+                    };
+                    (x, (work.bottom - phys_h - margin).max(work.top + margin))
+                }
+            };
 
             let flags = if show {
                 SWP_SHOWWINDOW
@@ -335,7 +439,16 @@ impl AppState {
 
     fn show_popup(&mut self, anchor_cursor: bool) {
         self.scroll_y = 0.0;
-        self.position_and_resize(anchor_cursor, true);
+        let now = Instant::now();
+        self.shown_at = now;
+        self.intro_at = now;
+        self.renderer.restart_intro();
+        self.position_and_resize(
+            Place::Open {
+                cursor: anchor_cursor,
+            },
+            true,
+        );
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
@@ -352,8 +465,23 @@ impl AppState {
         }
         self.hover_point = None;
         self.last_hide_at = Some(Instant::now());
+        self.set_anim_interval(0);
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~5 MB)
         self.renderer.discard_target();
+    }
+
+    fn set_anim_interval(&mut self, ms: u32) {
+        if ms == self.anim_interval {
+            return;
+        }
+        unsafe {
+            if ms == 0 {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
+            } else {
+                SetTimer(self.hwnd, TIMER_ANIM_ID, ms, None);
+            }
+        }
+        self.anim_interval = ms;
     }
 
     fn toggle_popup(&mut self) {
@@ -431,7 +559,8 @@ impl AppState {
                     ViewMode::Settings => ViewMode::Dashboard,
                 };
                 self.scroll_y = 0.0;
-                self.position_and_resize(false, false);
+                self.intro_at = Instant::now();
+                self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
             UiAction::ClosePopup => {
@@ -463,7 +592,7 @@ impl AppState {
             UiAction::ToggleShowDisconnected => {
                 self.config.show_disconnected = !self.config.show_disconnected;
                 self.config.save();
-                self.position_and_resize(false, false);
+                self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
             UiAction::ToggleProviderVisibility(pid) => {
@@ -474,6 +603,7 @@ impl AppState {
                 }
                 self.config.save();
                 self.add_or_update_tray(false);
+                self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
         }
@@ -495,6 +625,9 @@ impl AppState {
                 autostart_enabled: self.autostart_enabled,
                 scroll_y: self.scroll_y,
                 hover_point: self.hover_point,
+                open_t: self.shown_at.elapsed().as_secs_f32(),
+                intro_t: self.intro_at.elapsed().as_secs_f32(),
+                time: self.started.elapsed().as_secs_f32(),
             };
 
             if let Ok(outcome) = self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state) {
@@ -503,6 +636,17 @@ impl AppState {
                 self.viewport_height = outcome.viewport_height;
                 let max_scroll = (self.content_height - self.viewport_height).max(0.0);
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+                // ~60 fps during transitions, ~25 fps for ambient pulses, idle otherwise
+                let ms = if !IsWindowVisible(self.hwnd).as_bool() {
+                    0
+                } else if outcome.animating {
+                    16
+                } else if outcome.ambient {
+                    40
+                } else {
+                    0
+                };
+                self.set_anim_interval(ms);
             }
         }
     }
@@ -577,6 +721,13 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             taskbar_created_msg,
             last_hide_at: None,
             keep_open: options.keep_open,
+            started: Instant::now(),
+            shown_at: Instant::now(),
+            intro_at: Instant::now(),
+            anim_interval: 0,
+            icon_fill: (0.0, 0.0, Instant::now()),
+            icon_hover_at: None,
+            icon_timer_on: false,
         });
 
         let state_ptr = Box::into_raw(state);
@@ -621,6 +772,23 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
         CoUninitialize();
         Ok(())
+    }
+}
+
+fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
     }
 }
 
@@ -680,6 +848,16 @@ unsafe extern "system" fn wnd_proc(
             match event {
                 WM_LBUTTONUP => state.toggle_popup(),
                 WM_RBUTTONUP => state.show_context_menu(),
+                WM_MOUSEMOVE => {
+                    // Hover glow on the tray icon (at most once per 1.5s)
+                    if state
+                        .icon_hover_at
+                        .is_none_or(|t| t.elapsed().as_millis() > 1500)
+                    {
+                        state.icon_hover_at = Some(Instant::now());
+                        state.tick_icon();
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -697,7 +875,7 @@ unsafe extern "system" fn wnd_proc(
             state.is_refreshing = false;
             state.add_or_update_tray(false);
             if IsWindowVisible(hwnd).as_bool() {
-                state.position_and_resize(false, false);
+                state.position_and_resize(Place::Keep, false);
                 state.request_repaint();
             }
             LRESULT(0)
@@ -705,11 +883,15 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             match wparam.0 {
                 TIMER_REFRESH_ID => state.trigger_refresh(),
-                TIMER_TICK_ID => {
+                TIMER_ANIM_ID => {
                     if IsWindowVisible(hwnd).as_bool() {
                         state.request_repaint();
+                    } else {
+                        state.set_anim_interval(0);
                     }
                 }
+                TIMER_ICON_ID => state.tick_icon(),
+                TIMER_TICK_ID if IsWindowVisible(hwnd).as_bool() => state.request_repaint(),
                 _ => {}
             }
             LRESULT(0)
@@ -793,14 +975,51 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_NCHITTEST => {
+            // Empty header space drags the popup; buttons stay clickable.
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if hit.0 == HTCLIENT as isize {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let scale = state.dpi() / 96.0;
+                let (x, y) = (pt.x as f32 / scale, pt.y as f32 / scale);
+                let on_button = state.hit_zones.iter().any(|z| {
+                    x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom
+                });
+                if y < HEADER_H && !on_button {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            hit
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                state.config.popup_pos = Some((r.left, r.bottom));
+                state.config.save();
+            }
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDBLCLK => {
+            // Double-click the header: snap back to the tray (also blocks caption maximize)
+            state.config.popup_pos = None;
+            state.config.save();
+            state.position_and_resize(Place::Open { cursor: false }, false);
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
-            state.position_and_resize(false, false);
+            state.position_and_resize(Place::Keep, false);
             state.request_repaint();
             LRESULT(0)
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
             let _ = KillTimer(hwnd, TIMER_TICK_ID);
+            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+            let _ = KillTimer(hwnd, TIMER_ICON_ID);
             state.remove_tray();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = Box::from_raw(ptr);

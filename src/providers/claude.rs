@@ -85,10 +85,9 @@ fn parse(data: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         if key == "extra_usage" && item["is_enabled"] != true {
             continue;
         }
-        if let Some(p) =
-            number(&item["utilization_precise"]).or_else(|| number(&item["utilization"]))
-        {
-            limited |= matches!(key, "five_hour" | "seven_day") && p >= 99.5;
+        let precise = number(&item["utilization_precise"]);
+        if let Some(p) = number(&item["utilization"]).or_else(|| precise.map(f64::round)) {
+            limited |= matches!(key, "five_hour" | "seven_day") && precise.unwrap_or(p) >= 99.5;
             s.bars.push(bar(label, p, date(&item["resets_at"])));
         }
     }
@@ -112,7 +111,7 @@ mod tests {
         parse(&json!({"five_hour":{"utilization_precise":99.5,"utilization":99,"resets_at":"2026-01-01T00:00:00Z"},"seven_day":{"utilization":42},"seven_day_opus":null,"seven_day_sonnet":{"utilization":3},"extra_usage":{"is_enabled":true,"utilization":10}}),&mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::RateLimited);
         assert_eq!(s.bars.len(), 4);
-        assert_eq!(s.bars[0].used_percent, 99.5);
+        assert_eq!(s.bars[0].used_percent, 99.);
         assert!(s.bars[0].resets_at.is_some());
         assert_eq!(s.bars[3].label, "Extra Usage");
         parse(

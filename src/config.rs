@@ -25,6 +25,9 @@ pub struct AppConfig {
     pub refresh_interval_secs: u64,
     pub show_disconnected: bool,
     pub hidden_providers: HashSet<ProviderId>,
+    /// Popup position chosen by dragging the header: (left, bottom) in physical pixels.
+    #[serde(default)]
+    pub popup_pos: Option<(i32, i32)>,
 }
 
 impl Default for AppConfig {
@@ -35,6 +38,7 @@ impl Default for AppConfig {
             refresh_interval_secs: 120,
             show_disconnected: false,
             hidden_providers: HashSet::new(),
+            popup_pos: None,
         }
     }
 }
