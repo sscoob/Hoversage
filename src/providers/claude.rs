@@ -1,6 +1,8 @@
 use super::*;
 use chrono::{Local, NaiveDate};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let creds = read(&home.join(".claude/.credentials.json")).unwrap_or_default();
@@ -24,6 +26,14 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     }
     counts.summary.today_sessions = counts.sessions.len() as u32;
     s.local_tokens = Some(counts.summary);
+    // Back off after a rate limit: 5, 10, 20, then 30 minutes.
+    let mut backoff = BACKOFF
+        .get_or_init(|| Mutex::new((None, 0)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if backoff.0.is_some_and(|until| Instant::now() < until) {
+        return Err("Too many requests");
+    }
     let data = response(
         auth(
             a.get("https://api.anthropic.com/api/oauth/usage"),
@@ -32,9 +42,21 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         )
         .set("anthropic-beta", "oauth-2025-04-20")
         .call(),
-    )?;
-    parse(&data, s)
+    );
+    match &data {
+        Err("Too many requests") => {
+            let mins = (5u64 << backoff.1.min(3)).min(30);
+            *backoff = (
+                Some(Instant::now() + std::time::Duration::from_secs(mins * 60)),
+                backoff.1 + 1,
+            );
+        }
+        _ => *backoff = (None, 0),
+    }
+    drop(backoff);
+    parse(&data?, s)
 }
+static BACKOFF: OnceLock<Mutex<(Option<Instant>, u32)>> = OnceLock::new();
 
 #[derive(Default)]
 struct Counts {

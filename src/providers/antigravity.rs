@@ -79,13 +79,79 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     Ok(token)
 }
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    if desktop_quota(a, home, s).is_some() {
-        return Ok(());
-    }
-    let Some(config) = discover(home) else {
+    let result = if desktop_quota(a, home, s).is_some() {
+        Ok(())
+    } else if let Some(config) = discover(home) {
+        access(a, config).and_then(|token| google(a, &token, s))
+    } else {
         return Ok(());
     };
-    google(a, &access(a, config)?, s)
+    // Persisted so the Gemini weekly window also survives a Hoversage restart.
+    let file = dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"));
+    let mut last = LAST_BARS
+        .get_or_init(|| {
+            Mutex::new(
+                file.as_ref()
+                    .and_then(|f| serde_json::from_value(read(f)?).ok())
+                    .unwrap_or_default(),
+            )
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    fill_from_last(s, &mut last, result.is_ok(), Utc::now());
+    if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*last)) {
+        let _ = f.parent().map(fs::create_dir_all);
+        let _ = fs::write(f, json);
+    }
+    if s.bars.is_empty() {
+        result
+    } else {
+        Ok(())
+    }
+}
+
+/// Last good quota bars. The Gemini windows only come from the running desktop app;
+/// when it is briefly unreachable the cloud fallback returns Claude & GPT alone.
+static LAST_BARS: OnceLock<Mutex<Vec<UsageBar>>> = OnceLock::new();
+const BAR_ORDER: [&str; 4] = [
+    "Gemini · 5h",
+    "Gemini · Weekly",
+    "Claude & GPT · 5h",
+    "Claude & GPT · Weekly",
+];
+
+/// Keep windows missing from this fetch on screen until their reset time passes.
+fn fill_from_last(
+    s: &mut ProviderSnapshot,
+    last: &mut Vec<UsageBar>,
+    ok: bool,
+    now: DateTime<Utc>,
+) {
+    if !ok {
+        s.bars.clear();
+    }
+    let mut kept = false;
+    for old in last.iter() {
+        if old.resets_at.is_some_and(|r| r > now) && !s.bars.iter().any(|b| b.label == old.label) {
+            s.bars.push(old.clone());
+            kept = true;
+        }
+    }
+    s.bars.sort_by_key(|b| {
+        BAR_ORDER
+            .iter()
+            .position(|l| *l == b.label)
+            .unwrap_or(BAR_ORDER.len())
+    });
+    if kept {
+        s.note = Some("Some limits from last sync".into());
+        if !ok {
+            s.status = ProviderStatus::Stale;
+        }
+    }
+    if ok || kept {
+        *last = s.bars.clone();
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +227,17 @@ fn owns_listener(listeners: &str, addr: &str, pid: u32) -> bool {
     })
 }
 
+/// Tightest Gemini model quota from fetchAvailableModels (the shared 5h pool).
+fn gemini_5h(data: &Value) -> Option<UsageBar> {
+    data["models"]
+        .as_object()?
+        .iter()
+        .filter(|(m, _)| m.starts_with("gemini-"))
+        .filter_map(|(_, v)| pool("gemini", &v["quotaInfo"]))
+        .max_by(|a, b| a.used.total_cmp(&b.used))
+        .map(|p| bar("Gemini · 5h", p.used, p.reset))
+}
+
 fn summary_bars(data: &Value) -> Vec<UsageBar> {
     let mut bars = Vec::new();
     for group in data["groups"].as_array().into_iter().flatten() {
@@ -232,7 +309,16 @@ fn load(
         .ok_or("Google project unavailable")?;
     let body = json!({"project":id});
     if s.id == ProviderId::Antigravity {
-        s.bars = summary_bars(&post("retrieveUserQuotaSummary", body)?);
+        s.bars = summary_bars(&post("retrieveUserQuotaSummary", body.clone())?);
+        // The cloud summary only lists Claude & GPT; Gemini's 5h pool is on the model list.
+        if !s.bars.iter().any(|b| b.label.starts_with("Gemini")) {
+            if let Some(b) = post("fetchAvailableModels", body)
+                .ok()
+                .and_then(|m| gemini_5h(&m))
+            {
+                s.bars.insert(0, b);
+            }
+        }
         if s.bars.is_empty() {
             return Err("Antigravity quota summary unavailable");
         }
@@ -386,11 +472,47 @@ mod tests {
         load(&mut s, |method, _| match method {
             "loadCodeAssist" => Ok(json!({"cloudaicompanionProject":"fixture"})),
             "retrieveUserQuotaSummary" => Ok(json!({"groups":[groups["groups"][1]]})),
+            "fetchAvailableModels" => Ok(json!({"models":{
+                "gemini-3-flash":{"quotaInfo":{"remainingFraction":0.6,"resetTime":"2026-12-05T10:46:34Z"}},
+                "tab_flash":{"quotaInfo":{"remainingFraction":0.1}},
+                "claude-x":{"quotaInfo":{"remainingFraction":0.1}}}})),
             _ => panic!("unexpected endpoint"),
         })
         .unwrap();
-        assert_eq!(s.bars.len(), 2);
-        assert_eq!(s.bars[0].label, "Claude & GPT · 5h");
+        assert_eq!(s.bars.len(), 3);
+        assert_eq!(s.bars[0].label, "Gemini · 5h");
+        assert!((s.bars[0].used_percent - 40.).abs() < 1e-9);
+        assert_eq!(s.bars[1].label, "Claude & GPT · 5h");
+    }
+    #[test]
+    fn missing_gemini_windows_come_from_last_sync() {
+        let now = Utc::now();
+        let soon = Some(now + chrono::Duration::hours(1));
+        let mut last = vec![
+            bar("Gemini · 5h", 30., soon),
+            bar(
+                "Gemini · Weekly",
+                70.,
+                Some(now - chrono::Duration::hours(1)),
+            ),
+            bar("Claude & GPT · 5h", 50., soon),
+        ];
+        let mut s = snapshot(ProviderId::Antigravity);
+        s.status = ProviderStatus::Connected;
+        s.bars = vec![bar("Claude & GPT · 5h", 91., soon)];
+        fill_from_last(&mut s, &mut last, true, now);
+        let labels: Vec<_> = s
+            .bars
+            .iter()
+            .map(|b| (b.label.as_str(), b.used_percent))
+            .collect();
+        // Fresh value wins, expired window is dropped, live one is kept in order
+        assert_eq!(labels, [("Gemini · 5h", 30.), ("Claude & GPT · 5h", 91.)]);
+        assert!(s.note.is_some());
+        // A failed fetch still shows unexpired windows, marked stale
+        let mut s = snapshot(ProviderId::Antigravity);
+        fill_from_last(&mut s, &mut last, false, now);
+        assert_eq!((s.bars.len(), s.status), (2, ProviderStatus::Stale));
     }
     #[test]
     fn stale_hub_cannot_match_a_reused_port() {

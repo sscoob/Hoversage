@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-05
+
+### Fixed
+
+- Antigravity no longer drops the Gemini limits when the Antigravity app is closed or restarting: Gemini 5h now also comes from Google's model quota, and other windows keep their last synced value until they reset.
+- A rate limit or brief outage now shows the last good numbers (marked Cached) instead of an empty Error card. Last good results are saved, so this also works right after a restart.
+- Claude usage backs off automatically (5 to 30 minutes) after a "Too many requests" reply instead of retrying every refresh.
+- Error cards show the reason.
+- Redrew the refresh button as a clean circular arrow.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

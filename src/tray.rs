@@ -38,16 +38,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowRect, HTCAPTION, HTCLIENT, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CLASS_NAME: PCWSTR = w!("HoversageFlyoutWindow");
@@ -403,7 +403,10 @@ impl AppState {
                     x: x + phys_w / 2,
                     y: bottom - 1,
                 };
-                (Some((x, bottom)), MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST))
+                (
+                    Some((x, bottom)),
+                    MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST),
+                )
             } else {
                 (None, MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
             };
@@ -427,11 +430,7 @@ impl AppState {
                 }
             };
 
-            let flags = if show {
-                SWP_SHOWWINDOW
-            } else {
-                SWP_NOACTIVATE
-            };
+            let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, flags);
             self.sync_dwm_style();
         }
@@ -950,8 +949,8 @@ unsafe extern "system" fn wnd_proc(
                     x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom
                 })
             });
-            let cursor = LoadCursorW(None, if over_hit { IDC_HAND } else { IDC_ARROW })
-                .unwrap_or_default();
+            let cursor =
+                LoadCursorW(None, if over_hit { IDC_HAND } else { IDC_ARROW }).unwrap_or_default();
             SetCursor(cursor);
             LRESULT(1)
         }

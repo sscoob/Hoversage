@@ -8,31 +8,34 @@ use chrono::Utc;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
-use windows::Foundation::Numerics::Matrix3x2;
 use windows::core::w;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-};
-use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
+};
 
 pub const POPUP_WIDTH_DIP: f32 = 396.0;
 pub const MIN_POPUP_HEIGHT_DIP: f32 = 240.0;
@@ -476,7 +479,10 @@ impl D2dRenderer {
 
             // Header divider
             rt.DrawLine(
-                D2D_POINT_2F { x: 0.0, y: HEADER_H },
+                D2D_POINT_2F {
+                    x: 0.0,
+                    y: HEADER_H,
+                },
                 D2D_POINT_2F { x: w, y: HEADER_H },
                 &border_brush,
                 1.0,
@@ -494,9 +500,7 @@ impl D2dRenderer {
 
             let body_zones_from = hit_zones.len();
             content_height = match state.view {
-                ViewMode::Dashboard => {
-                    self.draw_dashboard(&rt, &pal, w, state, &mut hit_zones)?
-                }
+                ViewMode::Dashboard => self.draw_dashboard(&rt, &pal, w, state, &mut hit_zones)?,
                 ViewMode::Settings => self.draw_settings(&rt, &pal, w, state, &mut hit_zones)?,
             };
 
@@ -539,7 +543,10 @@ impl D2dRenderer {
             // Footer divider
             let footer_y = h - FOOTER_H;
             rt.DrawLine(
-                D2D_POINT_2F { x: 0.0, y: footer_y },
+                D2D_POINT_2F {
+                    x: 0.0,
+                    y: footer_y,
+                },
                 D2D_POINT_2F { x: w, y: footer_y },
                 &border_brush,
                 1.0,
@@ -761,7 +768,7 @@ impl D2dRenderer {
                         hv * 90.0
                     };
                     rt.SetTransform(&Matrix3x2::rotation(angle, icx, icy));
-                    draw_refresh_icon(rt, icx, icy, icon_brush);
+                    draw_refresh_icon(rt, &self.d2d_factory, icx, icy, icon_brush)?;
                     rt.SetTransform(&Matrix3x2::identity());
                 }
                 UiAction::ToggleTheme => {
@@ -948,10 +955,8 @@ impl D2dRenderer {
             if provider.status == ProviderStatus::Connected {
                 // Live heartbeat: a ring expands and fades every 2.4s (staggered per card)
                 let phase = ((state.time + idx as f32 * 0.6) / 2.4).fract();
-                let halo = rt.CreateSolidColorBrush(
-                    &with_alpha(pal.accent, 0.5 * (1.0 - phase)),
-                    None,
-                )?;
+                let halo =
+                    rt.CreateSolidColorBrush(&with_alpha(pal.accent, 0.5 * (1.0 - phase)), None)?;
                 let r = 3.2 + 5.5 * ease_out_cubic(phase);
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
@@ -975,8 +980,9 @@ impl D2dRenderer {
 
             // Provider name (measure exact DirectWrite width so plan pill sits cleanly 8px away)
             let name_left = inner_l + 13.0;
-            let name_w = measure_text_width(&self._dwrite_factory, &provider.name, &self.fmt_card_title)
-                .clamp(40.0, 175.0);
+            let name_w =
+                measure_text_width(&self._dwrite_factory, &provider.name, &self.fmt_card_title)
+                    .clamp(40.0, 175.0);
             draw_text(
                 rt,
                 &provider.name,
@@ -1323,10 +1329,10 @@ impl D2dRenderer {
                 right: w - PAD_X - 1.0,
                 bottom: ry + 35.0,
             };
-            let hv = self
-                .anim
-                .borrow_mut()
-                .hover(HoverKey::Action(action), is_hovered(state.hover_point, row_rect));
+            let hv = self.anim.borrow_mut().hover(
+                HoverKey::Action(action),
+                is_hovered(state.hover_point, row_rect),
+            );
             if hv > 0.0 {
                 btn_hover.SetOpacity(hv);
                 rt.FillRoundedRectangle(
@@ -1530,7 +1536,11 @@ impl D2dRenderer {
                     } else {
                         format!("{}m ago", ago / 60)
                     };
-                    format!("Synced {} · Every {}", ago_str, state.config.refresh_label())
+                    format!(
+                        "Synced {} · Every {}",
+                        ago_str,
+                        state.config.refresh_label()
+                    )
                 }
             }
         };
@@ -1614,6 +1624,9 @@ unsafe fn veil_section(
 }
 
 fn card_footer_text(p: &ProviderSnapshot) -> Option<String> {
+    if p.status == ProviderStatus::Error {
+        return p.note.clone();
+    }
     if let Some(tok) = &p.local_tokens {
         if tok.today_tokens > 0 || tok.week_tokens > 0 {
             return Some(format!(
@@ -1680,47 +1693,58 @@ unsafe fn draw_text(
 
 unsafe fn draw_refresh_icon(
     rt: &ID2D1DCRenderTarget,
+    factory: &ID2D1Factory,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
-) {
-    // Clean circular ring + tiny arrow chevron on top-right
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 5.5,
-            radiusY: 5.5,
+) -> windows::core::Result<()> {
+    // Circular arrow: a 300° clockwise arc ending at the top, with an arrowhead pointing right
+    let r = 5.5;
+    let start = (-30.0f32).to_radians();
+    let ring = factory.CreatePathGeometry()?;
+    let sink = ring.Open()?;
+    sink.BeginFigure(
+        D2D_POINT_2F {
+            x: cx + r * start.cos(),
+            y: cy + r * start.sin(),
         },
-        brush,
-        1.4,
-        None,
+        D2D1_FIGURE_BEGIN_HOLLOW,
     );
-    rt.DrawLine(
-        D2D_POINT_2F {
-            x: cx + 2.5,
-            y: cy - 6.8,
+    sink.AddArc(&D2D1_ARC_SEGMENT {
+        point: D2D_POINT_2F { x: cx, y: cy - r },
+        size: D2D_SIZE_F {
+            width: r,
+            height: r,
         },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_LARGE,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    sink.Close()?;
+    rt.DrawGeometry(&ring, brush, 1.5, None);
+
+    let head = factory.CreatePathGeometry()?;
+    let sink = head.Open()?;
+    sink.BeginFigure(
         D2D_POINT_2F {
-            x: cx + 5.8,
-            y: cy - 3.6,
+            x: cx + 3.0,
+            y: cy - r,
         },
-        brush,
-        1.4,
-        None,
+        D2D1_FIGURE_BEGIN_FILLED,
     );
-    rt.DrawLine(
-        D2D_POINT_2F {
-            x: cx + 5.8,
-            y: cy - 3.6,
-        },
-        D2D_POINT_2F {
-            x: cx + 2.3,
-            y: cy - 2.6,
-        },
-        brush,
-        1.4,
-        None,
-    );
+    sink.AddLine(D2D_POINT_2F {
+        x: cx - 0.6,
+        y: cy - r - 3.0,
+    });
+    sink.AddLine(D2D_POINT_2F {
+        x: cx - 0.6,
+        y: cy - r + 3.0,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    rt.FillGeometry(&head, brush, None);
+    Ok(())
 }
 
 unsafe fn draw_theme_icon(

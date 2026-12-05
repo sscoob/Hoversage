@@ -35,9 +35,9 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
 
     // Accent color shifts gently if nearing quota limit
     let (ar, ag, ab): (f32, f32, f32) = match frame.peak {
-        Some(p) if p >= 95.0 => (239.0, 68.0, 68.0),   // Crimson
-        Some(p) if p >= 80.0 => (245.0, 158.0, 11.0),  // Amber
-        _ => (16.0, 232.0, 138.0),                     // Electric Sage
+        Some(p) if p >= 95.0 => (239.0, 68.0, 68.0),  // Crimson
+        Some(p) if p >= 80.0 => (245.0, 158.0, 11.0), // Amber
+        _ => (16.0, 232.0, 138.0),                    // Electric Sage
     };
     let fill_frac = frame.fill.clamp(0.0, 1.0);
     let glow = frame.glow.clamp(0.0, 1.0);
@@ -144,22 +144,17 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
         };
 
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let color_bmp: HBITMAP = match CreateDIBSection(
-            HDC::default(),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        ) {
-            Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
-            _ => return None,
-        };
+        let color_bmp: HBITMAP =
+            match CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+                _ => return None,
+            };
 
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
         let mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
-        let mask_bmp: HBITMAP = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let mask_bmp: HBITMAP =
+            CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
 
         let icon_info = ICONINFO {
             fIcon: true.into(),

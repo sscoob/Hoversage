@@ -8,7 +8,13 @@ mod logs;
 use crate::types::*;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::{fs::File, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::File,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use ureq::Agent;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -90,7 +96,62 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         s.status = ProviderStatus::Error;
         s.note = Some(msg.into());
     }
-    s
+    // Persisted (usage numbers only, never tokens) so a restart during an outage still shows data.
+    let file = dirs::config_dir().map(|d| d.join("Hoversage").join("last_good.json"));
+    let mut cache = LAST_GOOD
+        .get_or_init(|| {
+            Mutex::new(
+                file.as_ref()
+                    .and_then(|f| serde_json::from_value(read(f)?).ok())
+                    .unwrap_or_default(),
+            )
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let fresh = matches!(
+        s.status,
+        ProviderStatus::Connected | ProviderStatus::RateLimited
+    );
+    let shown = with_last_good(s, &mut cache, Utc::now());
+    if fresh {
+        if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*cache)) {
+            let _ = f.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(f, json);
+        }
+    }
+    shown
+}
+
+/// Last successful snapshot per provider, so a brief outage or rate limit shows
+/// the previous numbers (marked Cached) instead of an empty error card.
+static LAST_GOOD: OnceLock<Mutex<HashMap<ProviderId, ProviderSnapshot>>> = OnceLock::new();
+const CACHE_HOURS: i64 = 6;
+
+fn with_last_good(
+    s: ProviderSnapshot,
+    cache: &mut HashMap<ProviderId, ProviderSnapshot>,
+    now: DateTime<Utc>,
+) -> ProviderSnapshot {
+    match s.status {
+        ProviderStatus::Connected | ProviderStatus::RateLimited => {
+            cache.insert(s.id, s.clone());
+            s
+        }
+        ProviderStatus::Error => match cache.get(&s.id) {
+            Some(old) if now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS) => {
+                let mut old = old.clone();
+                old.status = ProviderStatus::Stale;
+                old.note = Some(format!(
+                    "Last synced {} ago",
+                    format_reset_countdown(now, old.fetched_at).replace("soon", "<1m")
+                ));
+                old.local_tokens = s.local_tokens.or(old.local_tokens);
+                old
+            }
+            _ => s,
+        },
+        _ => s,
+    }
 }
 
 pub fn fetch_all() -> UsageReport {
@@ -132,6 +193,24 @@ pub fn fetch_all() -> UsageReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn errors_fall_back_to_last_good_snapshot() {
+        let mut cache = HashMap::new();
+        let now = Utc::now();
+        let mut good = snapshot(ProviderId::Claude);
+        good.status = ProviderStatus::Connected;
+        good.bars.push(bar("5h Session", 40., None));
+        with_last_good(good, &mut cache, now);
+        let mut bad = snapshot(ProviderId::Claude);
+        bad.status = ProviderStatus::Error;
+        let shown = with_last_good(bad.clone(), &mut cache, now);
+        assert_eq!((shown.status, shown.bars.len()), (ProviderStatus::Stale, 1));
+        let later = now + chrono::Duration::hours(CACHE_HOURS + 1);
+        assert_eq!(
+            with_last_good(bad, &mut cache, later).status,
+            ProviderStatus::Error
+        );
+    }
     #[test]
     fn absent_files_are_not_detected() {
         let a = agent();
