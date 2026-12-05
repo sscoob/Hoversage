@@ -1,0 +1,75 @@
+# Hoversage
+
+**Ultra-lightweight Windows system tray app for viewing all your connected AI subscription usage in one place.**
+
+Stop opening five different agentic AI apps just to check your quota limits and closing them again. Hoversage lives quietly in your Windows system tray: **hover** the icon for an instant summary tooltip, or **click** to open a clean native flyout with live usage bars, reset countdowns, credit balances, and local token counts.
+
+![Hoversage Preview](assets/preview.png)
+
+## Why Hoversage?
+
+- **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
+- **Single standalone `~1.6 MB` `.exe`** — Zero runtime dependencies, instant startup, **~4 MB private RAM** idle in tray (~14.5 MB while flyout is open; Direct2D target is released when hidden).
+- **Zero-config auto-detection** — Reads existing local credentials from your installed AI tools automatically.
+- **Minimal monochrome UI** — Clean black-and-white design with a single Electric Sage accent, Dark & Light modes, `% Used` / `% Left` toggle, and Windows 11 native rounded corners.
+- **Strict local privacy** — Tokens are read on demand, kept strictly in memory, never logged, never persisted by Hoversage, and sent only to each provider's official usage endpoint.
+
+## Supported Providers
+
+| Provider | What It Shows | Auto-Detected From |
+| :--- | :--- | :--- |
+| **Claude Code** | 5h session & 7d weekly quota, Opus/Sonnet/Extra usage, reset timers, today & 7d local tokens | `~/.claude/.credentials.json` + `~/.claude/projects/` |
+| **OpenAI Codex** | 5h & 7d rate limits, reset timers, credit balance, today & 7d local tokens (+ cached session fallback) | `~/.codex/auth.json` + `~/.codex/sessions/` |
+| **Google Antigravity** | Plan tier, grouped Claude & Gemini model quota pools, reset timers | Antigravity OAuth refresh config (`acp_token.json`) |
+| **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
+| **Gemini CLI** | Cloud Code Assist quota pools (shown when an active token is present) | `~/.gemini/oauth_creds.json` |
+
+Disconnected providers stay hidden by default so the popup never feels cluttered. You can toggle offline providers or hide individual tools anytime in **Settings**.
+
+## Install
+
+1. Download **`hoversage.exe`** from the [latest GitHub Release](https://github.com/sscoob/Hoversage/releases/latest).
+2. Double-click `hoversage.exe` — it appears immediately in your Windows system tray.
+3. Hover the tray icon for a quick usage glance, left-click to open the flyout, or right-click to refresh, enable **Start with Windows**, or quit.
+
+### Optional CLI Flags
+
+```powershell
+# Launch and open the flyout immediately
+.\hoversage.exe --open
+
+# Print live usage snapshot as JSON to stdout and exit
+.\hoversage.exe --json
+
+# Print version
+.\hoversage.exe --version
+```
+
+## Build from Source
+
+Requires Windows 10/11 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`):
+
+```powershell
+git clone https://github.com/sscoob/Hoversage.git
+cd Hoversage
+cargo build --release
+```
+
+The standalone executable will be at `target\release\hoversage.exe`.
+
+Run the unit test suite:
+
+```powershell
+cargo test
+```
+
+## Tech Stack
+
+- **Language:** Rust (2021 edition)
+- **Windowing & Tray:** Native Win32 (`Shell_NotifyIconW`, DWM rounded corners, Per-Monitor V2 HiDPI)
+- **Rendering:** Direct2D + DirectWrite (hardware-accelerated ClearType typography, released when hidden)
+- **HTTP:** `ureq` with rustls (no async runtime bloat, zero redirects on authenticated requests)
+
+## License
+
+[MIT](LICENSE)

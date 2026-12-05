@@ -1,0 +1,102 @@
+use super::*;
+use chrono::{Local, NaiveDate};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    time::SystemTime,
+};
+
+pub(super) fn recent(root: &Path, depth: usize) -> Vec<(SystemTime, PathBuf)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![(root.to_path_buf(), depth)];
+    let cutoff = SystemTime::now() - Duration::from_secs(8 * 86400);
+    while let Some((dir, levels)) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() && levels > 0 {
+                dirs.push((path, levels - 1));
+            } else if kind.is_file() && path.extension().is_some_and(|v| v == "jsonl") {
+                if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
+                    if time >= cutoff {
+                        files.push((time, path));
+                    }
+                }
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files
+}
+pub(super) fn scan(path: &Path, needle: &str, mut accept: impl FnMut(Value)) {
+    let Ok(file) = File::open(path) else { return };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    while {
+        line.clear();
+        matches!(reader.read_until(b'\n',&mut line),Ok(n) if n>0)
+    } {
+        if std::str::from_utf8(&line).is_ok_and(|s| s.contains(needle)) {
+            if let Ok(row) = serde_json::from_slice(&line) {
+                accept(row)
+            }
+        }
+    }
+}
+pub(super) fn add(
+    summary: &mut TokenSummary,
+    today: NaiveDate,
+    ts: DateTime<Utc>,
+    tokens: u64,
+) -> bool {
+    let days = (today - ts.with_timezone(&Local).date_naive()).num_days();
+    if (0..7).contains(&days) {
+        summary.week_tokens = summary.week_tokens.saturating_add(tokens);
+    }
+    if days == 0 {
+        summary.today_tokens = summary.today_tokens.saturating_add(tokens);
+    }
+    days == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_recent_files_and_skips_damaged_lines() {
+        let root = std::env::temp_dir().join(format!(
+            "hoversage-scan-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let new = root.join("new.jsonl");
+        let old = root.join("old.jsonl");
+        fs::write(
+            &new,
+            b"unrelated\n{broken usage\n{\"usage\":2}\n{\"usage\":3}",
+        )
+        .unwrap();
+        let file = File::create(&old).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(9 * 86400))
+            .unwrap();
+        drop(file);
+        let files = recent(&root, 1);
+        let mut values = vec![];
+        for (_, path) in &files {
+            scan(path, "usage", |v| values.push(v["usage"].as_u64()));
+        }
+        fs::remove_file(new).unwrap();
+        fs::remove_file(old).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(values, [Some(2), Some(3)]);
+    }
+}

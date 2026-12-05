@@ -1,0 +1,168 @@
+use super::*;
+use chrono::{Local, NaiveDate};
+
+pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let creds = read(&home.join(".codex/auth.json")).unwrap_or_default();
+    let Some(token) = string(&creds["tokens"]["access_token"]) else {
+        return Ok(());
+    };
+    let mut req = auth(
+        a.get("https://chatgpt.com/backend-api/wham/usage"),
+        token,
+        "codex-cli",
+    );
+    if let Some(account) = string(&creds["tokens"]["account_id"]) {
+        req = req.set("ChatGPT-Account-Id", account);
+    }
+    let mut summary = TokenSummary::default();
+    let mut fallback = None;
+    let today = Local::now().date_naive();
+    for (_, path) in logs::recent(&home.join(".codex/sessions"), usize::MAX) {
+        let mut session = Session::default();
+        logs::scan(&path, "\"token_count\"", |v| {
+            session.record(&v, &mut summary, today)
+        });
+        summary.today_sessions += u32::from(session.active);
+        if fallback.is_none() {
+            fallback = session.latest;
+        }
+    }
+    s.local_tokens = Some(summary);
+    match response(req.call()).and_then(|v| parse(&v, false, s)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(v) = fallback {
+                parse(&v, true, s)?;
+                s.note = Some("Last recorded session limits".into());
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Session {
+    max: u64,
+    active: bool,
+    latest: Option<Value>,
+}
+impl Session {
+    fn record(&mut self, v: &Value, summary: &mut TokenSummary, today: NaiveDate) {
+        let p = &v["payload"];
+        if v["type"] != "event_msg" || p["type"] != "token_count" {
+            return;
+        }
+        if ["primary", "secondary"]
+            .iter()
+            .any(|k| number(&p["rate_limits"][k]["used_percent"]).is_some())
+        {
+            self.latest = Some(p["rate_limits"].clone());
+        }
+        if let (Some(ts), Some(total)) = (
+            date(&v["timestamp"]),
+            p["info"]["total_token_usage"]["total_tokens"].as_u64(),
+        ) {
+            let delta = total.saturating_sub(self.max);
+            self.max = self.max.max(total);
+            self.active |= logs::add(summary, today, ts, delta);
+        }
+    }
+}
+fn parse(data: &Value, stale: bool, s: &mut ProviderSnapshot) -> Result<()> {
+    let limits = if stale { data } else { &data["rate_limit"] };
+    let mut bars = vec![];
+    for (live, local, default) in [
+        ("primary_window", "primary", "5h Session"),
+        ("secondary_window", "secondary", "7d Weekly"),
+    ] {
+        let w = &limits[if stale { local } else { live }];
+        let Some(p) = number(&w["used_percent"]) else {
+            continue;
+        };
+        let seconds = w["limit_window_seconds"]
+            .as_u64()
+            .or_else(|| w["window_minutes"].as_u64()?.checked_mul(60));
+        let label = match seconds {
+            Some(18000) => "5h Session".into(),
+            Some(604800) => "7d Weekly".into(),
+            Some(n) if n > 0 && n % 86400 == 0 => format!("{}d Window", n / 86400),
+            Some(n) if n > 0 && n % 3600 == 0 => format!("{}h Window", n / 3600),
+            Some(n) if n >= 60 => format!("{}m Window", n / 60),
+            _ => default.into(),
+        };
+        let ts = w[if stale { "resets_at" } else { "reset_at" }]
+            .as_i64()
+            .and_then(|n| DateTime::from_timestamp(n, 0));
+        bars.push(bar(&label, p, ts));
+    }
+    let reached = limits["limit_reached"] == true;
+    if bars.is_empty() && !reached {
+        return Err(INVALID);
+    }
+    s.bars = bars;
+    s.plan = match string(&data["plan_type"]) {
+        Some("education" | "edu") => Some("Edu"),
+        Some("plus") => Some("Plus"),
+        Some("pro") => Some("Pro"),
+        Some("team") => Some("Team"),
+        Some("business") => Some("Business"),
+        Some("free") => Some("Free"),
+        Some("enterprise") => Some("Enterprise"),
+        _ => None,
+    }
+    .map(str::to_owned);
+    let credits = &data["credits"];
+    if credits["has_credits"] == true {
+        s.badge = number(&credits["balance"])
+            .filter(|n| *n > 0.)
+            .map(|n| format!("${n:.2} credits"));
+    }
+    s.status = if stale {
+        ProviderStatus::Stale
+    } else if reached {
+        ProviderStatus::RateLimited
+    } else {
+        ProviderStatus::Connected
+    };
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn live_limits_and_credit_string() {
+        let mut s = snapshot(ProviderId::Codex);
+        parse(&json!({"plan_type":"education","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":80,"reset_at":123},"secondary_window":{"used_percent":99}},"credits":{"has_credits":true,"balance":"79.4"}}),false,&mut s).unwrap();
+        assert_eq!(s.plan.as_deref(), Some("Edu"));
+        assert_eq!(s.status, ProviderStatus::RateLimited);
+        assert_eq!(s.badge.as_deref(), Some("$79.40 credits"));
+        assert_eq!(s.bars[0].resets_at.unwrap().timestamp(), 123);
+        assert_eq!(s.bars[1].label, "7d Weekly");
+    }
+    #[test]
+    fn session_deltas_and_fallback() {
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
+        let mut summary = TokenSummary::default();
+        let mut session = Session::default();
+        for (ts, n) in [
+            (now - chrono::Duration::days(1), 10),
+            (now, 25),
+            (now, 25),
+            (now, 8),
+        ] {
+            session.record(&json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":n,"window_minutes":60,"resets_at":456}},"info":{"total_token_usage":{"total_tokens":n}}}}),&mut summary,today);
+        }
+        assert_eq!(
+            (summary.today_tokens, summary.week_tokens, session.active),
+            (15, 25, true)
+        );
+        let mut s = snapshot(ProviderId::Codex);
+        parse(&session.latest.unwrap(), true, &mut s).unwrap();
+        assert_eq!(s.status, ProviderStatus::Stale);
+        assert_eq!(s.bars[0].label, "1h Window");
+        assert_eq!(s.bars[0].used_percent, 8.);
+    }
+}
