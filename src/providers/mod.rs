@@ -1,9 +1,13 @@
 mod antigravity;
 mod claude;
+mod cline;
 mod codex;
 mod copilot;
 mod gemini;
+mod kiro;
 mod logs;
+mod sqlite;
+mod vibe;
 
 use crate::types::*;
 use chrono::{DateTime, Utc};
@@ -19,6 +23,8 @@ use ureq::Agent;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "Unrecognized usage response";
+/// The provider's own app owns the login and refreshes it the next time it runs.
+const EXPIRED: &str = "Sign-in expired";
 
 fn agent() -> Agent {
     ureq::AgentBuilder::new()
@@ -91,6 +97,9 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         ProviderId::Antigravity => antigravity::fetch(a, home, &mut s),
         ProviderId::Copilot => copilot::fetch(a, home, &mut s),
         ProviderId::GeminiCli => gemini::fetch(a, home, &mut s),
+        ProviderId::Kiro => kiro::fetch(a, home, &mut s),
+        ProviderId::Cline => cline::fetch(a, home, &mut s),
+        ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
     };
     if let Err(msg) = result {
         s.status = ProviderStatus::Error;
@@ -102,7 +111,8 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         .get_or_init(|| {
             Mutex::new(
                 file.as_ref()
-                    .and_then(|f| serde_json::from_value(read(f)?).ok())
+                    .and_then(|f| read(f))
+                    .map(|v| load_cache(&v))
                     .unwrap_or_default(),
             )
         })
@@ -122,6 +132,19 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
     shown
 }
 
+/// Entry by entry, so a provider this build does not know (another version wrote it)
+/// is skipped instead of discarding the whole cache.
+fn load_cache(v: &Value) -> HashMap<ProviderId, ProviderSnapshot> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, s)| {
+            let id = serde_json::from_value(Value::String(k.clone())).ok()?;
+            Some((id, serde_json::from_value(s.clone()).ok()?))
+        })
+        .collect()
+}
+
 /// Last successful snapshot per provider, so a brief outage or rate limit shows
 /// the previous numbers (marked Cached) instead of an empty error card.
 static LAST_GOOD: OnceLock<Mutex<HashMap<ProviderId, ProviderSnapshot>>> = OnceLock::new();
@@ -138,7 +161,13 @@ fn with_last_good(
             s
         }
         ProviderStatus::Error => match cache.get(&s.id) {
-            Some(old) if now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS) => {
+            // An expired login means the app has not run since, so the last numbers still
+            // hold until one of their windows resets.
+            Some(old)
+                if now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS)
+                    || (s.note.as_deref() == Some(EXPIRED)
+                        && old.bars.iter().all(|b| b.resets_at.is_none_or(|r| r > now))) =>
+            {
                 let mut old = old.clone();
                 old.status = ProviderStatus::Stale;
                 old.note = Some(format!(
@@ -148,6 +177,11 @@ fn with_last_good(
                 old.local_tokens = s.local_tokens.or(old.local_tokens);
                 old
             }
+            _ if s.note.as_deref() == Some(EXPIRED) => ProviderSnapshot {
+                status: ProviderStatus::NotDetected,
+                note: Some(format!("Open {} once to sync", s.id.short_name())),
+                ..s
+            },
             _ => s,
         },
         _ => s,
@@ -212,6 +246,42 @@ mod tests {
         );
     }
     #[test]
+    fn cache_skips_unknown_providers() {
+        let mut good = snapshot(ProviderId::Kiro);
+        good.status = ProviderStatus::Connected;
+        let mut v = serde_json::to_value(HashMap::from([(ProviderId::Kiro, good)])).unwrap();
+        v["future_tool"] = serde_json::json!({"id": "future_tool"});
+        let cache = load_cache(&v);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&ProviderId::Kiro));
+    }
+    #[test]
+    fn expired_sign_in_keeps_data_until_a_reset() {
+        let mut cache = HashMap::new();
+        let now = Utc::now();
+        let mut expired = snapshot(ProviderId::Kiro);
+        expired.status = ProviderStatus::Error;
+        expired.note = Some(EXPIRED.into());
+        let shown = with_last_good(expired.clone(), &mut cache, now);
+        assert_eq!(shown.status, ProviderStatus::NotDetected);
+        assert_eq!(shown.note.as_deref(), Some("Open Kiro once to sync"));
+        let mut good = snapshot(ProviderId::Kiro);
+        good.status = ProviderStatus::Connected;
+        good.bars
+            .push(bar("Credits", 10., Some(now + chrono::Duration::days(3))));
+        with_last_good(good, &mut cache, now);
+        let day2 = now + chrono::Duration::days(2);
+        assert_eq!(
+            with_last_good(expired.clone(), &mut cache, day2).status,
+            ProviderStatus::Stale
+        );
+        let day4 = now + chrono::Duration::days(4);
+        assert_eq!(
+            with_last_good(expired, &mut cache, day4).status,
+            ProviderStatus::NotDetected
+        );
+    }
+    #[test]
     fn absent_files_are_not_detected() {
         let a = agent();
         let dir = std::env::temp_dir().join(format!("hoversage-absent-{}", std::process::id()));
@@ -221,6 +291,7 @@ mod tests {
             ProviderId::Codex,
             ProviderId::Antigravity,
             ProviderId::GeminiCli,
+            ProviderId::Cline,
         ] {
             assert_eq!(probe(id, &a, &dir).status, ProviderStatus::NotDetected);
         }

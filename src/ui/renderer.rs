@@ -982,7 +982,7 @@ impl D2dRenderer {
             let name_left = inner_l + 13.0;
             let name_w =
                 measure_text_width(&self._dwrite_factory, &provider.name, &self.fmt_card_title)
-                    .clamp(40.0, 175.0);
+                    .clamp(20.0, 175.0);
             draw_text(
                 rt,
                 &provider.name,
@@ -1026,7 +1026,15 @@ impl D2dRenderer {
                     ProviderStatus::RateLimited => {
                         Some(("Limit hit".to_string(), &danger_bg, &danger_brush))
                     }
-                    ProviderStatus::Stale => Some(("Cached".to_string(), &warn_bg, &warn_brush)),
+                    // Cached balance stays visible, tinted as cached.
+                    ProviderStatus::Stale => Some((
+                        provider
+                            .badge
+                            .clone()
+                            .unwrap_or_else(|| "Cached".to_string()),
+                        &warn_bg,
+                        &warn_brush,
+                    )),
                     ProviderStatus::Error => Some(("Error".to_string(), &danger_bg, &danger_brush)),
                     ProviderStatus::NotDetected => {
                         Some(("Offline".to_string(), &pill_bg, &text_muted))

@@ -9,6 +9,9 @@ pub enum ProviderId {
     Antigravity,
     Copilot,
     GeminiCli,
+    Kiro,
+    Cline,
+    MistralVibe,
 }
 
 impl ProviderId {
@@ -19,6 +22,9 @@ impl ProviderId {
             ProviderId::Antigravity => "Google Antigravity",
             ProviderId::Copilot => "GitHub Copilot",
             ProviderId::GeminiCli => "Gemini CLI",
+            ProviderId::Kiro => "Kiro",
+            ProviderId::Cline => "Cline",
+            ProviderId::MistralVibe => "Mistral Vibe",
         }
     }
 
@@ -29,6 +35,9 @@ impl ProviderId {
             ProviderId::Antigravity => "Antigravity",
             ProviderId::Copilot => "Copilot",
             ProviderId::GeminiCli => "Gemini",
+            ProviderId::Kiro => "Kiro",
+            ProviderId::Cline => "Cline",
+            ProviderId::MistralVibe => "Vibe",
         }
     }
 
@@ -39,6 +48,9 @@ impl ProviderId {
             ProviderId::Antigravity,
             ProviderId::Copilot,
             ProviderId::GeminiCli,
+            ProviderId::Kiro,
+            ProviderId::Cline,
+            ProviderId::MistralVibe,
         ]
     }
 }

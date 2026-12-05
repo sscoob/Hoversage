@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- Kiro: monthly credits used of your plan allowance with the reset date, plus trial and bonus credits when present. Read from the Kiro CLI login; an expired login is refreshed by Kiro CLI itself.
+- Cline: pay-as-you-go credit balance in dollars, matching the Cline app.
+- Mistral Vibe: plan tier. Mistral does not report Vibe usage to API keys, so the card links to the console instead of guessing.
+
+### Fixed
+
+- Short provider names no longer leave a gap before the plan badge.
+
 ## [0.2.1] - 2026-12-05
 
 ### Fixed

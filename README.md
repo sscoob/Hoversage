@@ -24,6 +24,11 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 | **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app (local quota summary), else Antigravity OAuth refresh config (`acp_token.json`) |
 | **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
 | **Gemini CLI** | Cloud Code Assist quota pools (shown when an active token is present) | `~/.gemini/oauth_creds.json` |
+| **Kiro** | Plan tier, monthly credits used of your allowance (plus trial/bonus credits when you have them), reset date | Kiro CLI login (`%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, read-only) |
+| **Cline** | Pay-as-you-go credit balance in dollars, same as the Cline app | `~/.cline/data/settings/providers.json` |
+| **Mistral Vibe** | Plan tier (Mistral only shows Vibe usage on console.mistral.ai, not to API keys) | Vibe's API key in Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
+
+Kiro and Cline refresh their own logins while they run. If one has been closed for a while, Hoversage keeps showing its last numbers (nothing was used in the meantime) until a limit resets.
 
 Disconnected providers stay hidden by default so the popup never feels cluttered. You can toggle offline providers or hide individual tools anytime in **Settings**.
 
