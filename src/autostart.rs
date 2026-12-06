@@ -1,4 +1,5 @@
 use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -23,24 +24,38 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_enabled(enable: bool) -> Result<(), String> {
+    let command = if enable {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to resolve executable path: {e}"))?;
+        Some(
+            format!("\"{}\"", exe.display())
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     unsafe {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut hkey)
             .ok()
             .map_err(|e| format!("Failed to open Startup registry key: {}", e))?;
 
-        let result = if enable {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Failed to resolve executable path: {}", e))?;
-            let quoted = format!("\"{}\"", exe.display());
-            let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = if let Some(wide) = command {
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, VALUE_NAME, 0, REG_SZ, Some(bytes))
                 .ok()
                 .map_err(|e| format!("Failed to write Startup entry: {}", e))
         } else {
-            let _ = RegDeleteValueW(hkey, VALUE_NAME);
-            Ok(())
+            let status = RegDeleteValueW(hkey, VALUE_NAME);
+            if status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                status
+                    .ok()
+                    .map_err(|e| format!("Failed to remove Startup entry: {e}"))
+            }
         };
 
         let _ = RegCloseKey(hkey);

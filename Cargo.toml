@@ -1,6 +1,6 @@
 [package]
 name = "hoversage"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Ultra-lightweight Windows system tray app displaying live AI subscription usage across Claude Code, Codex, Google Antigravity, GitHub Copilot, Kiro, Cline, and Mistral Vibe."
 license = "MIT"

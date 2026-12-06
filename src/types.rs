@@ -122,23 +122,27 @@ impl UsageReport {
         }
     }
 
-    pub fn connected_count(&self) -> usize {
+    pub fn live_count(&self, hidden: &std::collections::HashSet<ProviderId>) -> usize {
         self.providers
             .iter()
             .filter(|p| {
-                matches!(
-                    p.status,
-                    ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
-                )
+                !hidden.contains(&p.id)
+                    && matches!(
+                        p.status,
+                        ProviderStatus::Connected | ProviderStatus::RateLimited
+                    )
             })
             .count()
     }
 }
 
-/// Format a reset countdown relative to `now`, e.g. "1h 24m", "6d 8h", "now".
+/// Format a reset countdown relative to `now`, e.g. "1h 24m", "6d 8h", "soon", "now".
 pub fn format_reset_countdown(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (resets_at - now).num_seconds();
-    if secs <= 60 {
+    if secs <= 0 {
+        return "now".to_string();
+    }
+    if secs < 60 {
         return "soon".to_string();
     }
     let mins = secs / 60;
@@ -163,6 +167,15 @@ pub fn format_reset_countdown(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> S
     }
 }
 
+/// Format elapsed time since `then`, e.g. "<1m", "12m", "2h 15m", "3d 4h".
+pub fn format_elapsed(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
+    let secs = (now - then).num_seconds();
+    if secs < 60 {
+        return "<1m".to_string();
+    }
+    format_reset_countdown(now, then)
+}
+
 /// Format token counts compactly, e.g. "1.4M", "320K", "850".
 pub fn format_tokens(count: u64) -> String {
     if count >= 1_000_000_000 {
@@ -173,5 +186,44 @@ pub fn format_tokens(count: u64) -> String {
         format!("{:.1}K", count as f64 / 1_000.0)
     } else {
         count.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn countdown_and_elapsed_handle_boundaries() {
+        let now = Utc::now();
+        assert_eq!(
+            format_reset_countdown(now - chrono::Duration::seconds(5), now),
+            "now"
+        );
+        assert_eq!(format_reset_countdown(now, now), "now");
+        assert_eq!(
+            format_reset_countdown(now + chrono::Duration::seconds(30), now),
+            "soon"
+        );
+        assert_eq!(
+            format_reset_countdown(now + chrono::Duration::minutes(95), now),
+            "1h 35m"
+        );
+        assert_eq!(
+            format_elapsed(now, now - chrono::Duration::seconds(20)),
+            "<1m"
+        );
+        assert_eq!(
+            format_elapsed(now, now - chrono::Duration::minutes(1)),
+            "1m"
+        );
+        assert_eq!(
+            format_elapsed(now, now + chrono::Duration::seconds(20)),
+            "<1m"
+        );
+        assert_eq!(
+            format_elapsed(now, now - chrono::Duration::minutes(125)),
+            "2h 5m"
+        );
     }
 }

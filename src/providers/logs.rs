@@ -10,7 +10,9 @@ use std::{
 pub(super) fn recent(root: &Path, depth: usize) -> Vec<(SystemTime, PathBuf)> {
     let mut files = Vec::new();
     let mut dirs = vec![(root.to_path_buf(), depth)];
-    let cutoff = SystemTime::now() - Duration::from_secs(8 * 86400);
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(8 * 86400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     while let Some((dir, levels)) = dirs.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;

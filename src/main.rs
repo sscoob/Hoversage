@@ -35,10 +35,12 @@ fn main() {
 
     let open_on_start = args.iter().any(|a| a == "--open");
     let keep_open = args.iter().any(|a| a == "--keep-open");
+    let force_reduced_motion = args.iter().any(|a| a == "--reduced-motion");
 
     if let Err(err) = tray::run(tray::RunOptions {
         open_on_start: open_on_start || keep_open,
         keep_open,
+        force_reduced_motion,
     }) {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);

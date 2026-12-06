@@ -1,8 +1,9 @@
 use crate::types::ProviderId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,15 +19,27 @@ pub enum PercentDisplay {
     Remaining,
 }
 
+fn deserialize_hidden_providers<'de, D>(deserializer: D) -> Result<HashSet<ProviderId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ProviderId>(v).ok())
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
     pub percent_display: PercentDisplay,
     pub refresh_interval_secs: u64,
     pub show_disconnected: bool,
+    #[serde(deserialize_with = "deserialize_hidden_providers")]
     pub hidden_providers: HashSet<ProviderId>,
     /// Popup position chosen by dragging the header: (left, bottom) in physical pixels.
-    #[serde(default)]
     pub popup_pos: Option<(i32, i32)>,
 }
 
@@ -41,6 +54,30 @@ impl Default for AppConfig {
             popup_pos: None,
         }
     }
+}
+
+/// Write `bytes` to a sibling temp file then rename over `path`, so crashes or
+/// concurrent readers/writers never observe a truncated JSON file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hoversage");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl AppConfig {
@@ -62,11 +99,8 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+            let _ = write_atomic(&path, json.as_bytes());
         }
     }
 
@@ -86,5 +120,34 @@ impl AppConfig {
             121..=300 => "5m",
             _ => "10m",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_and_future_provider_config_preserves_user_settings() {
+        let raw = r#"{
+            "theme": "light",
+            "hidden_providers": ["claude", "future_provider_v9", "kiro"]
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.theme, ThemeMode::Light);
+        assert_eq!(cfg.refresh_interval_secs, 120);
+        assert!(cfg.hidden_providers.contains(&ProviderId::Claude));
+        assert!(cfg.hidden_providers.contains(&ProviderId::Kiro));
+        assert_eq!(cfg.hidden_providers.len(), 2);
+    }
+
+    #[test]
+    fn write_atomic_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("hs-atomic-{}", std::process::id()));
+        let file = dir.join("config.json");
+        write_atomic(&file, br#"{"a":1}"#).unwrap();
+        write_atomic(&file, br#"{"a":2}"#).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"a":2}"#);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

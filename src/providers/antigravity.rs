@@ -100,8 +100,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         .unwrap_or_else(|e| e.into_inner());
     fill_from_last(s, &mut last, result.is_ok(), Utc::now());
     if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*last)) {
-        let _ = f.parent().map(fs::create_dir_all);
-        let _ = fs::write(f, json);
+        let _ = crate::config::write_atomic(f, &json);
     }
     if s.bars.is_empty() {
         result

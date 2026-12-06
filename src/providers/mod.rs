@@ -125,8 +125,7 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
     let shown = with_last_good(s, &mut cache, Utc::now());
     if fresh {
         if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*cache)) {
-            let _ = f.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(f, json);
+            let _ = crate::config::write_atomic(f, &json);
         }
     }
     shown
@@ -140,7 +139,8 @@ fn load_cache(v: &Value) -> HashMap<ProviderId, ProviderSnapshot> {
         .flatten()
         .filter_map(|(k, s)| {
             let id = serde_json::from_value(Value::String(k.clone())).ok()?;
-            Some((id, serde_json::from_value(s.clone()).ok()?))
+            let snapshot: ProviderSnapshot = serde_json::from_value(s.clone()).ok()?;
+            (snapshot.id == id).then_some((id, snapshot))
         })
         .collect()
 }
@@ -164,15 +164,17 @@ fn with_last_good(
             // An expired login means the app has not run since, so the last numbers still
             // hold until one of their windows resets.
             Some(old)
-                if now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS)
-                    || (s.note.as_deref() == Some(EXPIRED)
-                        && old.bars.iter().all(|b| b.resets_at.is_none_or(|r| r > now))) =>
+                if if s.note.as_deref() == Some(EXPIRED) {
+                    old.bars.iter().all(|b| b.resets_at.is_none_or(|r| r > now))
+                } else {
+                    now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS)
+                } =>
             {
                 let mut old = old.clone();
                 old.status = ProviderStatus::Stale;
                 old.note = Some(format!(
                     "Last synced {} ago",
-                    format_reset_countdown(now, old.fetched_at).replace("soon", "<1m")
+                    format_elapsed(now, old.fetched_at)
                 ));
                 old.local_tokens = s.local_tokens.or(old.local_tokens);
                 old
@@ -245,12 +247,38 @@ mod tests {
             ProviderStatus::Error
         );
     }
+
+    #[test]
+    fn persisted_snapshot_survives_rate_limit_and_invalid_response_after_restart() {
+        let now = Utc::now();
+        let id = ProviderId::Claude;
+        let mut good = snapshot(id);
+        good.status = ProviderStatus::Connected;
+        good.bars.push(bar("5h Session", 42.0, None));
+        let on_disk = serde_json::to_vec(&HashMap::from([(id, good)])).unwrap();
+        let mut reloaded = load_cache(&serde_json::from_slice(&on_disk).unwrap());
+        let limited = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        let reasons = [
+            response(Err(ureq::Error::Status(429, limited))).unwrap_err(),
+            response(ureq::Response::new(200, "OK", "<html>unavailable")).unwrap_err(),
+        ];
+        assert_eq!(reasons, ["Too many requests", INVALID]);
+        for reason in reasons {
+            let mut bad = snapshot(id);
+            bad.status = ProviderStatus::Error;
+            bad.note = Some(reason.into());
+            let shown = with_last_good(bad, &mut reloaded, now);
+            assert_eq!(shown.status, ProviderStatus::Stale);
+            assert_eq!(shown.bars[0].used_percent, 42.0);
+        }
+    }
     #[test]
     fn cache_skips_unknown_providers() {
         let mut good = snapshot(ProviderId::Kiro);
         good.status = ProviderStatus::Connected;
         let mut v = serde_json::to_value(HashMap::from([(ProviderId::Kiro, good)])).unwrap();
         v["future_tool"] = serde_json::json!({"id": "future_tool"});
+        v["cline"] = v["kiro"].clone();
         let cache = load_cache(&v);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&ProviderId::Kiro));
@@ -295,5 +323,20 @@ mod tests {
         ] {
             assert_eq!(probe(id, &a, &dir).status, ProviderStatus::NotDetected);
         }
+    }
+
+    #[test]
+    fn expired_sign_in_does_not_show_a_reset_quota_from_the_recent_cache() {
+        let now = Utc::now();
+        let mut good = snapshot(ProviderId::Kiro);
+        good.status = ProviderStatus::Connected;
+        good.bars.push(bar("Credits", 80., Some(now)));
+        let mut cache = HashMap::from([(good.id, good)]);
+        let mut expired = snapshot(ProviderId::Kiro);
+        expired.status = ProviderStatus::Error;
+        expired.note = Some(EXPIRED.into());
+        let result = with_last_good(expired, &mut cache, now);
+        assert_eq!(result.status, ProviderStatus::NotDetected);
+        assert!(result.bars.is_empty());
     }
 }

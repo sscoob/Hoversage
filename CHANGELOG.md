@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-06
+
+### Added
+
+- Keyboard navigation and visible focus in the flyout. Tab moves between visible controls, Enter or Space activates them, and arrow, Page Up, Page Down, Home, and End keys scroll.
+- The flyout and tray icon respect the Windows animation setting.
+
+### Fixed
+
+- Settings and cached usage are saved atomically. Cached quota respects known reset times, and hidden or cached providers no longer inflate the live count.
+- Refreshes run one at a time, and the GitHub CLI sign-in check times out if it hangs.
+- The flyout fits short monitor work areas, ignores unmatched mouse releases, and reuses its drawing surface while open. Small labels and status badges have clearer contrast.
+- Codex picks the newest recorded usage by event time. Kiro handles reset timestamps in seconds, milliseconds, or ISO 8601. The Mistral Vibe card opens the usage console.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

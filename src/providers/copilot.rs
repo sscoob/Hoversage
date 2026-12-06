@@ -4,6 +4,7 @@ use std::{
     env,
     path::PathBuf,
     process::{Command, Stdio},
+    time::Instant,
 };
 
 fn stored_token(v: &Value) -> Option<&str> {
@@ -38,13 +39,29 @@ fn token(home: &Path) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd
+    let mut child = cmd
         .args(["auth", "token", "--hostname", "github.com"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -59,7 +76,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         auth(
             a.get("https://api.github.com/copilot_internal/user"),
             &token,
-            "Hoversage/0.1",
+            concat!("Hoversage/", env!("CARGO_PKG_VERSION")),
         )
         .call(),
     )?;
@@ -123,6 +140,11 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         let mut b = bar("Copilot", 0., reset);
         b.detail = Some("Unlimited".into());
         s.bars.push(b);
+    } else if s.bars.is_empty() {
+        if quotas.is_empty() {
+            return Err(INVALID);
+        }
+        s.note = Some("No active quota limits".into());
     }
     s.status = ProviderStatus::Connected;
     Ok(())

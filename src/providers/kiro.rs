@@ -117,7 +117,16 @@ fn credits(n: f64) -> String {
     }
 }
 fn epoch(v: &Value) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(number(v)? as i64, 0).or_else(|| date(v))
+    number(v)
+        .and_then(|n| {
+            let secs = if n > 1e12 {
+                (n / 1000.0) as i64
+            } else {
+                n as i64
+            };
+            DateTime::from_timestamp(secs, 0)
+        })
+        .or_else(|| date(v))
 }
 fn first(v: &Value, keys: &[&str]) -> Option<f64> {
     keys.iter().find_map(|k| number(&v[*k]))
@@ -140,7 +149,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
             }
             let mut c = w.chars();
             if let Some(f) = c.next() {
-                out.push(f);
+                out.extend(f.to_uppercase());
                 out.extend(c.flat_map(char::to_lowercase));
             }
         }
@@ -238,5 +247,19 @@ mod tests {
         assert!(fresh(&t, now));
         assert!(!fresh(&t, now + chrono::Duration::minutes(5)));
         assert!(!fresh(&Value::Null, now));
+    }
+
+    #[test]
+    fn epoch_parses_seconds_millis_and_iso8601() {
+        assert_eq!(epoch(&json!(1798761600.0)).unwrap().timestamp(), 1798761600);
+        assert_eq!(
+            epoch(&json!(1798761600000.0)).unwrap().timestamp(),
+            1798761600
+        );
+        assert_eq!(
+            epoch(&json!("2027-01-01T00:00:00Z")).unwrap().timestamp(),
+            1798761600
+        );
+        assert!(epoch(&Value::Null).is_none());
     }
 }

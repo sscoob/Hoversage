@@ -2,6 +2,7 @@
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     path::Path,
+    sync::OnceLock,
 };
 use windows::{
     core::{s, w},
@@ -26,28 +27,50 @@ type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
 const SQLITE_OPEN_READONLY: c_int = 1;
 const SQLITE_ROW: c_int = 100;
 
-/// First column of the first row of `sql` (a constant query, never user input).
-pub fn query_one(db: &Path, sql: &str) -> Option<String> {
-    let path = CString::new(db.to_str()?).ok()?;
-    let sql = CString::new(sql).ok()?;
-    unsafe {
+struct SqliteApi {
+    open: Open,
+    prepare: Prepare,
+    step: Step,
+    text: Text,
+    bytes: Bytes,
+    timeout: Timeout,
+    finalize: Close,
+    close: Close,
+}
+
+fn api() -> Option<&'static SqliteApi> {
+    static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
         let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
         macro_rules! f {
             ($name:expr, $t:ty) => {
-                std::mem::transmute::<_, $t>(GetProcAddress(lib, $name)?)
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(GetProcAddress(
+                    lib, $name,
+                )?)
             };
         }
-        let open: Open = f!(s!("sqlite3_open_v2"), Open);
-        let prepare: Prepare = f!(s!("sqlite3_prepare_v2"), Prepare);
-        let step: Step = f!(s!("sqlite3_step"), Step);
-        let text: Text = f!(s!("sqlite3_column_text"), Text);
-        let bytes: Bytes = f!(s!("sqlite3_column_bytes"), Bytes);
-        let timeout: Timeout = f!(s!("sqlite3_busy_timeout"), Timeout);
-        let finalize: Close = f!(s!("sqlite3_finalize"), Close);
-        let close: Close = f!(s!("sqlite3_close"), Close);
+        Some(SqliteApi {
+            open: f!(s!("sqlite3_open_v2"), Open),
+            prepare: f!(s!("sqlite3_prepare_v2"), Prepare),
+            step: f!(s!("sqlite3_step"), Step),
+            text: f!(s!("sqlite3_column_text"), Text),
+            bytes: f!(s!("sqlite3_column_bytes"), Bytes),
+            timeout: f!(s!("sqlite3_busy_timeout"), Timeout),
+            finalize: f!(s!("sqlite3_finalize"), Close),
+            close: f!(s!("sqlite3_close"), Close),
+        })
+    })
+    .as_ref()
+}
 
+/// First column of the first row of `sql` (a constant query, never user input).
+pub fn query_one(db: &Path, sql: &str) -> Option<String> {
+    let api = api()?;
+    let path = CString::new(db.to_str()?).ok()?;
+    let sql = CString::new(sql).ok()?;
+    unsafe {
         let mut conn = std::ptr::null_mut();
-        let rc = open(
+        let rc = (api.open)(
             path.as_ptr(),
             &mut conn,
             SQLITE_OPEN_READONLY,
@@ -55,25 +78,25 @@ pub fn query_one(db: &Path, sql: &str) -> Option<String> {
         );
         if rc != 0 {
             if !conn.is_null() {
-                close(conn);
+                (api.close)(conn);
             }
             return None;
         }
-        timeout(conn, 2000);
+        (api.timeout)(conn, 2000);
         let mut stmt = std::ptr::null_mut();
         let mut out = None;
-        if prepare(conn, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 {
-            if step(stmt) == SQLITE_ROW {
-                let p = text(stmt, 0);
-                let n = bytes(stmt, 0);
+        if (api.prepare)(conn, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 {
+            if (api.step)(stmt) == SQLITE_ROW {
+                let p = (api.text)(stmt, 0);
+                let n = (api.bytes)(stmt, 0);
                 if !p.is_null() && n >= 0 {
                     let v = std::slice::from_raw_parts(p, n as usize);
                     out = String::from_utf8(v.to_vec()).ok();
                 }
             }
-            finalize(stmt);
+            (api.finalize)(stmt);
         }
-        close(conn);
+        (api.close)(conn);
         out
     }
 }

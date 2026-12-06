@@ -24,7 +24,11 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
             session.record(&v, &mut summary, today)
         });
         summary.today_sessions += u32::from(session.active);
-        if fallback.is_none() {
+        if session
+            .latest
+            .as_ref()
+            .is_some_and(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
+        {
             fallback = session.latest;
         }
     }
@@ -35,13 +39,26 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     }) {
         Ok(()) => Ok(()),
         Err(error) => {
-            if let Some(v) = fallback {
-                parse(&v, true, None, s)?;
-                s.note = Some("Last recorded session limits".into());
-                Ok(())
-            } else {
-                Err(error)
+            if let Some((recorded_at, limits)) = fallback {
+                let mut cached = snapshot(ProviderId::Codex);
+                if parse(&limits, true, None, &mut cached).is_ok() {
+                    let now = Utc::now();
+                    cached.bars.retain(|b| {
+                        b.resets_at.map_or_else(
+                            || now - recorded_at < chrono::Duration::hours(CACHE_HOURS),
+                            |reset| reset > now,
+                        )
+                    });
+                    if !cached.bars.is_empty() {
+                        cached.fetched_at = recorded_at;
+                        cached.local_tokens = s.local_tokens.take();
+                        cached.note = Some("Last recorded session limits".into());
+                        *s = cached;
+                        return Ok(());
+                    }
+                }
             }
+            Err(error)
         }
     }
 }
@@ -49,7 +66,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
 struct Session {
     max: u64,
     active: bool,
-    latest: Option<Value>,
+    latest: Option<(DateTime<Utc>, Value)>,
 }
 impl Session {
     fn record(&mut self, v: &Value, summary: &mut TokenSummary, today: NaiveDate) {
@@ -57,16 +74,20 @@ impl Session {
         if v["type"] != "event_msg" || p["type"] != "token_count" {
             return;
         }
+        let Some(ts) = date(&v["timestamp"]) else {
+            return;
+        };
         if ["primary", "secondary"]
             .iter()
             .any(|k| number(&p["rate_limits"][k]["used_percent"]).is_some())
+            && self
+                .latest
+                .as_ref()
+                .is_none_or(|(previous, _)| ts >= *previous)
         {
-            self.latest = Some(p["rate_limits"].clone());
+            self.latest = Some((ts, p["rate_limits"].clone()));
         }
-        if let (Some(ts), Some(total)) = (
-            date(&v["timestamp"]),
-            p["info"]["total_token_usage"]["total_tokens"].as_u64(),
-        ) {
+        if let Some(total) = p["info"]["total_token_usage"]["total_tokens"].as_u64() {
             let delta = total.saturating_sub(self.max);
             self.max = self.max.max(total);
             self.active |= logs::add(summary, today, ts, delta);
@@ -196,7 +217,9 @@ mod tests {
             (15, 25, true)
         );
         let mut s = snapshot(ProviderId::Codex);
-        parse(&session.latest.unwrap(), true, None, &mut s).unwrap();
+        let (recorded_at, limits) = session.latest.unwrap();
+        assert_eq!(recorded_at, now);
+        parse(&limits, true, None, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Stale);
         assert_eq!(s.bars[0].label, "1h Window");
         assert_eq!(s.bars[0].used_percent, 8.);
