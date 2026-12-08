@@ -1,8 +1,8 @@
 [package]
 name = "hoversage"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
-description = "Ultra-lightweight Windows system tray app displaying live AI subscription usage across Claude Code, Codex, Google Antigravity, GitHub Copilot, Kiro, Cline, and Mistral Vibe."
+description = "Ultra-lightweight Windows system tray app displaying live AI subscription usage across Claude Code, Codex, Google Antigravity, GitHub Copilot, Kiro, Cline, Mistral Vibe, OpenCode, and Kilo."
 license = "MIT"
 repository = "https://github.com/sscoob/Hoversage"
 
@@ -25,6 +25,7 @@ windows = { version = "0.58", features = [
     "Win32_Security_Credentials",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",

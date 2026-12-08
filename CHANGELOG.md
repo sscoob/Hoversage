@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+
+- OpenCode and Kilo cards: today and 7-day tokens, today's sessions, and spend this week, read from each app's own database.
+- Gemini CLI renews an expired "Login with Google" in memory, skips API key and Vertex AI modes, and says when Google no longer supports the sign-in.
+
+### Fixed
+
+- Google Antigravity shows all four limits (Gemini and Claude & GPT, 5h and weekly) live without the Antigravity app open. Hoversage briefly runs a hidden, private `agy` language server with your Antigravity login, then closes it.
+
 ## [0.3.1] - 2026-12-06
 
 ### Added

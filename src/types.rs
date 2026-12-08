@@ -12,6 +12,9 @@ pub enum ProviderId {
     Kiro,
     Cline,
     MistralVibe,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Kilo,
 }
 
 impl ProviderId {
@@ -25,6 +28,8 @@ impl ProviderId {
             ProviderId::Kiro => "Kiro",
             ProviderId::Cline => "Cline",
             ProviderId::MistralVibe => "Mistral Vibe",
+            ProviderId::OpenCode => "OpenCode",
+            ProviderId::Kilo => "Kilo",
         }
     }
 
@@ -38,6 +43,8 @@ impl ProviderId {
             ProviderId::Kiro => "Kiro",
             ProviderId::Cline => "Cline",
             ProviderId::MistralVibe => "Vibe",
+            ProviderId::OpenCode => "OpenCode",
+            ProviderId::Kilo => "Kilo",
         }
     }
 
@@ -51,6 +58,8 @@ impl ProviderId {
             ProviderId::Kiro,
             ProviderId::Cline,
             ProviderId::MistralVibe,
+            ProviderId::OpenCode,
+            ProviderId::Kilo,
         ]
     }
 }

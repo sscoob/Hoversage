@@ -5,6 +5,7 @@ mod codex;
 mod copilot;
 mod gemini;
 mod kiro;
+mod localdb;
 mod logs;
 mod sqlite;
 mod vibe;
@@ -100,6 +101,8 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         ProviderId::Kiro => kiro::fetch(a, home, &mut s),
         ProviderId::Cline => cline::fetch(a, home, &mut s),
         ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
+        ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),
+        ProviderId::Kilo => localdb::fetch(home, "kilo", &mut s),
     };
     if let Err(msg) = result {
         s.status = ProviderStatus::Error;

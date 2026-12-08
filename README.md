@@ -21,12 +21,14 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 | :--- | :--- | :--- |
 | **Claude Code** | 5h session & 7d weekly quota, Opus/Sonnet/Extra usage, reset timers, today & 7d local tokens | `~/.claude/.credentials.json` + `~/.claude/projects/` |
 | **OpenAI Codex** | Shared monthly credit allowance, 5h & 7d rate limits, reset timers, today & 7d local tokens (+ cached session fallback) | `~/.codex/auth.json` + `~/.codex/sessions/` |
-| **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app (local quota summary), else Antigravity OAuth refresh config (`acp_token.json`) |
+| **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app; if it is closed, a hidden, short-lived `agy` (Antigravity CLI, e.g. installed by T3 Code) signed in with your Antigravity Google login; else Antigravity OAuth refresh config (`acp_token.json`) |
 | **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
-| **Gemini CLI** | Cloud Code Assist quota pools (shown when an active token is present) | `~/.gemini/oauth_creds.json` |
+| **Gemini CLI** | Cloud Code Assist quota pools when Gemini CLI uses "Login with Google" (renews an expired login in memory with the installed Gemini CLI's own OAuth client). Google has ended this for most personal accounts, and the card says so | `~/.gemini/oauth_creds.json` + `~/.gemini/settings.json` |
 | **Kiro** | Plan tier, monthly credits used of your allowance (plus trial/bonus credits when you have them), reset date | Kiro CLI login (`%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, read-only) |
 | **Cline** | Pay-as-you-go credit balance in dollars, same as the Cline app | `~/.cline/data/settings/providers.json` |
 | **Mistral Vibe** | Plan tier (Mistral only shows Vibe usage on console.mistral.ai, not to API keys) | Vibe's API key in Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
+| **OpenCode** | Today & 7d tokens, today's sessions, and spend this week (when not on free models) | `~/.local/share/opencode/opencode.db` (read-only) |
+| **Kilo** | Today & 7d tokens, today's sessions, and spend this week (when not on free models) | `~/.local/share/kilo/kilo.db` (read-only) |
 
 Kiro and Cline refresh their own logins while they run. If one has been closed for a while, Hoversage keeps showing its last numbers (nothing was used in the meantime) until a limit resets.
 

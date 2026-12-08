@@ -2174,9 +2174,9 @@ mod tests {
         // Card 7 still animating at 0.60s when reduced motion is OFF
         assert!(reveal(0.60, 7, false) < 1.0);
         assert_eq!(reveal(0.70, 7, false), 1.0);
-        // Settings popup height accommodates all 8 providers without clipping
-        let expected_h = HEADER_H + settings_body_height_dip() + FOOTER_H;
-        assert!(expected_h <= MAX_POPUP_HEIGHT_DIP);
+        // Settings grows with the provider list up to the popup cap, then scrolls
+        let expected_h =
+            (HEADER_H + settings_body_height_dip() + FOOTER_H).min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
             D2dRenderer::desired_height_dip(
                 &UsageReport::empty(),
