@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- Appearance can follow the Windows light/dark setting (new default), and switches live when Windows does.
+- Limit alerts: a Windows notification when a limit passes 80%, 95%, or runs out. Toggle in Settings or the tray menu.
+- Copy Usage Summary (tray menu or `Ctrl+C`) puts a readable report on the clipboard.
+- Keyboard shortcuts: `R`/`F5` refresh, `T` theme, `P` % used/left, `S` settings, `Esc` leaves Settings first.
+- Hover a usage bar for its exact local reset time. Click a provider's name to open its usage page.
+- Tray menu shows the version and adds Copy Usage Summary, Settings, Limit Alerts, and Check for Updates. Middle-click the tray icon to refresh.
+- Launching a new copy from another folder takes over from the running one, and Start with Windows follows the current exe.
+- Last numbers appear the instant Hoversage starts (marked Cached if older than 10 minutes) while the first sync runs.
+- Refreshes a few seconds after waking from sleep, right after a visible limit resets, and when opening the flyout on data over a minute old.
+- Usage numbers turn amber/red as a limit runs low, so a nearly empty "% left" bar still reads as a warning.
+
+### Fixed
+
+- Claude Code tokens now include subagent transcripts, which were missed before.
+- An expired Claude Code login shows the last numbers as Cached instead of an "Account access denied" error.
+- Percentages no longer round to "100%" or "0%" while some quota is still used or left (e.g. 249/250 credits reads 99%).
+- Start with Windows reads Task Manager's "Disabled" state, and turning it on in Hoversage clears it.
+- Hidden providers are no longer read or contacted in the background.
+- The tooltip no longer cuts off mid-line with many providers; it shows each tool's tightest limit and "+N" for the rest.
+- A cached card drops a window once it has reset instead of hiding the whole card.
+- The empty-state hint now matches the supported providers.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

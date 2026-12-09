@@ -2,10 +2,12 @@ use crate::autostart;
 use crate::config::{AppConfig, PercentDisplay, ThemeMode};
 use crate::icon::{create_tray_icon, fill_for, IconFrame};
 use crate::providers;
+use crate::report_text;
 use crate::types::{ProviderStatus, UsageReport};
 use crate::ui::renderer::{
     D2dRenderer, HitZone, UiAction, UiState, ViewMode, HEADER_H, POPUP_WIDTH_DIP,
 };
+use chrono::Utc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
@@ -29,28 +31,29 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT,
-    WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
+    WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CLASS_NAME: PCWSTR = w!("HoversageFlyoutWindow");
@@ -64,6 +67,10 @@ const TIMER_REFRESH_ID: usize = 1;
 const TIMER_TICK_ID: usize = 2;
 const TIMER_ANIM_ID: usize = 3;
 const TIMER_ICON_ID: usize = 4;
+/// One-shot: refresh just after a limit's reset time, or a few seconds after waking from sleep.
+const TIMER_SOON_ID: usize = 5;
+const TIMER_FLASH_ID: usize = 6;
+const RELEASES_URL: &str = "https://github.com/sscoob/Hoversage/releases/latest";
 const ICON_FRAME_MS: u32 = 40;
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -84,6 +91,99 @@ const MENU_OPEN: usize = 1001;
 const MENU_REFRESH: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
 const MENU_QUIT: usize = 1004;
+const MENU_COPY: usize = 1005;
+const MENU_SETTINGS: usize = 1006;
+const MENU_ALERTS: usize = 1007;
+const MENU_UPDATES: usize = 1008;
+
+/// Windows' app theme (Settings > Personalization > Colors), dark if unknown.
+fn system_theme() -> ThemeMode {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    if ok && value == 1 {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+fn open_url(hwnd: HWND, url: &str) {
+    let url = windows::core::HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(hwnd, w!("open"), &url, None, None, SW_SHOW) };
+    if result.0 as usize <= 32 {
+        eprintln!("Could not open the browser");
+    }
+}
+
+fn copy_text(hwnd: HWND, text: &str) -> bool {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let mut ok = false;
+        if EmptyClipboard().is_ok() {
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    ok = SetClipboardData(CF_UNICODETEXT, HANDLE(mem.0)).is_ok();
+                }
+                if !ok {
+                    let _ = windows::Win32::Foundation::GlobalFree(mem);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Full path of the process that owns `hwnd`.
+fn window_exe(hwnd: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        ok.then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
 
 pub struct RunOptions {
     pub open_on_start: bool,
@@ -161,6 +261,8 @@ struct AppState {
     icon_fill: (f32, f32, Instant),
     icon_hover_at: Option<Instant>,
     icon_timer_on: bool,
+    /// Footer confirmation and when it was set.
+    flash: Option<(&'static str, Instant)>,
 }
 
 impl AppState {
@@ -227,40 +329,96 @@ impl AppState {
     }
 
     fn build_tooltip(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        for p in &self.report.providers {
-            if self.config.hidden_providers.contains(&p.id) {
-                continue;
-            }
-            if !matches!(
-                p.status,
-                ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
-            ) {
-                continue;
-            }
-            if let Some(first) = p.bars.first() {
-                let pct = match self.config.percent_display {
-                    PercentDisplay::Used => format!("{:.0}%", first.used_percent.round()),
-                    PercentDisplay::Remaining => {
-                        format!("{:.0}% left", first.remaining_percent().round())
-                    }
-                };
-                parts.push(format!("{}: {}", p.id.short_name(), pct));
+        report_text::tooltip(
+            &self.report,
+            &self.config.hidden_providers,
+            self.config.percent_display,
+            self.is_refreshing,
+        )
+    }
+
+    /// Follow Windows' theme when set to System. Returns true if the colors changed.
+    fn resolve_theme(&mut self) -> bool {
+        if !self.config.theme_follows_system {
+            return false;
+        }
+        let theme = system_theme();
+        let changed = theme != self.config.theme;
+        self.config.theme = theme;
+        changed
+    }
+
+    fn show_flash(&mut self, text: &'static str) {
+        self.flash = Some((text, Instant::now()));
+        unsafe {
+            SetTimer(self.hwnd, TIMER_FLASH_ID, 2200, None);
+        }
+        self.request_repaint();
+    }
+
+    fn copy_summary(&mut self) {
+        let text = report_text::summary(&self.report, &self.config.hidden_providers, Utc::now());
+        if copy_text(self.hwnd, &text) {
+            self.show_flash("Copied usage summary");
+        } else {
+            self.show_flash("Could not copy to clipboard");
+        }
+    }
+
+    /// Windows notification for limits that just crossed 80%, 95%, or ran out.
+    fn alert(&self, lines: &[String]) {
+        if lines.is_empty() || !self.config.limit_alerts || !self.tray_added {
+            return;
+        }
+        let title = if lines.iter().any(|l| l.ends_with("used up")) {
+            "Usage limit reached"
+        } else {
+            "Usage limit getting close"
+        };
+        let mut body = lines.iter().take(4).cloned().collect::<Vec<_>>().join("\n");
+        if lines.len() > 4 {
+            body.push_str(&format!("\n+{} more", lines.len() - 4));
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_WARNING,
+            ..Default::default()
+        };
+        for (dst, src) in [
+            (&mut nid.szInfoTitle[..], title),
+            (&mut nid.szInfo[..], body.as_str()),
+        ] {
+            for (i, ch) in src.encode_utf16().take(dst.len() - 1).enumerate() {
+                dst[i] = ch;
             }
         }
-        if parts.is_empty() {
-            if self.is_refreshing {
-                "Hoversage - Syncing AI usage...".to_string()
-            } else {
-                "Hoversage - Click to view AI usage".to_string()
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    /// Refresh shortly after the next visible limit resets, if that comes before the regular one.
+    fn schedule_reset_refresh(&self) {
+        let now = Utc::now();
+        let next = self
+            .report
+            .providers
+            .iter()
+            .filter(|p| !self.config.hidden_providers.contains(&p.id))
+            .flat_map(|p| p.bars.iter().filter_map(|b| b.resets_at))
+            .filter(|r| *r > now)
+            .min();
+        let regular_ms = self.config.refresh_interval_secs.clamp(30, 3600) as i64 * 1000;
+        if let Some(ms) = next
+            .map(|r| (r - now).num_milliseconds() + 20_000)
+            .filter(|ms| *ms < regular_ms)
+        {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_SOON_ID, ms.max(5_000) as u32, None);
             }
-        } else {
-            let mut tip = String::from("Hoversage\n");
-            for chunk in parts.chunks(2) {
-                tip.push_str(&chunk.join(" · "));
-                tip.push('\n');
-            }
-            tip.trim_end().to_string()
         }
     }
 
@@ -398,9 +556,10 @@ impl AppState {
         }
         let shared = Arc::clone(&self.shared_result);
         let hwnd_raw = self.hwnd.0 as isize;
+        let hidden = self.config.hidden_providers.clone();
 
         let worker = std::thread::Builder::new().spawn(move || {
-            let report = providers::fetch_all();
+            let report = providers::fetch_all(&hidden);
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
             unsafe {
                 let _ = PostMessageW(
@@ -428,8 +587,12 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(report) = report {
+            let crossed =
+                report_text::crossings(&self.report, &report, &self.config.hidden_providers);
             self.report = report;
             self.is_refreshing = false;
+            self.alert(&crossed);
+            self.schedule_reset_refresh();
             self.add_or_update_tray(false);
             if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                 self.position_and_resize(Place::Keep, false);
@@ -520,6 +683,10 @@ impl AppState {
 
     fn show_popup(&mut self, anchor_cursor: bool) {
         self.scroll_y = 0.0;
+        // Opening after a while away: fetch fresh numbers while the saved ones show.
+        if (Utc::now() - self.report.updated_at).num_seconds() > 60 {
+            self.trigger_refresh();
+        }
         let now = Instant::now();
         self.shown_at = now;
         self.intro_at = now;
@@ -588,16 +755,36 @@ impl AppState {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
+            let check = |on: bool| {
+                if on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                }
+            };
+            let version =
+                windows::core::HSTRING::from(format!("Hoversage {}", env!("CARGO_PKG_VERSION")));
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &version);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open Hoversage"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh Now"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY, w!("Copy Usage Summary"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let auto_flags = if self.autostart_enabled {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let _ = AppendMenuW(menu, auto_flags, MENU_AUTOSTART, w!("Start with Windows"));
+            let _ = AppendMenuW(
+                menu,
+                check(self.autostart_enabled),
+                MENU_AUTOSTART,
+                w!("Start with Windows"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                check(self.config.limit_alerts),
+                MENU_ALERTS,
+                w!("Limit Alerts"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, w!("Check for Updates"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
 
             let mut pt = POINT { x: 0, y: 0 };
@@ -654,10 +841,17 @@ impl AppState {
                 self.trigger_refresh();
             }
             UiAction::ToggleTheme => {
+                self.config.theme_follows_system = false;
                 self.config.theme = match self.config.theme {
                     ThemeMode::Dark => ThemeMode::Light,
                     ThemeMode::Light => ThemeMode::Dark,
                 };
+                self.config.save();
+                self.sync_dwm_style();
+                self.request_repaint();
+            }
+            UiAction::CycleTheme => {
+                self.config.cycle_theme(system_theme());
                 self.config.save();
                 self.sync_dwm_style();
                 self.request_repaint();
@@ -704,9 +898,19 @@ impl AppState {
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
+            UiAction::ToggleLimitAlerts => {
+                self.config.limit_alerts = !self.config.limit_alerts;
+                self.config.save();
+                self.request_repaint();
+            }
             UiAction::ToggleProviderVisibility(pid) => {
                 if self.config.hidden_providers.contains(&pid) {
                     self.config.hidden_providers.remove(&pid);
+                    // Hidden providers are not checked, so fetch this one now.
+                    if !self.report.providers.iter().any(|p| p.id == pid) {
+                        self.config.save();
+                        self.trigger_refresh();
+                    }
                 } else {
                     self.config.hidden_providers.insert(pid);
                 }
@@ -715,19 +919,11 @@ impl AppState {
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
-            UiAction::OpenVibeConsole => unsafe {
-                let result = ShellExecuteW(
-                    self.hwnd,
-                    w!("open"),
-                    w!("https://console.mistral.ai"),
-                    None,
-                    None,
-                    SW_SHOW,
-                );
-                if result.0 as usize <= 32 {
-                    eprintln!("Could not open the Mistral console");
+            UiAction::OpenUsagePage(pid) => {
+                if let Some(url) = pid.usage_url() {
+                    open_url(self.hwnd, url);
                 }
-            },
+            }
         }
     }
 
@@ -752,6 +948,7 @@ impl AppState {
                 intro_t: self.intro_at.elapsed().as_secs_f32(),
                 time: self.started.elapsed().as_secs_f32(),
                 reduced_motion: is_reduced_motion(self.force_reduced_motion),
+                flash: self.flash.map(|(text, _)| text),
             };
 
             if let Ok(outcome) = self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state) {
@@ -791,19 +988,45 @@ pub fn run(options: RunOptions) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Single-instance check (skip only if --keep-open preview mode)
+        // Single instance (skipped in --keep-open preview mode). Launching the same exe
+        // again opens the running popup; a copy from another folder (a new download)
+        // takes over from the running one.
         let _mutex_handle = if !options.keep_open {
-            let h = CreateMutexW(None, false, w!("Local\\HoversageSingleInstance"))
-                .map_err(|e| format!("Mutex error: {}", e))?;
-            let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-            let handle = MutexHandle(h);
-            if already_running {
-                if let Ok(existing) = FindWindowW(CLASS_NAME, None) {
-                    if !existing.0.is_null() {
-                        let _ = PostMessageW(existing, WM_APP_SHOW_POPUP, WPARAM(0), LPARAM(0));
+            let acquire = || -> Result<(MutexHandle, bool), String> {
+                let h = CreateMutexW(None, false, w!("Local\\HoversageSingleInstance"))
+                    .map_err(|e| format!("Mutex error: {}", e))?;
+                Ok((MutexHandle(h), GetLastError() == ERROR_ALREADY_EXISTS))
+            };
+            let (mut handle, mut running) = acquire()?;
+            if running {
+                let existing = FindWindowW(CLASS_NAME, None)
+                    .ok()
+                    .filter(|h| !h.0.is_null());
+                let this = std::env::current_exe().ok();
+                let other = existing.and_then(window_exe);
+                let replace = match (&this, &other) {
+                    (Some(a), Some(b)) => !a
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy()),
+                    _ => false,
+                };
+                if let (true, Some(old)) = (replace, existing) {
+                    let _ = PostMessageW(old, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    for _ in 0..50 {
+                        drop(handle);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        (handle, running) = acquire()?;
+                        if !running {
+                            break;
+                        }
                     }
                 }
-                return Ok(());
+                if running {
+                    if let Some(existing) = existing {
+                        let _ = PostMessageW(existing, WM_APP_SHOW_POPUP, WPARAM(0), LPARAM(0));
+                    }
+                    return Ok(());
+                }
             }
             Some(handle)
         } else {
@@ -833,14 +1056,20 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
         let renderer = D2dRenderer::new().map_err(|e| format!("Direct2D init failed: {}", e))?;
         let config = AppConfig::load();
+        if !options.keep_open {
+            autostart::sync_path();
+        }
         let autostart_enabled = autostart::is_enabled();
+        // Last saved numbers appear instantly; the first sync replaces them seconds later.
+        let report =
+            providers::cached_report(&config.hidden_providers).unwrap_or_else(UsageReport::empty);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let mut state = Box::new(AppState {
             hwnd: HWND::default(),
             renderer,
             config,
-            report: UsageReport::empty(),
+            report,
             shared_result: Arc::new(Mutex::new(None)),
             is_refreshing: false,
             view: ViewMode::Dashboard,
@@ -866,6 +1095,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             icon_fill: (0.0, 0.0, Instant::now()),
             icon_hover_at: None,
             icon_timer_on: false,
+            flash: None,
         });
 
         let state_ptr = &mut *state as *mut AppState;
@@ -888,6 +1118,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
         let app = &mut *state_ptr;
         app.hwnd = hwnd;
+        app.resolve_theme();
         app.sync_dwm_style();
         app.add_or_update_tray(true);
         app.reset_refresh_timer();
@@ -1002,6 +1233,7 @@ unsafe extern "system" fn wnd_proc(
             match event {
                 WM_LBUTTONUP => state.toggle_popup(),
                 WM_RBUTTONUP => state.show_context_menu(),
+                WM_MBUTTONUP => state.trigger_refresh(),
                 WM_MOUSEMOVE => {
                     // Hover glow on the tray icon (at most once per 1.5s)
                     if state
@@ -1038,6 +1270,16 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 TIMER_ICON_ID => state.tick_icon(),
+                TIMER_SOON_ID => {
+                    let _ = KillTimer(hwnd, TIMER_SOON_ID);
+                    state.finish_refresh();
+                    state.trigger_refresh();
+                }
+                TIMER_FLASH_ID => {
+                    let _ = KillTimer(hwnd, TIMER_FLASH_ID);
+                    state.flash = None;
+                    state.request_repaint();
+                }
                 TIMER_TICK_ID if IsWindowVisible(hwnd).as_bool() => state.request_repaint(),
                 _ => {}
             }
@@ -1049,6 +1291,15 @@ unsafe extern "system" fn wnd_proc(
                 MENU_OPEN => state.show_popup(false),
                 MENU_REFRESH => state.trigger_refresh(),
                 MENU_AUTOSTART => state.handle_action(UiAction::ToggleAutostart),
+                MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
+                MENU_COPY => state.copy_summary(),
+                MENU_UPDATES => open_url(hwnd, RELEASES_URL),
+                MENU_SETTINGS => {
+                    if state.view != ViewMode::Settings {
+                        state.view = ViewMode::Settings;
+                    }
+                    state.show_popup(false);
+                }
                 MENU_QUIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1063,9 +1314,44 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            // Windows switched light/dark (or another setting): follow it if set to System.
+            if state.resolve_theme() {
+                state.sync_dwm_style();
+                state.add_or_update_tray(false);
+                state.request_repaint();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_POWERBROADCAST => {
+            // Back from sleep: numbers may be hours old. Give the network a moment first.
+            const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC {
+                SetTimer(hwnd, TIMER_SOON_ID, 6_000, None);
+            }
+            LRESULT(1)
+        }
         WM_KEYDOWN => {
+            let first = lparam.0 & (1 << 30) == 0;
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             match wparam.0 as u16 {
+                k if k == VK_ESCAPE.0 && state.view == ViewMode::Settings => {
+                    state.handle_action(UiAction::ToggleSettings)
+                }
                 k if k == VK_ESCAPE.0 => state.hide_popup(),
+                k if k == u16::from(b'C') && ctrl && first => state.copy_summary(),
+                k if (k == u16::from(b'R') || k == VK_F5.0) && first => {
+                    state.handle_action(UiAction::Refresh)
+                }
+                k if k == u16::from(b'T') && !ctrl && first => {
+                    state.handle_action(UiAction::ToggleTheme)
+                }
+                k if k == u16::from(b'S') && !ctrl && first => {
+                    state.handle_action(UiAction::ToggleSettings)
+                }
+                k if k == u16::from(b'P') && !ctrl && first => {
+                    state.handle_action(UiAction::TogglePercentDisplay)
+                }
                 k if k == VK_TAB.0 => state.focus_next(GetKeyState(VK_SHIFT.0 as i32) < 0),
                 k if k == VK_RETURN.0 || k == VK_SPACE.0 => {
                     if lparam.0 & (1 << 30) == 0 {
@@ -1236,6 +1522,8 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_TICK_ID);
             let _ = KillTimer(hwnd, TIMER_ANIM_ID);
             let _ = KillTimer(hwnd, TIMER_ICON_ID);
+            let _ = KillTimer(hwnd, TIMER_SOON_ID);
+            let _ = KillTimer(hwnd, TIMER_FLASH_ID);
             state.remove_tray();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);

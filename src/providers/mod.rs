@@ -14,7 +14,7 @@ use crate::types::*;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     path::Path,
     sync::{Mutex, OnceLock},
@@ -108,19 +108,8 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         s.status = ProviderStatus::Error;
         s.note = Some(msg.into());
     }
-    // Persisted (usage numbers only, never tokens) so a restart during an outage still shows data.
-    let file = dirs::config_dir().map(|d| d.join("Hoversage").join("last_good.json"));
-    let mut cache = LAST_GOOD
-        .get_or_init(|| {
-            Mutex::new(
-                file.as_ref()
-                    .and_then(|f| read(f))
-                    .map(|v| load_cache(&v))
-                    .unwrap_or_default(),
-            )
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let file = cache_file();
+    let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let fresh = matches!(
         s.status,
         ProviderStatus::Connected | ProviderStatus::RateLimited
@@ -132,6 +121,54 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         }
     }
     shown
+}
+
+// Persisted (usage numbers only, never tokens) so a restart during an outage still shows data.
+fn cache_file() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("Hoversage").join("last_good.json"))
+}
+
+fn last_good() -> &'static Mutex<HashMap<ProviderId, ProviderSnapshot>> {
+    LAST_GOOD.get_or_init(|| {
+        Mutex::new(
+            cache_file()
+                .and_then(|f| read(&f))
+                .map(|v| load_cache(&v))
+                .unwrap_or_default(),
+        )
+    })
+}
+
+/// Last saved numbers, shown the moment Hoversage starts while the first sync runs.
+/// Anything older than a few minutes is marked Cached so it never passes as live.
+pub fn cached_report(skip: &HashSet<ProviderId>) -> Option<UsageReport> {
+    let now = Utc::now();
+    let cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+    let providers: Vec<_> = ProviderId::all()
+        .iter()
+        .filter(|id| !skip.contains(id))
+        .filter_map(|id| cache.get(id))
+        .filter(|s| now - s.fetched_at < chrono::Duration::hours(CACHE_HOURS))
+        .map(|s| fresh_or_cached(s.clone(), now))
+        .collect();
+    let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
+    Some(UsageReport {
+        providers,
+        updated_at,
+    })
+}
+
+fn fresh_or_cached(mut s: ProviderSnapshot, now: DateTime<Utc>) -> ProviderSnapshot {
+    // Windows that already reset no longer show their old numbers.
+    s.bars.retain(|b| b.resets_at.is_none_or(|r| r > now));
+    if now - s.fetched_at >= chrono::Duration::minutes(10) {
+        s.status = ProviderStatus::Stale;
+        s.note = Some(format!(
+            "Last synced {} ago",
+            format_elapsed(now, s.fetched_at)
+        ));
+    }
+    s
 }
 
 /// Entry by entry, so a provider this build does not know (another version wrote it)
@@ -165,15 +202,17 @@ fn with_last_good(
         }
         ProviderStatus::Error => match cache.get(&s.id) {
             // An expired login means the app has not run since, so the last numbers still
-            // hold until one of their windows resets.
+            // hold, each until its own window resets.
             Some(old)
                 if if s.note.as_deref() == Some(EXPIRED) {
-                    old.bars.iter().all(|b| b.resets_at.is_none_or(|r| r > now))
+                    old.bars.iter().any(|b| b.resets_at.is_none_or(|r| r > now))
+                        || (old.bars.is_empty() && old.badge.is_some())
                 } else {
                     now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS)
                 } =>
             {
                 let mut old = old.clone();
+                old.bars.retain(|b| b.resets_at.is_none_or(|r| r > now));
                 old.status = ProviderStatus::Stale;
                 old.note = Some(format!(
                     "Last synced {} ago",
@@ -193,12 +232,14 @@ fn with_last_good(
     }
 }
 
-pub fn fetch_all() -> UsageReport {
+/// Check every provider except `skip` (hidden in Settings: never read or contacted).
+pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
     let a = agent();
     let home = dirs::home_dir();
     let providers = std::thread::scope(|scope| {
         let jobs: Vec<_> = ProviderId::all()
             .iter()
+            .filter(|id| !skip.contains(id))
             .map(|&id| {
                 (
                     id,
@@ -276,6 +317,25 @@ mod tests {
         }
     }
     #[test]
+    fn startup_cache_marks_old_data_and_drops_reset_windows() {
+        let now = Utc::now();
+        let mut s = snapshot(ProviderId::Claude);
+        s.status = ProviderStatus::Connected;
+        s.bars
+            .push(bar("5h", 40., Some(now - chrono::Duration::minutes(1))));
+        s.bars
+            .push(bar("7d", 20., Some(now + chrono::Duration::days(1))));
+        let recent = fresh_or_cached(s.clone(), now);
+        assert_eq!(
+            (recent.status, recent.bars.len()),
+            (ProviderStatus::Connected, 1)
+        );
+        s.fetched_at = now - chrono::Duration::minutes(30);
+        let old = fresh_or_cached(s, now);
+        assert_eq!(old.status, ProviderStatus::Stale);
+        assert_eq!(old.note.as_deref(), Some("Last synced 30m ago"));
+    }
+    #[test]
     fn cache_skips_unknown_providers() {
         let mut good = snapshot(ProviderId::Kiro);
         good.status = ProviderStatus::Connected;
@@ -306,6 +366,20 @@ mod tests {
             with_last_good(expired.clone(), &mut cache, day2).status,
             ProviderStatus::Stale
         );
+        // A window that already reset drops out; the others stay
+        let mut two = snapshot(ProviderId::Kiro);
+        two.status = ProviderStatus::Connected;
+        two.bars
+            .push(bar("5h", 50., Some(now + chrono::Duration::hours(1))));
+        two.bars
+            .push(bar("7d", 20., Some(now + chrono::Duration::days(3))));
+        with_last_good(two, &mut cache, now);
+        let later = with_last_good(
+            expired.clone(),
+            &mut cache,
+            now + chrono::Duration::hours(2),
+        );
+        assert_eq!((later.status, later.bars.len()), (ProviderStatus::Stale, 1));
         let day4 = now + chrono::Duration::days(4);
         assert_eq!(
             with_last_good(expired, &mut cache, day4).status,

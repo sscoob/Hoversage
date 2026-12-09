@@ -48,6 +48,18 @@ impl ProviderId {
         }
     }
 
+    /// The provider's own usage or billing page, when it has a reliable one.
+    pub fn usage_url(self) -> Option<&'static str> {
+        match self {
+            ProviderId::Claude => Some("https://claude.ai/settings/usage"),
+            ProviderId::Codex => Some("https://chatgpt.com/codex/settings/usage"),
+            ProviderId::Copilot => Some("https://github.com/settings/copilot"),
+            ProviderId::Cline => Some("https://app.cline.bot"),
+            ProviderId::MistralVibe => Some("https://console.mistral.ai"),
+            _ => None,
+        }
+    }
+
     pub fn all() -> &'static [ProviderId] {
         &[
             ProviderId::Claude,
@@ -176,6 +188,33 @@ pub fn format_reset_countdown(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> S
     }
 }
 
+/// Whole percent that never claims "100" or "0" while some quota is still used or left,
+/// e.g. 99.6 -> "99", 0.3 -> "<1".
+pub fn format_percent(v: f64) -> String {
+    match v {
+        v if v.is_nan() || v <= 0.0 => "0".into(),
+        v if v < 0.5 => "<1".into(),
+        v if v >= 100.0 => "100".into(),
+        v if v >= 99.5 => "99".into(),
+        v => format!("{:.0}", v),
+    }
+}
+
+/// Local wall-clock time of a reset, e.g. "3:05 PM", "Tue 3:05 PM", "Dec 15".
+pub fn format_reset_at(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    use chrono::Local;
+    let at = resets_at.with_timezone(&Local);
+    let today = now.with_timezone(&Local).date_naive();
+    let days = (at.date_naive() - today).num_days();
+    let time = at.format("%-I:%M %p");
+    match days {
+        0 => format!("today {time}"),
+        1 => format!("tomorrow {time}"),
+        2..=6 => format!("{} {time}", at.format("%a")),
+        _ => at.format("%b %-d").to_string(),
+    }
+}
+
 /// Format elapsed time since `then`, e.g. "<1m", "12m", "2h 15m", "3d 4h".
 pub fn format_elapsed(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     let secs = (now - then).num_seconds();
@@ -201,6 +240,32 @@ pub fn format_tokens(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_never_rounds_to_full_or_empty() {
+        let f: Vec<_> = [0.0, 0.3, 0.6, 42.4, 99.4, 99.6, 100.0, 120.0]
+            .into_iter()
+            .map(format_percent)
+            .collect();
+        assert_eq!(f, ["0", "<1", "1", "42", "99", "99", "100", "100"]);
+    }
+
+    #[test]
+    fn reset_times_read_as_local_wall_clock() {
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
+        let at = |d, h, m| {
+            Local
+                .with_ymd_and_hms(2026, 12, d, h, m, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let now = now.with_timezone(&Utc);
+        assert_eq!(format_reset_at(at(9, 15, 5), now), "today 3:05 PM");
+        assert_eq!(format_reset_at(at(10, 9, 0), now), "tomorrow 9:00 AM");
+        assert_eq!(format_reset_at(at(12, 0, 30), now), "Sat 12:30 AM");
+        assert_eq!(format_reset_at(at(25, 8, 0), now), "Dec 25");
+    }
 
     #[test]
     fn countdown_and_elapsed_handle_boundaries() {

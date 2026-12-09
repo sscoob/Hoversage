@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, PercentDisplay, ThemeMode};
 use crate::types::{
-    format_reset_countdown, format_tokens, ProviderId, ProviderSnapshot, ProviderStatus,
-    UsageReport,
+    format_percent, format_reset_at, format_reset_countdown, format_tokens, ProviderId,
+    ProviderSnapshot, ProviderStatus, UsageReport,
 };
 use crate::ui::theme::Palette;
 use chrono::Utc;
@@ -64,7 +64,9 @@ pub enum UiAction {
     ToggleAutostart,
     ToggleShowDisconnected,
     ToggleProviderVisibility(ProviderId),
-    OpenVibeConsole,
+    OpenUsagePage(ProviderId),
+    CycleTheme,
+    ToggleLimitAlerts,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +93,8 @@ pub struct UiState<'a> {
     pub time: f32,
     /// True when Windows animations are disabled or `--reduced-motion` is set.
     pub reduced_motion: bool,
+    /// Short confirmation shown in the footer for a moment, e.g. "Copied usage summary".
+    pub flash: Option<&'a str>,
 }
 
 pub struct RenderOutcome {
@@ -316,7 +320,7 @@ impl Drop for OffscreenSurface {
 }
 
 fn settings_body_height_dip() -> f32 {
-    const PREFS_COUNT: f32 = 5.0;
+    const PREFS_COUNT: f32 = 6.0;
     let providers_count = ProviderId::all().len() as f32;
     12.0 + 22.0 + (PREFS_COUNT * 36.0) + 14.0 + 22.0 + (providers_count * 34.0) + 16.0 + 12.0
 }
@@ -1036,7 +1040,7 @@ impl D2dRenderer {
             let msg = if state.is_refreshing {
                 "Checking connected AI subscriptions..."
             } else {
-                "No AI subscriptions detected yet.\nSign into Claude Code, Codex, Antigravity, or gh CLI."
+                "No AI tools detected yet.\nSign into one (Claude Code, Codex, Copilot, Kiro...) or turn on Show Offline Providers in Settings."
             };
             let title_r = D2D_RECT_F {
                 left: PAD_X,
@@ -1223,18 +1227,43 @@ impl D2dRenderer {
             let name_w =
                 measure_text_width(&self._dwrite_factory, &provider.name, &self.fmt_card_title)
                     .clamp(20.0, max_name_w);
+            let name_rect = D2D_RECT_F {
+                left: name_left,
+                top: hdr_top,
+                right: (name_left + name_w + 4.0).min(left_limit),
+                bottom: hdr_bot,
+            };
+            // The name opens the provider's own usage page, where one exists.
+            let linked = provider.id.usage_url().is_some();
+            let name_hover = linked && is_hovered(state.hover_point, name_rect);
+            if linked {
+                hit_zones.push(HitZone {
+                    rect: name_rect,
+                    action: UiAction::OpenUsagePage(provider.id),
+                });
+            }
             draw_text(
                 rt,
                 &provider.name,
                 &self.fmt_card_title,
-                D2D_RECT_F {
-                    left: name_left,
-                    top: hdr_top,
-                    right: (name_left + name_w + 4.0).min(left_limit),
-                    bottom: hdr_bot,
-                },
-                &text_pri,
+                name_rect,
+                if name_hover { &accent_text } else { &text_pri },
             );
+            if name_hover {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: name_left,
+                        y: hdr_bot - 2.0,
+                    },
+                    D2D_POINT_2F {
+                        x: name_left + name_w,
+                        y: hdr_bot - 2.0,
+                    },
+                    &accent_text,
+                    1.0,
+                    None,
+                );
+            }
 
             // Plan pill next to name
             if let Some(plan) = &provider.plan {
@@ -1283,12 +1312,27 @@ impl D2dRenderer {
                 );
                 let pct_val = fill_frac as f64 * 100.0;
                 let pct_str = if state.config.percent_display == PercentDisplay::Used {
-                    format!("{:.0}%", pct_val.round())
+                    format!("{}%", format_percent(settle(pct_val, target_pct)))
                 } else {
-                    format!("{:.0}% left", pct_val.round())
+                    format!("{}% left", format_percent(settle(pct_val, target_pct)))
                 };
+                // Hovering a row swaps the countdown for the exact local reset time.
+                let row_hover = is_hovered(
+                    state.hover_point,
+                    D2D_RECT_F {
+                        left: inner_l,
+                        top: row_y,
+                        right: inner_r,
+                        bottom: row_y + 29.0,
+                    },
+                );
                 let meta_str = if let Some(resets) = bar.resets_at {
-                    format!("{} · {}", pct_str, format_reset_countdown(resets, now))
+                    let when = if row_hover && resets > now {
+                        format!("resets {}", format_reset_at(resets, now))
+                    } else {
+                        format_reset_countdown(resets, now)
+                    };
+                    format!("{} · {}", pct_str, when)
                 } else if let Some(detail) = &bar.detail {
                     format!("{} · {}", pct_str, detail)
                 } else {
@@ -1315,7 +1359,16 @@ impl D2dRenderer {
                     right: inner_r,
                     bottom: row_y + 16.0,
                 };
-                draw_text(rt, &meta_str, &self.fmt_mono_right, val_rect, &text_pri);
+                // The number turns amber/red as a limit runs low, so a nearly empty
+                // "% left" bar still reads as a warning.
+                let meta_brush = if bar.used_percent >= 95.0 {
+                    &danger_text
+                } else if bar.used_percent >= 80.0 {
+                    &warn_text
+                } else {
+                    &text_pri
+                };
+                draw_text(rt, &meta_str, &self.fmt_mono_right, val_rect, meta_brush);
 
                 // 6px rounded progress track + fill
                 let bar_top = row_y + 21.0;
@@ -1399,7 +1452,8 @@ impl D2dRenderer {
                     bottom: top + 16.0,
                 };
                 let console_link = provider.id == ProviderId::MistralVibe
-                    && provider.status == ProviderStatus::Connected;
+                    && provider.status == ProviderStatus::Connected
+                    && line == 0;
                 let brush = if console_link {
                     let width =
                         measure_text_width(&self._dwrite_factory, &foot_text, &self.fmt_small);
@@ -1408,7 +1462,7 @@ impl D2dRenderer {
                             right: (foot_r.left + width + 6.0).min(foot_r.right),
                             ..foot_r
                         },
-                        action: UiAction::OpenVibeConsole,
+                        action: UiAction::OpenUsagePage(ProviderId::MistralVibe),
                     });
                     &accent_text
                 } else {
@@ -1477,15 +1531,12 @@ impl D2dRenderer {
         );
         y += 22.0;
 
-        let prefs: [(&str, String, bool, UiAction); 5] = [
+        let prefs: [(&str, String, bool, UiAction); 6] = [
             (
                 "Appearance",
-                match state.config.theme {
-                    ThemeMode::Dark => "Dark".to_string(),
-                    ThemeMode::Light => "Light".to_string(),
-                },
+                state.config.theme_label().to_string(),
                 false,
-                UiAction::ToggleTheme,
+                UiAction::CycleTheme,
             ),
             (
                 "Bar Display",
@@ -1521,6 +1572,16 @@ impl D2dRenderer {
                 },
                 state.config.show_disconnected,
                 UiAction::ToggleShowDisconnected,
+            ),
+            (
+                "Limit Alerts",
+                if state.config.limit_alerts {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                },
+                state.config.limit_alerts,
+                UiAction::ToggleLimitAlerts,
             ),
         ];
 
@@ -1757,6 +1818,7 @@ impl D2dRenderer {
         let text_sec = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
 
         let left_text = match state.view {
+            _ if state.flash.is_some() => state.flash.unwrap_or_default().to_string(),
             ViewMode::Settings => {
                 format!("Hoversage v{} · Local only", env!("CARGO_PKG_VERSION"))
             }
@@ -1860,6 +1922,15 @@ unsafe fn veil_section(
         );
     }
     Ok(())
+}
+
+/// The tweened value, snapped to the exact target once the animation is within float noise.
+fn settle(tweened: f64, target: f64) -> f64 {
+    if (tweened - target).abs() < 0.01 {
+        target
+    } else {
+        tweened
+    }
 }
 
 fn card_footer_lines(p: &ProviderSnapshot) -> [Option<String>; 2] {
@@ -2251,6 +2322,7 @@ mod tests {
                     intro_t: 0.0,
                     time: 0.0,
                     reduced_motion: true,
+                    flash: None,
                 };
                 let outcome = renderer
                     .render(surface.mem_dc, width, height, 96.0, &state)
@@ -2260,7 +2332,7 @@ mod tests {
                     outcome
                         .hit_zones
                         .iter()
-                        .any(|z| z.action == UiAction::OpenVibeConsole),
+                        .any(|z| z.action == UiAction::OpenUsagePage(ProviderId::MistralVibe)),
                     state_name == "provider-states"
                 );
                 if let Some(dir) = &capture_dir {

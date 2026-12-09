@@ -4,6 +4,7 @@ mod autostart;
 mod config;
 mod icon;
 mod providers;
+mod report_text;
 mod tray;
 mod types;
 mod ui;
@@ -17,7 +18,7 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let report = providers::fetch_all();
+        let report = providers::fetch_all(&config::AppConfig::load().hidden_providers);
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{}", s),
             Err(e) => eprintln!("Failed to serialize usage report: {}", e),

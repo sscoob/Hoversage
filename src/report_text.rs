@@ -1,0 +1,301 @@
+//! Plain-text views of a usage report: tray tooltip, limit alerts, clipboard summary.
+use crate::config::PercentDisplay;
+use crate::types::{
+    format_percent, format_reset_countdown, format_tokens, ProviderId, ProviderSnapshot,
+    ProviderStatus, UsageBar, UsageReport,
+};
+use chrono::{DateTime, Local, Utc};
+use std::collections::HashSet;
+
+fn shown(p: &ProviderSnapshot, hidden: &HashSet<ProviderId>) -> bool {
+    !hidden.contains(&p.id)
+        && matches!(
+            p.status,
+            ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
+        )
+}
+
+/// The bar closest to running out.
+fn tightest(p: &ProviderSnapshot) -> Option<&UsageBar> {
+    p.bars
+        .iter()
+        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+}
+
+/// Tray tooltip: each provider's tightest limit, packed to fit Windows' 127-character cap.
+pub fn tooltip(
+    report: &UsageReport,
+    hidden: &HashSet<ProviderId>,
+    display: PercentDisplay,
+    refreshing: bool,
+) -> String {
+    let items: Vec<String> = report
+        .providers
+        .iter()
+        .filter(|p| shown(p, hidden))
+        .filter_map(|p| {
+            let b = tightest(p)?;
+            let value = match (p.status, display) {
+                (ProviderStatus::RateLimited, _) => "limit hit".to_string(),
+                (_, PercentDisplay::Used) => format!("{}%", format_percent(b.used_percent)),
+                (_, PercentDisplay::Remaining) => {
+                    format!("{}% left", format_percent(b.remaining_percent()))
+                }
+            };
+            let cached = if p.status == ProviderStatus::Stale {
+                "*"
+            } else {
+                ""
+            };
+            Some(format!("{} {value}{cached}", p.id.short_name()))
+        })
+        .collect();
+    if items.is_empty() {
+        return if refreshing {
+            "Hoversage - Syncing AI usage...".into()
+        } else {
+            "Hoversage - Click to view AI usage".into()
+        };
+    }
+    // Show as many as fit; the rest become "+N".
+    for keep in (1..=items.len()).rev() {
+        let mut lines = vec!["Hoversage".to_string()];
+        let mut line = String::new();
+        for item in &items[..keep] {
+            if !line.is_empty() && line.chars().count() + 3 + item.chars().count() > 34 {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(item);
+        }
+        if keep < items.len() {
+            line.push_str(&format!(" +{}", items.len() - keep));
+        }
+        lines.push(line);
+        let tip = lines.join(
+            "
+",
+        );
+        if tip.chars().count() <= 127 {
+            return tip;
+        }
+    }
+    format!(
+        "Hoversage
++{} tools",
+        items.len()
+    )
+}
+
+fn level(used: f64) -> u8 {
+    match used {
+        u if u >= 100.0 => 3,
+        u if u >= 95.0 => 2,
+        u if u >= 80.0 => 1,
+        _ => 0,
+    }
+}
+
+/// Limits that crossed 80%, 95%, or 100% since the previous report (never on first sight).
+pub fn crossings(
+    old: &UsageReport,
+    new: &UsageReport,
+    hidden: &HashSet<ProviderId>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in new.providers.iter().filter(|p| {
+        !hidden.contains(&p.id)
+            && matches!(
+                p.status,
+                ProviderStatus::Connected | ProviderStatus::RateLimited
+            )
+    }) {
+        let Some(before) = old.providers.iter().find(|o| o.id == p.id) else {
+            continue;
+        };
+        for b in &p.bars {
+            let Some(prev) = before.bars.iter().find(|o| o.label == b.label) else {
+                continue;
+            };
+            // A reset in between (new window) starts the count over.
+            let same_window = prev.resets_at.is_none()
+                || b.resets_at.is_none()
+                || prev.resets_at == b.resets_at
+                || (prev.resets_at.unwrap_or_default() - b.resets_at.unwrap_or_default())
+                    .num_minutes()
+                    .abs()
+                    < 10;
+            if !same_window && b.used_percent < 80.0 {
+                continue;
+            }
+            let base = if same_window {
+                level(prev.used_percent)
+            } else {
+                0
+            };
+            if level(b.used_percent) > base {
+                let what = if b.used_percent >= 100.0 {
+                    "used up".to_string()
+                } else {
+                    format!("{}% used", format_percent(b.used_percent))
+                };
+                out.push(format!("{} {}: {what}", p.id.short_name(), b.label));
+            }
+        }
+    }
+    out
+}
+
+/// Readable copy of everything on screen, for pasting into a chat or note.
+pub fn summary(report: &UsageReport, hidden: &HashSet<ProviderId>, now: DateTime<Utc>) -> String {
+    let mut out = format!(
+        "AI usage, {}\n",
+        now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p")
+    );
+    for p in report.providers.iter().filter(|p| shown(p, hidden)) {
+        let mut head = p.name.clone();
+        if let Some(plan) = &p.plan {
+            head.push_str(&format!(" ({plan})"));
+        }
+        if p.status == ProviderStatus::Stale {
+            head.push_str(" [cached]");
+        }
+        if p.status == ProviderStatus::RateLimited {
+            head.push_str(" [limit hit]");
+        }
+        out.push_str(&format!("\n{head}\n"));
+        if let Some(badge) = &p.badge {
+            out.push_str(&format!("  {badge}\n"));
+        }
+        for b in &p.bars {
+            let mut line = format!("  {}: {}% used", b.label, format_percent(b.used_percent));
+            if let Some(d) = &b.detail {
+                line.push_str(&format!(" ({d})"));
+            }
+            if let Some(r) = b.resets_at {
+                line.push_str(&format!(", resets in {}", format_reset_countdown(r, now)));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if p.bars.is_empty() && p.badge.is_none() {
+            if let Some(note) = &p.note {
+                out.push_str(&format!(
+                    "  {note}
+"
+                ));
+            }
+        }
+        if let Some(t) = &p.local_tokens {
+            if t.week_tokens > 0 {
+                out.push_str(&format!(
+                    "  Tokens: {} today, {} in 7 days\n",
+                    format_tokens(t.today_tokens),
+                    format_tokens(t.week_tokens)
+                ));
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UsageBar;
+
+    fn snap(id: ProviderId, status: ProviderStatus, bars: &[(&str, f64)]) -> ProviderSnapshot {
+        ProviderSnapshot {
+            id,
+            name: id.display_name().into(),
+            status,
+            plan: Some("Pro".into()),
+            badge: None,
+            bars: bars
+                .iter()
+                .map(|(l, u)| UsageBar {
+                    label: (*l).into(),
+                    used_percent: *u,
+                    resets_at: None,
+                    detail: None,
+                })
+                .collect(),
+            local_tokens: None,
+            note: None,
+            fetched_at: Utc::now(),
+        }
+    }
+    fn report(p: Vec<ProviderSnapshot>) -> UsageReport {
+        UsageReport {
+            providers: p,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn tooltip_fits_and_shows_the_tightest_limit() {
+        let all: Vec<_> = ProviderId::all()
+            .iter()
+            .map(|&id| snap(id, ProviderStatus::Connected, &[("a", 12.0), ("b", 88.4)]))
+            .collect();
+        let tip = tooltip(&report(all), &HashSet::new(), PercentDisplay::Used, false);
+        assert!(tip.chars().count() <= 127, "{tip}");
+        assert!(tip.starts_with("Hoversage\nClaude 88%"), "{tip}");
+        assert!(tip.contains('+'), "{tip}");
+        let one = report(vec![snap(
+            ProviderId::Kiro,
+            ProviderStatus::Stale,
+            &[("c", 10.0)],
+        )]);
+        assert_eq!(
+            tooltip(&one, &HashSet::new(), PercentDisplay::Remaining, false),
+            "Hoversage\nKiro 90% left*"
+        );
+        assert_eq!(
+            tooltip(&report(vec![]), &HashSet::new(), PercentDisplay::Used, true),
+            "Hoversage - Syncing AI usage..."
+        );
+    }
+
+    #[test]
+    fn alerts_fire_once_per_threshold() {
+        let id = ProviderId::Claude;
+        let at = |u| report(vec![snap(id, ProviderStatus::Connected, &[("5h", u)])]);
+        let none = HashSet::new();
+        assert!(crossings(&at(70.0), &at(79.0), &none).is_empty());
+        assert_eq!(
+            crossings(&at(79.0), &at(81.0), &none),
+            ["Claude 5h: 81% used"]
+        );
+        assert!(crossings(&at(81.0), &at(90.0), &none).is_empty());
+        assert_eq!(
+            crossings(&at(90.0), &at(100.0), &none),
+            ["Claude 5h: used up"]
+        );
+        // First sight of a provider is never an alert, nor a hidden one
+        assert!(crossings(&report(vec![]), &at(99.0), &none).is_empty());
+        assert!(crossings(&at(10.0), &at(99.0), &[id].into()).is_empty());
+    }
+
+    #[test]
+    fn summary_lists_visible_providers() {
+        let mut s = snap(
+            ProviderId::Codex,
+            ProviderStatus::Connected,
+            &[("7d Weekly", 41.0)],
+        );
+        s.bars[0].detail = Some("192/250 credits".into());
+        let text = summary(
+            &report(vec![s, snap(ProviderId::Kiro, ProviderStatus::Error, &[])]),
+            &HashSet::new(),
+            Utc::now(),
+        );
+        assert!(
+            text.contains("Codex (Pro)\n  7d Weekly: 41% used (192/250 credits)"),
+            "{text}"
+        );
+        assert!(!text.contains("Kiro"));
+    }
+}

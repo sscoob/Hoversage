@@ -41,6 +41,17 @@ pub struct AppConfig {
     pub hidden_providers: HashSet<ProviderId>,
     /// Popup position chosen by dragging the header: (left, bottom) in physical pixels.
     pub popup_pos: Option<(i32, i32)>,
+    /// Follow the Windows app theme (`theme` then holds the resolved light/dark mode).
+    /// Missing in older configs, where the saved theme was an explicit choice.
+    #[serde(default)]
+    pub theme_follows_system: bool,
+    /// Windows notification when a limit passes 80%, 95%, or runs out.
+    #[serde(default = "yes")]
+    pub limit_alerts: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -52,6 +63,8 @@ impl Default for AppConfig {
             show_disconnected: false,
             hidden_providers: HashSet::new(),
             popup_pos: None,
+            theme_follows_system: true,
+            limit_alerts: true,
         }
     }
 }
@@ -104,6 +117,27 @@ impl AppConfig {
         }
     }
 
+    /// Settings cycle: System, Dark, Light.
+    pub fn cycle_theme(&mut self, system: ThemeMode) {
+        if self.theme_follows_system {
+            self.theme_follows_system = false;
+            self.theme = ThemeMode::Dark;
+        } else if self.theme == ThemeMode::Dark {
+            self.theme = ThemeMode::Light;
+        } else {
+            self.theme_follows_system = true;
+            self.theme = system;
+        }
+    }
+
+    pub fn theme_label(&self) -> &'static str {
+        match (self.theme_follows_system, self.theme) {
+            (true, _) => "System",
+            (false, ThemeMode::Dark) => "Dark",
+            (false, ThemeMode::Light) => "Light",
+        }
+    }
+
     pub fn cycle_refresh_interval(&mut self) {
         self.refresh_interval_secs = match self.refresh_interval_secs {
             0..=60 => 120,
@@ -139,6 +173,22 @@ mod tests {
         assert!(cfg.hidden_providers.contains(&ProviderId::Claude));
         assert!(cfg.hidden_providers.contains(&ProviderId::Kiro));
         assert_eq!(cfg.hidden_providers.len(), 2);
+        // An older config's theme was chosen by hand; alerts default on.
+        assert!(!cfg.theme_follows_system && cfg.limit_alerts);
+        let fresh = AppConfig::default();
+        assert!(fresh.theme_follows_system && fresh.limit_alerts);
+    }
+
+    #[test]
+    fn theme_cycles_system_dark_light() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.theme_label(), "System");
+        cfg.cycle_theme(ThemeMode::Light);
+        assert_eq!((cfg.theme_label(), cfg.theme), ("Dark", ThemeMode::Dark));
+        cfg.cycle_theme(ThemeMode::Light);
+        assert_eq!(cfg.theme_label(), "Light");
+        cfg.cycle_theme(ThemeMode::Light);
+        assert_eq!((cfg.theme_label(), cfg.theme), ("System", ThemeMode::Light));
     }
 
     #[test]

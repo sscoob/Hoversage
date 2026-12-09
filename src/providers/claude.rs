@@ -27,12 +27,18 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     });
     let mut counts = Counts::default();
     let today = Local::now().date_naive();
-    for (_, path) in logs::recent(&home.join(".claude/projects"), 1) {
+    // project/session.jsonl, plus project/session/subagents/agent-*.jsonl for subagent turns.
+    for (_, path) in logs::recent(&home.join(".claude/projects"), 3) {
         let session = path.to_string_lossy();
         logs::scan(&path, "\"usage\"", |v| counts.record(&v, &session, today));
     }
     counts.summary.today_sessions = counts.sessions.len() as u32;
     s.local_tokens = Some(counts.summary);
+    // Claude Code renews its own short-lived login the next time it runs; until then the
+    // last numbers still hold (nothing was used meanwhile).
+    if number(&oauth["expiresAt"]).is_some_and(|ms| ms <= Utc::now().timestamp_millis() as f64) {
+        return Err(EXPIRED);
+    }
     // Back off after a rate limit: 5, 10, 20, then 30 minutes.
     let backoff_lock = BACKOFF.get_or_init(|| Mutex::new((None, 0)));
     {
@@ -63,7 +69,16 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
             _ => *backoff = (None, 0),
         }
     }
-    parse(&data?, s)
+    parse(
+        &data.map_err(|e| {
+            if e == "Account access denied" {
+                EXPIRED
+            } else {
+                e
+            }
+        })?,
+        s,
+    )
 }
 static BACKOFF: OnceLock<Mutex<(Option<Instant>, u32)>> = OnceLock::new();
 

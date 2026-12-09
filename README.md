@@ -12,7 +12,9 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 - **Single standalone `~1.6 MB` `.exe`** — Zero runtime dependencies, instant startup, **~4 MB private RAM** idle in tray (~14.5 MB while flyout is open; Direct2D target is released when hidden).
 - **Zero-config auto-detection** — Reads existing local credentials from your installed AI tools automatically.
 - **Smooth native animations** — Cards slide in, bars and numbers tween to fresh values, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
-- **Minimal monochrome UI** — Clean black-and-white design with a single Electric Sage accent, Dark & Light modes, `% Used` / `% Left` toggle, and Windows 11 native rounded corners.
+- **Minimal monochrome UI** — Clean black-and-white design with a single Electric Sage accent, Dark & Light modes (or follow Windows), `% Used` / `% Left` toggle, and Windows 11 native rounded corners.
+- **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (turn off in Settings or the tray menu).
+- **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, and never fetches providers you have hidden.
 - **Strict local privacy** — Tokens are read on demand, kept strictly in memory, never logged, never persisted by Hoversage, and sent only to each provider's official usage endpoint.
 
 ## Supported Providers
@@ -38,8 +40,23 @@ Disconnected providers stay hidden by default so the popup never feels cluttered
 
 1. Download **`hoversage.exe`** from the [latest GitHub Release](https://github.com/sscoob/Hoversage/releases/latest).
 2. Double-click `hoversage.exe` — it appears immediately in your Windows system tray.
-3. Hover the tray icon for a quick usage glance, left-click to open the flyout, or right-click to refresh, enable **Start with Windows**, or quit.
+3. Hover the tray icon for a quick usage glance (each tool's tightest limit), left-click to open the flyout, middle-click to refresh, or right-click for the menu (refresh, copy a usage summary, settings, **Start with Windows**, limit alerts, check for updates, quit).
 4. Drag the flyout by its header to put it anywhere; it remembers the spot. Double-click the header to snap it back to the tray.
+5. Hover a usage bar to see the exact local reset time. Click a provider's name (Claude Code, Codex, Copilot, Cline, Mistral Vibe) to open its own usage page.
+6. To update, just run the new `hoversage.exe`: it takes over from the running copy, and **Start with Windows** follows it.
+
+### Keyboard Shortcuts (flyout open)
+
+| Key | Action |
+| :--- | :--- |
+| `R` or `F5` | Refresh now |
+| `Ctrl+C` | Copy a readable usage summary |
+| `T` | Switch dark / light |
+| `P` | Switch % used / % left |
+| `S` | Open or close Settings |
+| `Tab`, `Enter` / `Space` | Move between and press buttons |
+| Arrows, `Page Up/Down`, `Home/End` | Scroll |
+| `Esc` | Leave Settings, then close |
 
 ### Optional CLI Flags
 
