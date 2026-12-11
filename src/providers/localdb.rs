@@ -44,13 +44,22 @@ fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let [today, week, sessions, cost] = f[..] else {
         return Err(INVALID);
     };
-    let int = |v: &str| v.parse::<f64>().ok().filter(|n| *n >= 0.).map(|n| n as u64);
+    let int = |v: &str| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .map(|n| n as u64)
+    };
     let tokens = TokenSummary {
         today_tokens: int(today).ok_or(INVALID)?,
         week_tokens: int(week).ok_or(INVALID)?,
         today_sessions: int(sessions).ok_or(INVALID)? as u32,
     };
-    let cost: f64 = cost.parse().map_err(|_| INVALID)?;
+    let cost: f64 = cost
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .ok_or(INVALID)?;
     if cost >= 0.005 {
         s.badge = Some(format!("${cost:.2} this week"));
     }

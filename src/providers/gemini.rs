@@ -1,23 +1,29 @@
 use super::*;
 
 /// Gemini CLI's own OAuth client, read from its installed code (needed to renew its login).
-fn client() -> Option<&'static (String, String)> {
-    static CLIENT: OnceLock<Option<(String, String)>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let root = dirs::data_dir()?.join("npm/node_modules/@google");
-            let dirs = [
-                root.join("gemini-cli/bundle"),
-                root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/src/code_assist"),
-                root.join("gemini-cli-core/dist/src/code_assist"),
-            ];
-            dirs.iter()
-                .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "js"))
-                .find_map(|p| client_from(&std::fs::read_to_string(p).ok()?))
-        })
-        .as_ref()
+/// Only caches a found client so installing Gemini CLI after Hoversage starts still works.
+fn client() -> Option<(String, String)> {
+    static CLIENT: Mutex<Option<(String, String)>> = Mutex::new(None);
+    {
+        let cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.as_ref() {
+            return Some(hit.clone());
+        }
+    }
+    let root = dirs::data_dir()?.join("npm/node_modules/@google");
+    let dirs = [
+        root.join("gemini-cli/bundle"),
+        root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/src/code_assist"),
+        root.join("gemini-cli-core/dist/src/code_assist"),
+    ];
+    let found = dirs
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "js"))
+        .find_map(|p| client_from(&std::fs::read_to_string(p).ok()?))?;
+    *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+    Some(found)
 }
 
 fn client_from(js: &str) -> Option<(String, String)> {
@@ -62,8 +68,8 @@ fn renew(a: &Agent, refresh: &str, now: i64) -> Result<String> {
     }
     let (id, secret) = client().ok_or(EXPIRED)?;
     let data = response(a.post("https://oauth2.googleapis.com/token").send_form(&[
-        ("client_id", id),
-        ("client_secret", secret),
+        ("client_id", id.as_str()),
+        ("client_secret", secret.as_str()),
         ("refresh_token", refresh),
         ("grant_type", "refresh_token"),
     ]))

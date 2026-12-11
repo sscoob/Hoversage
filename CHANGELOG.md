@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+### Added
+
+- **Real Windows Desktop App + Retained Tray Mode:** Hoversage now stays open on screen when you click elsewhere (appears in Taskbar & Alt+Tab with its own native icon), minimizes to taskbar, and closes (`X` / `Alt+F4` / `Esc`) cleanly back to the system tray. Classic **Auto-hide on Click Away** remains available in Settings.
+- **Windows Search Integration:** Embedded multi-resolution `.ico` & Windows version metadata via `build.rs`, native Start Menu shortcut management (`--install-shortcut` / Settings toggle / tray menu), and `install.ps1` installer (`%LOCALAPPDATA%\Programs\Hoversage\hoversage.exe` + Start Menu `.lnk`).
+- **Always on Top Pin (`A`):** Pin/unpin button in the header and tray menu to float Hoversage above your editor or let it behave like a normal window.
+- **Compact Mode (`M`) & Collapsible Cards:** Toggle compact layout in the footer, Settings, or tray menu, or collapse individual provider cards to a single summary row.
+- **Quick Sort (`O`) & Live Filter (`/` or `Ctrl+F`):** Sort providers by Default, Tightest limit, or Soonest reset, and filter by name right in the dashboard.
+- **Custom Accent Colors:** Choose between 6 monochrome + 1 accent palettes (Sage, Cyan, Cobalt, Amber, Coral, Mono) — all WCAG AA contrast-verified in both Dark & Light modes and reflected in the tray & window icons.
+- **Window Opacity (`[` / `]`):** Set translucent float opacity (100% / 92% / 85% / 75%) that automatically unfades to 100% on hover.
+- **Resizable Height & Window Snap Presets:** Drag the bottom edge to resize height, snap to Bottom-Right (`Ctrl+1`), Top-Right (`Ctrl+2`), or Center (`Ctrl+3`), and double-click the header to reset position and size.
+- **Global Hotkey (`Ctrl+Alt+H`), Per-Provider Copy, & Shortcuts Sheet (`?`):** Summon/hide Hoversage from any app, hover any card to copy just that provider's limits, and press `?` for the built-in shortcut reference.
+- **Start with Windows (`--tray`):** Autostart now launches quietly into the system tray while launching from Windows Search opens and focuses the desktop window.
+
+### Changed
+
+- Refactored UI into modular `ui/anim.rs`, `ui/icons.rs`, `ui/theme.rs`, and `ui/renderer.rs`, and extracted Win32 utilities into `win_util.rs` and `shortcut.rs`.
+- Eliminated per-frame Direct2D brush and path-geometry allocations via a cached `BrushSet` and `IconGeometries`.
+- Added an in-memory `(path, size, mtime)` cache for Claude Code and Codex JSONL session logs to avoid re-scanning unchanged files every poll.
+- Batched `last_good.json` writes to once per refresh cycle outside the cache lock, with retry handling for transient Windows file locks.
+- Reduced idle CPU overhead by skipping redundant `WM_MOUSEMOVE` repaints when hover targets have not changed and caching cursors and Windows reduced-motion state.
+
+### Fixed
+
+- Fixed a potential `WM_DPICHANGED` panic on small or virtual monitor work areas where `work.right - phys_w < work.left`.
+- Fixed a keyboard `Tab` focus trap caused by duplicate `UiAction` entries on the Mistral Vibe card.
+- Fixed Settings view `content_height` being off by 12 DIP compared to its expected layout height.
+- Fixed body cards/rows highlighting behind the header or footer when scrolled partially out of view.
+- Fixed bar tweening using bar index instead of `(ProviderId, label)`, preventing wrong transitions when an expired bar drops out.
+- Fixed refresh requests being dropped when unhiding a provider or pressing Refresh while a sync is already in flight.
+- Fixed stale reset-refresh timers remaining armed when no upcoming reset is scheduled.
+- Fixed smart tray click toggling so clicking the tray icon brings an obscured or minimized window to the front instead of hiding it.
+- Fixed `agy` headless temp directory collisions between a running app and `--json` CLI invocations by isolating per-PID directories.
+- Fixed Gemini CLI OAuth client lookup permanently caching `None` if installed after Hoversage started.
+- Fixed Copilot unlimited plans with mixed `has_quota: false` snapshots showing "No active quota limits" instead of "Unlimited".
+- Fixed non-finite float guards when parsing OpenCode/Kilo SQLite usage rows.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

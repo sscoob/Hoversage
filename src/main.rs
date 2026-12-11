@@ -5,10 +5,13 @@ mod config;
 mod icon;
 mod providers;
 mod report_text;
+mod shortcut;
 mod tray;
 mod types;
 mod ui;
+mod win_util;
 
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
 fn main() {
@@ -20,8 +23,8 @@ fn main() {
         }
         let report = providers::fetch_all(&config::AppConfig::load().hidden_providers);
         match serde_json::to_string_pretty(&report) {
-            Ok(s) => println!("{}", s),
-            Err(e) => eprintln!("Failed to serialize usage report: {}", e),
+            Ok(s) => println!("{s}"),
+            Err(e) => eprintln!("Failed to serialize usage report: {e}"),
         }
         return;
     }
@@ -34,18 +37,46 @@ fn main() {
         return;
     }
 
-    let open_on_start = args.iter().any(|a| a == "--open");
+    if args.iter().any(|a| a == "--install-shortcut" || a == "--uninstall-shortcut") {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let install = args.iter().any(|a| a == "--install-shortcut");
+        match shortcut::set_enabled(install) {
+            Ok(()) => println!(
+                "{}",
+                if install {
+                    "Start Menu / Windows Search shortcut installed."
+                } else {
+                    "Start Menu / Windows Search shortcut removed."
+                }
+            ),
+            Err(e) => eprintln!("Shortcut error: {e}"),
+        }
+        unsafe {
+            CoUninitialize();
+        }
+        return;
+    }
+
+    // Launching Hoversage directly (e.g. from Windows Search or Start Menu) opens the app window.
+    // Pass `--tray` / `--minimized` (used by Start with Windows) to start quietly in the tray.
+    let start_in_tray = args
+        .iter()
+        .any(|a| a == "--tray" || a == "--minimized" || a == "--background");
     let keep_open = args.iter().any(|a| a == "--keep-open");
     let force_reduced_motion = args.iter().any(|a| a == "--reduced-motion");
+    let open_on_start = !start_in_tray || keep_open || args.iter().any(|a| a == "--open");
 
     if let Err(err) = tray::run(tray::RunOptions {
-        open_on_start: open_on_start || keep_open,
+        open_on_start,
         keep_open,
         force_reduced_motion,
     }) {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        eprintln!("Hoversage failed to start: {}", err);
+        eprintln!("Hoversage failed to start: {err}");
     }
 }

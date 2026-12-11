@@ -90,18 +90,26 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     };
     // Persisted so the Gemini weekly window also survives a Hoversage restart.
     let file = dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"));
-    let mut last = LAST_BARS
-        .get_or_init(|| {
-            Mutex::new(
-                file.as_ref()
-                    .and_then(|f| serde_json::from_value(read(f)?).ok())
-                    .unwrap_or_default(),
-            )
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    fill_from_last(s, &mut last, result.is_ok(), Utc::now());
-    if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*last)) {
+    let to_persist = {
+        let mut last = LAST_BARS
+            .get_or_init(|| {
+                Mutex::new(
+                    file.as_ref()
+                        .and_then(|f| serde_json::from_value(read(f)?).ok())
+                        .unwrap_or_default(),
+                )
+            })
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_len = last.len();
+        fill_from_last(s, &mut last, result.is_ok(), Utc::now());
+        if result.is_ok() || last.len() != prev_len {
+            serde_json::to_vec(&*last).ok()
+        } else {
+            None
+        }
+    };
+    if let (Some(f), Some(json)) = (&file, to_persist) {
         let _ = crate::config::write_atomic(f, &json);
     }
     if s.bars.is_empty() {
@@ -328,7 +336,25 @@ fn headless_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()
     if !signed_in() {
         return None;
     }
-    let dir = dirs::data_local_dir()?.join("Hoversage").join("agy");
+    let base_dir = dirs::data_local_dir()?.join("Hoversage").join("agy");
+    // Clean up any stale per-PID dirs left behind by earlier crashed runs.
+    if let Ok(entries) = fs::read_dir(&base_dir) {
+        let stale_cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("pid-")
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < stale_cutoff)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = base_dir.join(format!("pid-{}", std::process::id()));
     // Logs from earlier runs are ours alone; drop them so the folder never grows.
     let _ = fs::remove_dir_all(dir.join("agy").join("log"));
     fs::create_dir_all(&dir).ok()?;
@@ -374,7 +400,7 @@ fn headless_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()
         }
         None
     })();
-    let _ = fs::remove_dir_all(dir.join("agy").join("log"));
+    let _ = fs::remove_dir_all(&dir);
     if ok.is_none() {
         *RETRY_AT.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(std::time::Instant::now() + Duration::from_secs(10 * 60));

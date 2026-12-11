@@ -61,15 +61,23 @@ pub fn is_enabled() -> bool {
     command().is_some() && approved(read_value(APPROVED_KEY).as_deref())
 }
 
-fn quoted_exe() -> Result<String, String> {
+/// Autostart launches quietly in the system tray (`--tray`) so Windows boot stays clean.
+fn startup_command() -> Result<String, String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("Failed to resolve executable path: {e}"))?;
-    Ok(format!("\"{}\"", exe.display()))
+    Ok(format!("\"{}\" --tray", exe.display()))
 }
 
 /// Startup still points at an older copy (the user moved or replaced the exe): follow this one.
+/// Skips `cargo` target build paths so local dev runs do not clobber the installed Startup entry.
 pub fn sync_path() {
-    if let (true, Some(current), Ok(this)) = (is_enabled(), command(), quoted_exe()) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if crate::shortcut::is_cargo_target_exe(&exe) {
+        return;
+    }
+    if let (true, Some(current), Ok(this)) = (is_enabled(), command(), startup_command()) {
         if !current.eq_ignore_ascii_case(&this) {
             let _ = set_enabled(true);
         }
@@ -98,7 +106,7 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
     if !enable {
         return delete_value(RUN_KEY);
     }
-    let wide: Vec<u16> = quoted_exe()?
+    let wide: Vec<u16> = startup_command()?
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

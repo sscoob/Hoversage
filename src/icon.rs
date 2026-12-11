@@ -1,3 +1,4 @@
+use crate::config::AccentColor;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP, HDC,
@@ -9,12 +10,14 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 pub struct IconFrame {
     /// Gauge fill in [0, 1].
     pub fill: f32,
-    /// Peak used percent, picks the accent color.
+    /// Peak used percent, picks warning/danger color when near limit.
     pub peak: Option<f64>,
     /// Spinner phase in [0, 1) while syncing.
     pub spin: Option<f32>,
     /// Hover glow in [0, 1].
     pub glow: f32,
+    /// User's chosen accent color (used when peak is healthy).
+    pub accent: AccentColor,
 }
 
 /// Gauge fill for a peak used percent (kept visible even when usage is tiny).
@@ -24,29 +27,60 @@ pub fn fill_for(peak_used_percent: Option<f64>) -> f32 {
         .unwrap_or(0.72)
 }
 
-/// Build a crisp anti-aliased 32x32 BGRA tray/window icon in memory:
-/// Minimalist dark badge with a clean monochrome ring and an electric sage gauge arc.
+/// Build a crisp anti-aliased 32x32 BGRA tray icon in memory with zero heap allocations.
 pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
     const SIZE: i32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut pixels = [0u8; (SIZE * SIZE * 4) as usize];
+    render_pixels(SIZE, frame, &mut pixels);
+    let mask_bits = [0u8; ((SIZE * SIZE) / 8) as usize];
+    build_hicon(SIZE, &pixels, &mask_bits)
+}
 
-    let cx = (SIZE as f32 - 1.0) * 0.5;
-    let cy = (SIZE as f32 - 1.0) * 0.5;
+/// Build a window icon (for Taskbar & Alt+Tab) at `size` (e.g. 16 or 48).
+pub fn create_window_icon(size: i32, accent: AccentColor, peak: Option<f64>) -> Option<HICON> {
+    let size = size.clamp(16, 64);
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    render_pixels(
+        size,
+        IconFrame {
+            fill: fill_for(peak),
+            peak,
+            spin: None,
+            glow: 0.0,
+            accent,
+        },
+        &mut pixels,
+    );
+    let mask_row_bytes = ((size as u32).div_ceil(32) * 4) as usize;
+    let mask_bits = vec![0u8; mask_row_bytes * size as usize];
+    build_hicon(size, &pixels, &mask_bits)
+}
 
-    // Accent color shifts gently if nearing quota limit
+fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
+    let scale = size as f32 / 32.0;
+    let cx = (size as f32 - 1.0) * 0.5;
+    let cy = (size as f32 - 1.0) * 0.5;
+
     let (ar, ag, ab): (f32, f32, f32) = match frame.peak {
         Some(p) if p >= 95.0 => (239.0, 68.0, 68.0),  // Crimson
         Some(p) if p >= 80.0 => (245.0, 158.0, 11.0), // Amber
-        _ => (16.0, 232.0, 138.0),                    // Electric Sage
+        _ => frame.accent.icon_rgb(),
     };
     let fill_frac = frame.fill.clamp(0.0, 1.0);
     let glow = frame.glow.clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let dot_r = 3.1 + 1.2 * glow;
+    let dot_r2 = (3.1 + 1.2 * glow).powi(2);
 
-    // 4x4 supersampling for razor-sharp anti-aliased icon on HiDPI taskbars
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    // 4x4 supersampling for razor-sharp anti-aliased icons on HiDPI taskbars
+    for y in 0..size {
+        for x in 0..size {
+            // Fast bounding rejection: skip pixels clearly outside the 30x30 squircle.
+            let cpx = (x as f32 - cx) / scale;
+            let cpy = (y as f32 - cy) / scale;
+            if cpx.abs() > 15.8 || cpy.abs() > 15.8 {
+                continue;
+            }
+
             let mut r_acc = 0.0f32;
             let mut g_acc = 0.0f32;
             let mut b_acc = 0.0f32;
@@ -54,45 +88,35 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
 
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) * 0.25 - 0.5 - cx;
-                    let py = y as f32 + (sy as f32 + 0.5) * 0.25 - 0.5 - cy;
-                    let dist = (px * px + py * py).sqrt();
+                    let px = (x as f32 + (sx as f32 + 0.5) * 0.25 - 0.5 - cx) / scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) * 0.25 - 0.5 - cy) / scale;
 
-                    // Rounded dark squircle backdrop
-                    let ax = px.abs();
-                    let ay = py.abs();
-                    let bx = (ax - 9.5).max(0.0);
-                    let by = (ay - 9.5).max(0.0);
-                    let squircle_dist = (bx * bx + by * by).sqrt();
+                    let bx = (px.abs() - 9.5).max(0.0);
+                    let by = (py.abs() - 9.5).max(0.0);
+                    let sq2 = bx * bx + by * by;
+                    if sq2 > 30.25 {
+                        // 5.5^2 = 30.25
+                        continue;
+                    }
 
-                    let mut cr = 0.0f32;
-                    let mut cg = 0.0f32;
-                    let mut cb = 0.0f32;
-                    let mut ca = 0.0f32;
+                    let mut cr = 15.0;
+                    let mut cg = 15.0;
+                    let mut cb = 18.0;
 
-                    if squircle_dist <= 5.5 {
-                        // Deep black-slate badge
-                        cr = 15.0;
-                        cg = 15.0;
-                        cb = 18.0;
-                        ca = 1.0;
-
-                        // Subtle 1px light border (lights up in accent on hover)
-                        if squircle_dist >= 4.4 {
-                            cr = lerp(56.0, ar, glow);
-                            cg = lerp(56.0, ag, glow);
-                            cb = lerp(64.0, ab, glow);
-                        }
-
-                        // Circular gauge track (radius 7.2..10.4)
-                        if (7.0..=10.4).contains(&dist) {
-                            // Angle starting from top (-PI/2), clockwise in [0, 1)
+                    if sq2 >= 19.36 {
+                        // 4.4^2 = 19.36: subtle border (lights up in accent on hover)
+                        cr = lerp(56.0, ar, glow);
+                        cg = lerp(56.0, ag, glow);
+                        cb = lerp(64.0, ab, glow);
+                    } else {
+                        let dist2 = px * px + py * py;
+                        if (49.0..=108.16).contains(&dist2) {
+                            // Circular gauge track (radius 7.0..10.4)
                             let mut angle = py.atan2(px) + std::f32::consts::FRAC_PI_2;
                             if angle < 0.0 {
                                 angle += std::f32::consts::TAU;
                             }
                             let frac = angle / std::f32::consts::TAU;
-                            // Track, then gauge fill, then a bright comet while syncing
                             let mut k = if frac <= fill_frac { 1.0 } else { 0.0 };
                             if let Some(phase) = frame.spin {
                                 let behind = (phase - frac).rem_euclid(1.0);
@@ -101,26 +125,26 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
                             cr = lerp(58.0, ar, k);
                             cg = lerp(58.0, ag, k);
                             cb = lerp(66.0, ab, k);
-                        } else if dist <= dot_r {
-                            // Crisp white center dot (sage eye)
+                        } else if dist2 <= dot_r2 {
+                            // Crisp white center dot
                             cr = 248.0;
                             cg = 248.0;
                             cb = 250.0;
                         }
                     }
 
-                    r_acc += cr * ca;
-                    g_acc += cg * ca;
-                    b_acc += cb * ca;
-                    a_acc += ca;
+                    r_acc += cr;
+                    g_acc += cg;
+                    b_acc += cb;
+                    a_acc += 1.0;
                 }
             }
 
-            let inv = 1.0 / 16.0;
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let alpha = (a_acc * inv).clamp(0.0, 1.0);
-            if alpha > 0.001 {
-                // Top-down DIB uses BGRA premultiplied-compatible bytes
+            if a_acc > 0.0 {
+                let inv = 1.0 / 16.0;
+                let idx = ((y * size + x) * 4) as usize;
+                let alpha = (a_acc * inv).clamp(0.0, 1.0);
+                // Top-down DIB uses premultiplied-compatible BGRA bytes
                 pixels[idx] = (b_acc * inv).clamp(0.0, 255.0) as u8;
                 pixels[idx + 1] = (g_acc * inv).clamp(0.0, 255.0) as u8;
                 pixels[idx + 2] = (r_acc * inv).clamp(0.0, 255.0) as u8;
@@ -128,13 +152,15 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
             }
         }
     }
+}
 
+fn build_hicon(size: i32, pixels: &[u8], mask_bits: &[u8]) -> Option<HICON> {
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE, // top-down
+                biWidth: size,
+                biHeight: -size, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -152,9 +178,7 @@ pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
 
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
-        let mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
-        let mask_bmp: HBITMAP =
-            CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let mask_bmp: HBITMAP = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
 
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -188,11 +212,18 @@ mod tests {
                     peak: Some(90.0),
                     spin,
                     glow,
+                    accent: AccentColor::Sage,
                 })
                 .expect("icon");
                 unsafe {
                     let _ = DestroyIcon(icon);
                 }
+            }
+        }
+        for sz in [16, 48] {
+            let icon = create_window_icon(sz, AccentColor::Cyan, Some(30.0)).expect("window icon");
+            unsafe {
+                let _ = DestroyIcon(icon);
             }
         }
     }

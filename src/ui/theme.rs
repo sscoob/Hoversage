@@ -1,4 +1,4 @@
-use crate::config::ThemeMode;
+use crate::config::{AccentColor, ThemeMode};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 #[derive(Debug, Clone, Copy)]
@@ -24,7 +24,7 @@ pub struct Palette {
     pub scrollbar: D2D1_COLOR_F,
 }
 
-const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: r as f32 / 255.0,
         g: g as f32 / 255.0,
@@ -33,8 +33,77 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+const fn accent_tokens(
+    mode: ThemeMode,
+    accent: AccentColor,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+    match (mode, accent) {
+        (ThemeMode::Dark, AccentColor::Sage) => (
+            rgba(16, 232, 138, 1.0),
+            rgba(16, 232, 138, 1.0),
+            rgba(16, 232, 138, 0.14),
+        ),
+        (ThemeMode::Dark, AccentColor::Cyan) => (
+            rgba(34, 211, 238, 1.0),
+            rgba(56, 224, 248, 1.0),
+            rgba(34, 211, 238, 0.14),
+        ),
+        (ThemeMode::Dark, AccentColor::Cobalt) => (
+            rgba(96, 165, 250, 1.0),
+            rgba(130, 186, 255, 1.0),
+            rgba(96, 165, 250, 0.15),
+        ),
+        (ThemeMode::Dark, AccentColor::Amber) => (
+            rgba(245, 158, 11, 1.0),
+            rgba(251, 191, 36, 1.0),
+            rgba(245, 158, 11, 0.14),
+        ),
+        (ThemeMode::Dark, AccentColor::Coral) => (
+            rgba(251, 113, 133, 1.0),
+            rgba(253, 138, 154, 1.0),
+            rgba(251, 113, 133, 0.15),
+        ),
+        (ThemeMode::Dark, AccentColor::Mono) => (
+            rgba(228, 228, 234, 1.0),
+            rgba(244, 244, 248, 1.0),
+            rgba(255, 255, 255, 0.12),
+        ),
+        (ThemeMode::Light, AccentColor::Sage) => (
+            rgba(5, 150, 105, 1.0),
+            rgba(5, 112, 79, 1.0),
+            rgba(5, 150, 105, 0.12),
+        ),
+        (ThemeMode::Light, AccentColor::Cyan) => (
+            rgba(8, 145, 178, 1.0),
+            rgba(12, 104, 130, 1.0),
+            rgba(8, 145, 178, 0.12),
+        ),
+        (ThemeMode::Light, AccentColor::Cobalt) => (
+            rgba(37, 99, 235, 1.0),
+            rgba(29, 78, 216, 1.0),
+            rgba(37, 99, 235, 0.11),
+        ),
+        (ThemeMode::Light, AccentColor::Amber) => (
+            rgba(217, 119, 6, 1.0),
+            rgba(146, 64, 14, 1.0),
+            rgba(217, 119, 6, 0.12),
+        ),
+        (ThemeMode::Light, AccentColor::Coral) => (
+            rgba(225, 29, 72, 1.0),
+            rgba(176, 18, 54, 1.0),
+            rgba(225, 29, 72, 0.11),
+        ),
+        (ThemeMode::Light, AccentColor::Mono) => (
+            rgba(28, 28, 34, 1.0),
+            rgba(18, 18, 22, 1.0),
+            rgba(18, 18, 22, 0.09),
+        ),
+    }
+}
+
 impl Palette {
-    pub const fn for_mode(mode: ThemeMode) -> Self {
+    pub const fn for_mode(mode: ThemeMode, accent: AccentColor) -> Self {
+        let (accent_col, accent_text, accent_bg) = accent_tokens(mode, accent);
         match mode {
             ThemeMode::Dark => Self {
                 bg: rgba(11, 11, 13, 1.0),
@@ -45,9 +114,9 @@ impl Palette {
                 text_primary: rgba(250, 250, 251, 1.0),
                 text_secondary: rgba(168, 168, 178, 1.0),
                 text_muted: rgba(136, 136, 148, 1.0),
-                accent: rgba(16, 232, 138, 1.0),
-                accent_text: rgba(16, 232, 138, 1.0),
-                accent_bg: rgba(16, 232, 138, 0.14),
+                accent: accent_col,
+                accent_text,
+                accent_bg,
                 warn: rgba(245, 158, 11, 1.0),
                 warn_text: rgba(245, 158, 11, 1.0),
                 warn_bg: rgba(245, 158, 11, 0.14),
@@ -66,9 +135,9 @@ impl Palette {
                 text_primary: rgba(12, 12, 15, 1.0),
                 text_secondary: rgba(78, 78, 88, 1.0),
                 text_muted: rgba(109, 109, 121, 1.0),
-                accent: rgba(5, 150, 105, 1.0),
-                accent_text: rgba(5, 112, 79, 1.0),
-                accent_bg: rgba(5, 150, 105, 0.12),
+                accent: accent_col,
+                accent_text,
+                accent_bg,
                 warn: rgba(217, 119, 6, 1.0),
                 warn_text: rgba(150, 78, 5, 1.0),
                 warn_bg: rgba(217, 119, 6, 0.12),
@@ -121,19 +190,29 @@ mod tests {
 
     #[test]
     fn small_labels_and_status_badges_meet_text_contrast() {
+        let accents = [
+            AccentColor::Sage,
+            AccentColor::Cyan,
+            AccentColor::Cobalt,
+            AccentColor::Amber,
+            AccentColor::Coral,
+            AccentColor::Mono,
+        ];
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let pal = Palette::for_mode(mode);
-            for (text, fill, base) in [
-                (pal.text_muted, pal.bg, pal.bg),
-                (pal.text_muted, pal.card, pal.bg),
-                (pal.text_muted, pal.pill_bg, pal.card),
-                (pal.accent_text, pal.accent_bg, pal.bg),
-                (pal.accent_text, pal.accent_bg, pal.card),
-                (pal.warn_text, pal.warn_bg, pal.card),
-                (pal.danger_text, pal.danger_bg, pal.card),
-            ] {
-                let ratio = contrast(text, fill, base);
-                assert!(ratio >= 4.5, "{mode:?}: {ratio}");
+            for accent in accents {
+                let pal = Palette::for_mode(mode, accent);
+                for (text, fill, base) in [
+                    (pal.text_muted, pal.bg, pal.bg),
+                    (pal.text_muted, pal.card, pal.bg),
+                    (pal.text_muted, pal.pill_bg, pal.card),
+                    (pal.accent_text, pal.accent_bg, pal.bg),
+                    (pal.accent_text, pal.accent_bg, pal.card),
+                    (pal.warn_text, pal.warn_bg, pal.card),
+                    (pal.danger_text, pal.danger_bg, pal.card),
+                ] {
+                    let ratio = contrast(text, fill, base);
+                    assert!(ratio >= 4.5, "{mode:?} / {accent:?}: {ratio}");
+                }
             }
         }
     }

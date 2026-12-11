@@ -1,4 +1,4 @@
-//! Plain-text views of a usage report: tray tooltip, limit alerts, clipboard summary.
+//! Plain-text views of a usage report: tray tooltip, limit alerts, clipboard summaries.
 use crate::config::PercentDisplay;
 use crate::types::{
     format_percent, format_reset_countdown, format_tokens, ProviderId, ProviderSnapshot,
@@ -16,7 +16,7 @@ fn shown(p: &ProviderSnapshot, hidden: &HashSet<ProviderId>) -> bool {
 }
 
 /// The bar closest to running out.
-fn tightest(p: &ProviderSnapshot) -> Option<&UsageBar> {
+pub fn tightest(p: &ProviderSnapshot) -> Option<&UsageBar> {
     p.bars
         .iter()
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
@@ -74,19 +74,12 @@ pub fn tooltip(
             line.push_str(&format!(" +{}", items.len() - keep));
         }
         lines.push(line);
-        let tip = lines.join(
-            "
-",
-        );
+        let tip = lines.join("\n");
         if tip.chars().count() <= 127 {
             return tip;
         }
     }
-    format!(
-        "Hoversage
-+{} tools",
-        items.len()
-    )
+    format!("Hoversage\n+{} tools", items.len())
 }
 
 fn level(used: f64) -> u8 {
@@ -120,13 +113,10 @@ pub fn crossings(
                 continue;
             };
             // A reset in between (new window) starts the count over.
-            let same_window = prev.resets_at.is_none()
-                || b.resets_at.is_none()
-                || prev.resets_at == b.resets_at
-                || (prev.resets_at.unwrap_or_default() - b.resets_at.unwrap_or_default())
-                    .num_minutes()
-                    .abs()
-                    < 10;
+            let same_window = match (prev.resets_at, b.resets_at) {
+                (Some(a), Some(c)) => (a - c).num_minutes().abs() < 10,
+                _ => true,
+            };
             if !same_window && b.used_percent < 80.0 {
                 continue;
             }
@@ -148,6 +138,52 @@ pub fn crossings(
     out
 }
 
+/// Readable copy of a single provider card.
+pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
+    let mut out = String::new();
+    let mut head = p.name.clone();
+    if let Some(plan) = &p.plan {
+        head.push_str(&format!(" ({plan})"));
+    }
+    if p.status == ProviderStatus::Stale {
+        head.push_str(" [cached]");
+    }
+    if p.status == ProviderStatus::RateLimited {
+        head.push_str(" [limit hit]");
+    }
+    out.push_str(&head);
+    out.push('\n');
+    if let Some(badge) = &p.badge {
+        out.push_str(&format!("  {badge}\n"));
+    }
+    for b in &p.bars {
+        let mut line = format!("  {}: {}% used", b.label, format_percent(b.used_percent));
+        if let Some(d) = &b.detail {
+            line.push_str(&format!(" ({d})"));
+        }
+        if let Some(r) = b.resets_at {
+            line.push_str(&format!(", resets in {}", format_reset_countdown(r, now)));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if p.bars.is_empty() && p.badge.is_none() {
+        if let Some(note) = &p.note {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    if let Some(t) = &p.local_tokens {
+        if t.week_tokens > 0 {
+            out.push_str(&format!(
+                "  Tokens: {} today, {} in 7 days\n",
+                format_tokens(t.today_tokens),
+                format_tokens(t.week_tokens)
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 /// Readable copy of everything on screen, for pasting into a chat or note.
 pub fn summary(report: &UsageReport, hidden: &HashSet<ProviderId>, now: DateTime<Utc>) -> String {
     let mut out = format!(
@@ -155,48 +191,9 @@ pub fn summary(report: &UsageReport, hidden: &HashSet<ProviderId>, now: DateTime
         now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p")
     );
     for p in report.providers.iter().filter(|p| shown(p, hidden)) {
-        let mut head = p.name.clone();
-        if let Some(plan) = &p.plan {
-            head.push_str(&format!(" ({plan})"));
-        }
-        if p.status == ProviderStatus::Stale {
-            head.push_str(" [cached]");
-        }
-        if p.status == ProviderStatus::RateLimited {
-            head.push_str(" [limit hit]");
-        }
-        out.push_str(&format!("\n{head}\n"));
-        if let Some(badge) = &p.badge {
-            out.push_str(&format!("  {badge}\n"));
-        }
-        for b in &p.bars {
-            let mut line = format!("  {}: {}% used", b.label, format_percent(b.used_percent));
-            if let Some(d) = &b.detail {
-                line.push_str(&format!(" ({d})"));
-            }
-            if let Some(r) = b.resets_at {
-                line.push_str(&format!(", resets in {}", format_reset_countdown(r, now)));
-            }
-            out.push_str(&line);
-            out.push('\n');
-        }
-        if p.bars.is_empty() && p.badge.is_none() {
-            if let Some(note) = &p.note {
-                out.push_str(&format!(
-                    "  {note}
-"
-                ));
-            }
-        }
-        if let Some(t) = &p.local_tokens {
-            if t.week_tokens > 0 {
-                out.push_str(&format!(
-                    "  Tokens: {} today, {} in 7 days\n",
-                    format_tokens(t.today_tokens),
-                    format_tokens(t.week_tokens)
-                ));
-            }
-        }
+        out.push('\n');
+        out.push_str(&provider_summary(p, now));
+        out.push('\n');
     }
     out.trim_end().to_string()
 }
@@ -280,13 +277,18 @@ mod tests {
     }
 
     #[test]
-    fn summary_lists_visible_providers() {
+    fn summary_lists_visible_providers_and_single_provider_copy() {
         let mut s = snap(
             ProviderId::Codex,
             ProviderStatus::Connected,
             &[("7d Weekly", 41.0)],
         );
         s.bars[0].detail = Some("192/250 credits".into());
+        let single = provider_summary(&s, Utc::now());
+        assert_eq!(
+            single,
+            "Codex (Pro)\n  7d Weekly: 41% used (192/250 credits)"
+        );
         let text = summary(
             &report(vec![s, snap(ProviderId::Kiro, ProviderStatus::Error, &[])]),
             &HashSet::new(),

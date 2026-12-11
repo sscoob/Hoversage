@@ -1,20 +1,21 @@
 # Hoversage
 
-**Ultra-lightweight Windows system tray app for viewing all your connected AI subscription usage in one place.**
+**Ultra-lightweight Windows desktop & system tray app for viewing all your connected AI subscription usage in one place.**
 
-Stop opening five different agentic AI apps just to check your quota limits and closing them again. Hoversage lives quietly in your Windows system tray: **hover** the icon for an instant summary tooltip, or **click** to open a clean native flyout with live usage bars, reset countdowns, credit balances, and local token counts.
+Stop opening five different agentic AI apps just to check your quota limits. Hoversage works both as a **real Windows desktop app** searchable in **Windows Search** (stays open on screen when you click elsewhere, sits in Taskbar & Alt+Tab, pins Always on Top, resizes vertically) and as a **quiet system tray monitor** (hover for an instant summary tooltip, close to tray anytime, boots silently to tray with Windows).
 
 ![Hoversage Preview](assets/preview.png)
 
 ## Why Hoversage?
 
+- **Real desktop app + system tray** — Search **"Hoversage"** in Windows Search to launch or focus it. Stays open on your screen when you click elsewhere, minimizes to taskbar, or closes cleanly back to the system tray (optional classic **Auto-hide on click away** toggle in Settings).
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
-- **Single standalone `~1.6 MB` `.exe`** — Zero runtime dependencies, instant startup, **~4 MB private RAM** idle in tray (~14.5 MB while flyout is open; Direct2D target is released when hidden).
+- **Single standalone `~1.9 MB` `.exe`** — Zero runtime dependencies, embedded multi-size native Windows icon, instant startup, tiny idle RAM in tray (Direct2D target released when hidden or minimized).
 - **Zero-config auto-detection** — Reads existing local credentials from your installed AI tools automatically.
-- **Smooth native animations** — Cards slide in, bars and numbers tween to fresh values, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
-- **Minimal monochrome UI** — Clean black-and-white design with a single Electric Sage accent, Dark & Light modes (or follow Windows), `% Used` / `% Left` toggle, and Windows 11 native rounded corners.
-- **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (turn off in Settings or the tray menu).
-- **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, and never fetches providers you have hidden.
+- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Sort by Tightest / Soonest reset, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Global hotkey (`Ctrl+Alt+H`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, and a built-in keyboard shortcut sheet (`?`).
+- **Smooth native animations** — Cards slide in, bars and numbers tween smoothly, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
+- **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (toggle in Settings or tray menu).
+- **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, caches unchanged local JSONL logs in memory, and never fetches hidden providers.
 - **Strict local privacy** — Tokens are read on demand, kept strictly in memory, never logged, never persisted by Hoversage, and sent only to each provider's official usage endpoint.
 
 ## Supported Providers
@@ -23,46 +24,77 @@ Stop opening five different agentic AI apps just to check your quota limits and 
 | :--- | :--- | :--- |
 | **Claude Code** | 5h session & 7d weekly quota, Opus/Sonnet/Extra usage, reset timers, today & 7d local tokens | `~/.claude/.credentials.json` + `~/.claude/projects/` |
 | **OpenAI Codex** | Shared monthly credit allowance, 5h & 7d rate limits, reset timers, today & 7d local tokens (+ cached session fallback) | `~/.codex/auth.json` + `~/.codex/sessions/` |
-| **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app; if it is closed, a hidden, short-lived `agy` (Antigravity CLI, e.g. installed by T3 Code) signed in with your Antigravity Google login; else Antigravity OAuth refresh config (`acp_token.json`) |
+| **Google Antigravity** | Plan tier, 5h & weekly limits for Gemini models and for Claude & GPT models, reset timers | Running Antigravity app; if closed, a hidden short-lived `agy` CLI signed in with your Antigravity Google login; else `acp_token.json` |
 | **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
-| **Gemini CLI** | Cloud Code Assist quota pools when Gemini CLI uses "Login with Google" (renews an expired login in memory with the installed Gemini CLI's own OAuth client). Google has ended this for most personal accounts, and the card says so | `~/.gemini/oauth_creds.json` + `~/.gemini/settings.json` |
-| **Kiro** | Plan tier, monthly credits used of your allowance (plus trial/bonus credits when you have them), reset date | Kiro CLI login (`%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, read-only) |
+| **Gemini CLI** | Cloud Code Assist quota pools when Gemini CLI uses "Login with Google" | `~/.gemini/oauth_creds.json` + `~/.gemini/settings.json` |
+| **Kiro** | Plan tier, monthly credits used of your allowance (plus trial/bonus credits), reset date | Kiro CLI login (`%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, read-only) |
 | **Cline** | Pay-as-you-go credit balance in dollars, same as the Cline app | `~/.cline/data/settings/providers.json` |
-| **Mistral Vibe** | Plan tier (Mistral only shows Vibe usage on console.mistral.ai, not to API keys) | Vibe's API key in Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
-| **OpenCode** | Today & 7d tokens, today's sessions, and spend this week (when not on free models) | `~/.local/share/opencode/opencode.db` (read-only) |
-| **Kilo** | Today & 7d tokens, today's sessions, and spend this week (when not on free models) | `~/.local/share/kilo/kilo.db` (read-only) |
-
-Kiro and Cline refresh their own logins while they run. If one has been closed for a while, Hoversage keeps showing its last numbers (nothing was used in the meantime) until a limit resets.
-
-Disconnected providers stay hidden by default so the popup never feels cluttered. You can toggle offline providers or hide individual tools anytime in **Settings**.
+| **Mistral Vibe** | Plan tier (links directly to `console.mistral.ai`) | Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
+| **OpenCode** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/opencode/opencode.db` (read-only) |
+| **Kilo** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/kilo/kilo.db` (read-only) |
 
 ## Install
 
+### Option A: Download Standalone `.exe`
 1. Download **`hoversage.exe`** from the [latest GitHub Release](https://github.com/sscoob/Hoversage/releases/latest).
-2. Double-click `hoversage.exe` — it appears immediately in your Windows system tray.
-3. Hover the tray icon for a quick usage glance (each tool's tightest limit), left-click to open the flyout, middle-click to refresh, or right-click for the menu (refresh, copy a usage summary, settings, **Start with Windows**, limit alerts, check for updates, quit).
-4. Drag the flyout by its header to put it anywhere; it remembers the spot. Double-click the header to snap it back to the tray.
-5. Hover a usage bar to see the exact local reset time. Click a provider's name (Claude Code, Codex, Copilot, Cline, Mistral Vibe) to open its own usage page.
-6. To update, just run the new `hoversage.exe`: it takes over from the running copy, and **Start with Windows** follows it.
+2. Double-click `hoversage.exe` — it opens as a desktop window and adds its system tray icon.
+3. Open **Settings** -> turn on **Windows Search Shortcut** to make Hoversage searchable in Windows Search (and **Start with Windows** to boot silently to the tray).
 
-### Keyboard Shortcuts (flyout open)
+### Option B: Build & Install from Source (with Windows Search shortcut)
+Requires Windows 10/11 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`):
+
+```powershell
+git clone https://github.com/sscoob/Hoversage.git
+cd Hoversage
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+This builds `target\release\hoversage.exe`, installs it to `%LOCALAPPDATA%\Programs\Hoversage\hoversage.exe`, creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hoversage.lnk` for Windows Search, replaces any running copy, and launches Hoversage.
+
+Run the unit test suite:
+
+```powershell
+cargo test
+```
+
+## Tips & Keyboard Shortcuts
+
+- **Drag** the header to move anywhere; **drag the bottom edge** to resize height; **double-click the header** to reset position & auto-fit height.
+- **Click `X` or press `Esc`** to tuck Hoversage back into the system tray. **Right-click tray -> Quit** (or `Ctrl+Q`) exits completely.
+- **Hover a usage bar** for its exact local reset time. **Click a provider's name** to open its usage page. **Click the chevron** on any card to collapse/expand it. **Hover a card** and click the copy icon to copy just that provider.
 
 | Key | Action |
 | :--- | :--- |
+| `Ctrl+Alt+H` | Show or hide Hoversage from any app (toggle in Settings) |
 | `R` or `F5` | Refresh now |
-| `Ctrl+C` | Copy a readable usage summary |
-| `T` | Switch dark / light |
-| `P` | Switch % used / % left |
+| `A` | Pin / unpin Always on Top |
+| `M` | Toggle Compact mode |
+| `O` | Cycle sort order (Default / Tightest / Soonest reset) |
+| `T` | Switch Dark / Light theme |
+| `P` | Switch `% Used` / `% Remaining` |
+| `[` / `]` | Decrease / increase window opacity |
+| `/` or `Ctrl+F` | Filter providers by name |
+| `Ctrl+C` | Copy full usage summary |
+| `Ctrl+1` / `2` / `3` | Snap window to Bottom-Right / Top-Right / Center |
 | `S` | Open or close Settings |
-| `Tab`, `Enter` / `Space` | Move between and press buttons |
+| `?` | Open or close Keyboard Shortcuts cheat sheet |
+| `Tab`, `Enter` / `Space` | Move between and activate controls |
 | Arrows, `Page Up/Down`, `Home/End` | Scroll |
-| `Esc` | Leave Settings, then close |
+| `Esc` | Clear filter -> leave view -> hide to tray |
+| `Ctrl+Q` | Quit Hoversage completely |
 
 ### Optional CLI Flags
 
 ```powershell
-# Launch and open the flyout immediately
-.\hoversage.exe --open
+# Launch and open the app window (default)
+.\hoversage.exe
+
+# Start quietly in the system tray (used by Start with Windows)
+.\hoversage.exe --tray
+
+# Install or remove the Windows Search / Start Menu shortcut
+.\hoversage.exe --install-shortcut
+.\hoversage.exe --uninstall-shortcut
 
 # Print live usage snapshot as JSON to stdout and exit
 .\hoversage.exe --json
@@ -71,29 +103,11 @@ Disconnected providers stay hidden by default so the popup never feels cluttered
 .\hoversage.exe --version
 ```
 
-## Build from Source
-
-Requires Windows 10/11 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`):
-
-```powershell
-git clone https://github.com/sscoob/Hoversage.git
-cd Hoversage
-cargo build --release
-```
-
-The standalone executable will be at `target\release\hoversage.exe`.
-
-Run the unit test suite:
-
-```powershell
-cargo test
-```
-
 ## Tech Stack
 
 - **Language:** Rust (2021 edition)
-- **Windowing & Tray:** Native Win32 (`Shell_NotifyIconW`, DWM rounded corners, Per-Monitor V2 HiDPI)
-- **Rendering:** Direct2D + DirectWrite (hardware-accelerated ClearType typography, released when hidden)
+- **Windowing & Tray:** Native Win32 (`WS_EX_APPWINDOW`, `Shell_NotifyIconW`, `IShellLinkW`, `RegisterHotKey`, DWM rounded corners, Per-Monitor V2 HiDPI)
+- **Rendering:** Direct2D + DirectWrite with cached brush sets & path geometries (released when hidden or minimized)
 - **HTTP:** `ureq` with rustls (no async runtime bloat, zero redirects on authenticated requests)
 
 ## License

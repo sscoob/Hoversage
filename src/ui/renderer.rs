@@ -1,27 +1,28 @@
-use crate::config::{AppConfig, PercentDisplay, ThemeMode};
+use crate::config::{AccentColor, AppConfig, PercentDisplay, SortOrder, ThemeMode};
+use crate::report_text;
 use crate::types::{
     format_percent, format_reset_at, format_reset_countdown, format_tokens, ProviderId,
     ProviderSnapshot, ProviderStatus, UsageReport,
 };
+use crate::ui::anim::{ease_out_cubic, mix, reveal, settle, with_alpha, AnimState, HoverKey};
+use crate::ui::icons::{
+    draw_chevron_icon, draw_close_icon, draw_copy_icon, draw_minimize_icon, draw_pin_icon,
+    draw_search_icon, draw_sliders_icon, IconGeometries,
+};
 use crate::ui::theme::Palette;
 use chrono::Utc;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::w;
-use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -38,35 +39,56 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 
-pub const POPUP_WIDTH_DIP: f32 = 396.0;
+pub const POPUP_WIDTH_DIP: f32 = 416.0;
 pub const MIN_POPUP_HEIGHT_DIP: f32 = 240.0;
-pub const MAX_POPUP_HEIGHT_DIP: f32 = 668.0;
+pub const MAX_POPUP_HEIGHT_DIP: f32 = 720.0;
 
 pub const HEADER_H: f32 = 52.0;
-const FOOTER_H: f32 = 38.0;
+pub const FOOTER_H: f32 = 38.0;
+pub const RESIZE_BORDER_DIP: f32 = 6.0;
 const PAD_X: f32 = 16.0;
 const CARD_GAP: f32 = 10.0;
+const COMPACT_CARD_GAP: f32 = 7.0;
+const FILTER_BAR_H: f32 = 36.0;
+const SETTINGS_ROW_H: f32 = 34.0;
+const WINDOW_PREFS_COUNT: usize = 7;
+const DISPLAY_PREFS_COUNT: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Dashboard,
     Settings,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiAction {
     Refresh,
+    ToggleAlwaysOnTop,
     ToggleTheme,
+    CycleTheme,
+    CycleAccent,
     ToggleSettings,
+    ToggleShortcuts,
+    MinimizeWindow,
     ClosePopup,
     TogglePercentDisplay,
+    CycleSortOrder,
     CycleRefreshInterval,
     ToggleAutostart,
+    ToggleShortcut,
     ToggleShowDisconnected,
+    ToggleLimitAlerts,
+    ToggleAutoHide,
+    ToggleCompactMode,
+    CycleOpacity,
+    ToggleGlobalHotkey,
     ToggleProviderVisibility(ProviderId),
     OpenUsagePage(ProviderId),
-    CycleTheme,
-    ToggleLimitAlerts,
+    OpenConsoleLink(ProviderId),
+    ToggleCollapseCard(ProviderId),
+    CopyProvider(ProviderId),
+    ClearFilter,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,12 +104,15 @@ pub struct UiState<'a> {
     pub view: ViewMode,
     pub is_refreshing: bool,
     pub autostart_enabled: bool,
+    pub shortcut_enabled: bool,
     pub scroll_y: f32,
     pub hover_point: Option<(f32, f32)>,
     pub focused_action: Option<UiAction>,
-    /// Seconds since the popup was shown.
+    pub filter_active: bool,
+    pub filter_query: &'a str,
+    /// Seconds since the window was shown.
     pub open_t: f32,
-    /// Seconds since the popup was shown or the view switched (drives the staggered reveal).
+    /// Seconds since the window was shown or the view switched (drives staggered reveal).
     pub intro_t: f32,
     /// Seconds since app start (spinners, pulses, shimmer).
     pub time: f32,
@@ -107,142 +132,75 @@ pub struct RenderOutcome {
     pub ambient: bool,
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+/// Reusable Direct2D brush cache bound to the current render target + (theme, accent).
+/// Eliminates dozens of per-frame COM CreateSolidColorBrush allocations.
+struct BrushSet {
+    key: (ThemeMode, AccentColor),
+    card: ID2D1SolidColorBrush,
+    border: ID2D1SolidColorBrush,
+    track: ID2D1SolidColorBrush,
+    pill_bg: ID2D1SolidColorBrush,
+    text_pri: ID2D1SolidColorBrush,
+    text_sec: ID2D1SolidColorBrush,
+    text_muted: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    accent_text: ID2D1SolidColorBrush,
+    accent_bg: ID2D1SolidColorBrush,
+    warn: ID2D1SolidColorBrush,
+    warn_text: ID2D1SolidColorBrush,
+    warn_bg: ID2D1SolidColorBrush,
+    danger: ID2D1SolidColorBrush,
+    danger_text: ID2D1SolidColorBrush,
+    danger_bg: ID2D1SolidColorBrush,
+    btn_hover: ID2D1SolidColorBrush,
+    scrollbar: ID2D1SolidColorBrush,
+    /// Mutated via `SetColor` for dynamic blended / translucent strokes & fills.
+    scratch: ID2D1SolidColorBrush,
 }
 
-/// Staggered entrance progress for the `idx`-th block.
-fn reveal(t: f32, idx: usize, reduced_motion: bool) -> f32 {
-    if reduced_motion {
-        1.0
-    } else {
-        ease_out_cubic((t - idx as f32 * 0.05) / 0.32)
-    }
-}
-
-fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    let t = t.clamp(0.0, 1.0);
-    D2D1_COLOR_F {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        a: c.a * a.clamp(0.0, 1.0),
-        ..c
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum HoverKey {
-    Action(UiAction),
-    Card(ProviderId),
-    Footer,
-}
-
-struct BarAnim {
-    from: f32,
-    to: f32,
-    start: Instant,
-}
-
-const BAR_ANIM_SECS: f32 = 0.8;
-const HOVER_ANIM_SECS: f32 = 0.14;
-
-/// Per-frame animation memory: tweened bar fills and hover fades.
-#[derive(Default)]
-struct AnimState {
-    bars: HashMap<(ProviderId, usize), BarAnim>,
-    hover: HashMap<HoverKey, f32>,
-    last: Option<Instant>,
-    now: Option<Instant>,
-    dt: f32,
-    busy: bool,
-}
-
-impl AnimState {
-    fn begin(&mut self, now: Instant) {
-        // Cap dt so a frame after a long idle gap doesn't skip the whole fade.
-        self.dt = self
-            .last
-            .map_or(0.0, |l| now.duration_since(l).as_secs_f32().min(0.035));
-        self.last = Some(now);
-        self.now = Some(now);
-        self.busy = false;
+impl BrushSet {
+    unsafe fn new(
+        rt: &ID2D1DCRenderTarget,
+        mode: ThemeMode,
+        accent: AccentColor,
+        pal: &Palette,
+    ) -> windows::core::Result<Self> {
+        Ok(Self {
+            key: (mode, accent),
+            card: rt.CreateSolidColorBrush(&pal.card, None)?,
+            border: rt.CreateSolidColorBrush(&pal.border, None)?,
+            track: rt.CreateSolidColorBrush(&pal.track, None)?,
+            pill_bg: rt.CreateSolidColorBrush(&pal.pill_bg, None)?,
+            text_pri: rt.CreateSolidColorBrush(&pal.text_primary, None)?,
+            text_sec: rt.CreateSolidColorBrush(&pal.text_secondary, None)?,
+            text_muted: rt.CreateSolidColorBrush(&pal.text_muted, None)?,
+            accent: rt.CreateSolidColorBrush(&pal.accent, None)?,
+            accent_text: rt.CreateSolidColorBrush(&pal.accent_text, None)?,
+            accent_bg: rt.CreateSolidColorBrush(&pal.accent_bg, None)?,
+            warn: rt.CreateSolidColorBrush(&pal.warn, None)?,
+            warn_text: rt.CreateSolidColorBrush(&pal.warn_text, None)?,
+            warn_bg: rt.CreateSolidColorBrush(&pal.warn_bg, None)?,
+            danger: rt.CreateSolidColorBrush(&pal.danger, None)?,
+            danger_text: rt.CreateSolidColorBrush(&pal.danger_text, None)?,
+            danger_bg: rt.CreateSolidColorBrush(&pal.danger_bg, None)?,
+            btn_hover: rt.CreateSolidColorBrush(&pal.btn_hover, None)?,
+            scrollbar: rt.CreateSolidColorBrush(&pal.scrollbar, None)?,
+            scratch: rt.CreateSolidColorBrush(&pal.text_primary, None)?,
+        })
     }
 
-    fn hover(&mut self, key: HoverKey, on: bool, reduced_motion: bool) -> f32 {
-        let target = if on { 1.0 } else { 0.0 };
-        let v = self.hover.entry(key).or_insert(0.0);
-        if reduced_motion {
-            *v = target;
-            return target;
-        }
-        let step = self.dt / HOVER_ANIM_SECS;
-        *v = if *v < target {
-            (*v + step).min(target)
-        } else {
-            (*v - step).max(target)
-        };
-        let v = *v;
-        if v != target {
-            self.busy = true;
-        }
-        v
-    }
-
-    /// Tweened bar fill in [0, 1]; starts from 0 the first time a bar is seen.
-    fn bar(&mut self, key: (ProviderId, usize), target: f32, reduced_motion: bool) -> f32 {
-        let now = self.now.unwrap_or_else(Instant::now);
-        if reduced_motion {
-            self.bars.insert(
-                key,
-                BarAnim {
-                    from: target,
-                    to: target,
-                    start: now,
-                },
-            );
-            return target;
-        }
-        let e = self.bars.entry(key).or_insert(BarAnim {
-            from: 0.0,
-            to: target,
-            start: now,
-        });
-        let progress = |e: &BarAnim| now.duration_since(e.start).as_secs_f32() / BAR_ANIM_SECS;
-        if (e.to - target).abs() > 1e-4 {
-            let p = progress(e);
-            e.from = if p >= 1.0 {
-                e.to
-            } else {
-                e.from + (e.to - e.from) * ease_out_cubic(p)
-            };
-            e.to = target;
-            e.start = now;
-        }
-        let p = progress(e);
-        let v = if p >= 1.0 {
-            e.to
-        } else {
-            e.from + (e.to - e.from) * ease_out_cubic(p)
-        };
-        if p < 1.0 {
-            self.busy = true;
-        }
-        v
+    unsafe fn set_scratch(&self, color: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+        self.scratch.SetColor(&color);
+        &self.scratch
     }
 }
 
 pub struct D2dRenderer {
     d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    dwrite_factory: IDWriteFactory,
+    icons: IconGeometries,
     target: Option<ID2D1DCRenderTarget>,
+    brushes: Option<BrushSet>,
     surface: Option<OffscreenSurface>,
     anim: RefCell<AnimState>,
     // Text formats
@@ -250,6 +208,7 @@ pub struct D2dRenderer {
     fmt_card_title: IDWriteTextFormat,
     fmt_label: IDWriteTextFormat,
     fmt_mono_right: IDWriteTextFormat,
+    fmt_mono_left: IDWriteTextFormat,
     fmt_pill: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_section: IDWriteTextFormat,
@@ -320,9 +279,32 @@ impl Drop for OffscreenSurface {
 }
 
 fn settings_body_height_dip() -> f32 {
-    const PREFS_COUNT: f32 = 6.0;
     let providers_count = ProviderId::all().len() as f32;
-    12.0 + 22.0 + (PREFS_COUNT * 36.0) + 14.0 + 22.0 + (providers_count * 34.0) + 16.0 + 12.0
+    12.0 + (22.0 + WINDOW_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
+        + (22.0 + DISPLAY_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
+        + (22.0 + providers_count * SETTINGS_ROW_H + 16.0)
+}
+
+const SHORTCUT_ROWS: &[(&str, &str)] = &[
+    ("Ctrl + Alt + H", "Show or hide Hoversage globally"),
+    ("R  /  F5", "Refresh usage now"),
+    ("A", "Pin / unpin Always on Top"),
+    ("M", "Toggle Compact mode"),
+    ("O", "Cycle card sort order"),
+    ("T", "Switch Dark / Light theme"),
+    ("P", "Switch % Used / % Remaining"),
+    ("[  /  ]", "Adjust window opacity"),
+    ("/  or  Ctrl + F", "Filter providers"),
+    ("Ctrl + C", "Copy full usage summary"),
+    ("Ctrl + 1 / 2 / 3", "Snap bottom-right, top-right, center"),
+    ("S", "Open or close Settings"),
+    ("?", "Show or hide shortcuts"),
+    ("Esc", "Clear filter, leave view, or hide to tray"),
+    ("Ctrl + Q", "Quit Hoversage completely"),
+];
+
+fn shortcuts_body_height_dip() -> f32 {
+    12.0 + 22.0 + SHORTCUT_ROWS.len() as f32 * 28.0 + 16.0
 }
 
 unsafe fn set_ellipsis_trimming(dw: &IDWriteFactory, fmt: &IDWriteTextFormat) {
@@ -367,6 +349,7 @@ impl D2dRenderer {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let icons = IconGeometries::new(&d2d_factory)?;
 
             let ui_font = w!("Segoe UI");
             let mono_font = w!("Consolas");
@@ -401,6 +384,14 @@ impl D2dRenderer {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 11.8,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_mono_left = make_format(
+                &dwrite_factory,
+                mono_font,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
             let fmt_pill = make_format(
@@ -452,14 +443,17 @@ impl D2dRenderer {
 
             Ok(Self {
                 d2d_factory,
-                _dwrite_factory: dwrite_factory,
+                dwrite_factory,
+                icons,
                 target: None,
+                brushes: None,
                 surface: None,
                 anim: RefCell::new(AnimState::default()),
                 fmt_brand,
                 fmt_card_title,
                 fmt_label,
                 fmt_mono_right,
+                fmt_mono_left,
                 fmt_pill,
                 fmt_small,
                 fmt_section,
@@ -470,17 +464,19 @@ impl D2dRenderer {
     }
 
     pub fn discard_target(&mut self) {
+        self.brushes = None;
         self.target = None;
         self.surface = None;
     }
 
-    /// Replay entrance animations (bars grow from zero) next time the popup shows.
+    /// Replay entrance animations (bars grow from zero) next time the window shows.
     pub fn restart_intro(&mut self) {
         *self.anim.get_mut() = AnimState::default();
     }
 
     fn ensure_target(&mut self, dpi: f32) -> windows::core::Result<ID2D1DCRenderTarget> {
         if self.target.is_none() {
+            self.brushes = None;
             unsafe {
                 let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -505,41 +501,113 @@ impl D2dRenderer {
         Ok(rt)
     }
 
+    fn ensure_brushes(
+        &mut self,
+        rt: &ID2D1DCRenderTarget,
+        mode: ThemeMode,
+        accent: AccentColor,
+        pal: &Palette,
+    ) -> windows::core::Result<()> {
+        if self
+            .brushes
+            .as_ref()
+            .is_none_or(|b| b.key != (mode, accent))
+        {
+            self.brushes = Some(unsafe { BrushSet::new(rt, mode, accent, pal)? });
+        }
+        Ok(())
+    }
+
     pub fn visible_providers<'a>(
         report: &'a UsageReport,
         config: &AppConfig,
+        filter_query: &str,
     ) -> Vec<&'a ProviderSnapshot> {
-        report
+        let q = filter_query.trim().to_ascii_lowercase();
+        let mut list: Vec<&'a ProviderSnapshot> = report
             .providers
             .iter()
             .filter(|p| !config.hidden_providers.contains(&p.id))
             .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
-            .collect()
-    }
+            .filter(|p| {
+                q.is_empty()
+                    || p.name.to_ascii_lowercase().contains(&q)
+                    || p.id.short_name().to_ascii_lowercase().contains(&q)
+            })
+            .collect();
 
-    fn content_height_dip(report: &UsageReport, config: &AppConfig, view: ViewMode) -> f32 {
-        match view {
-            ViewMode::Settings => settings_body_height_dip(),
-            ViewMode::Dashboard => {
-                let visible = Self::visible_providers(report, config);
-                if visible.is_empty() {
-                    160.0
-                } else {
-                    let mut h = 10.0;
-                    for (idx, p) in visible.iter().enumerate() {
-                        if idx > 0 {
-                            h += CARD_GAP;
-                        }
-                        h += card_height(p);
-                    }
-                    h + 12.0
-                }
+        match config.sort_order {
+            SortOrder::Default => {}
+            SortOrder::Tightest => {
+                list.sort_by(|a, b| {
+                    let pa = report_text::tightest(a)
+                        .map(|bar| bar.used_percent)
+                        .unwrap_or(-1.0);
+                    let pb = report_text::tightest(b)
+                        .map(|bar| bar.used_percent)
+                        .unwrap_or(-1.0);
+                    pb.total_cmp(&pa)
+                });
+            }
+            SortOrder::SoonestReset => {
+                list.sort_by_key(|p| {
+                    p.bars
+                        .iter()
+                        .filter_map(|b| b.resets_at)
+                        .min()
+                        .map_or(i64::MAX, |dt| dt.timestamp())
+                });
             }
         }
+        list
     }
 
-    pub fn desired_height_dip(report: &UsageReport, config: &AppConfig, view: ViewMode) -> f32 {
-        let body_h = Self::content_height_dip(report, config, view);
+    fn dashboard_height_dip(
+        visible: &[&ProviderSnapshot],
+        config: &AppConfig,
+        show_filter: bool,
+    ) -> f32 {
+        let filter_h = if show_filter { FILTER_BAR_H } else { 0.0 };
+        if visible.is_empty() {
+            return 160.0 + filter_h;
+        }
+        let gap = if config.compact_mode {
+            COMPACT_CARD_GAP
+        } else {
+            CARD_GAP
+        };
+        let mut h = 10.0 + filter_h;
+        for (idx, p) in visible.iter().enumerate() {
+            if idx > 0 {
+                h += gap;
+            }
+            h += card_height(p, config);
+        }
+        h + 12.0
+    }
+
+    pub fn desired_height_dip(
+        report: &UsageReport,
+        config: &AppConfig,
+        view: ViewMode,
+        filter_active: bool,
+        filter_query: &str,
+    ) -> f32 {
+        if let Some(custom) = config.custom_height_dip {
+            return custom.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP);
+        }
+        let body_h = match view {
+            ViewMode::Settings => settings_body_height_dip(),
+            ViewMode::Shortcuts => shortcuts_body_height_dip(),
+            ViewMode::Dashboard => {
+                let visible = Self::visible_providers(report, config, filter_query);
+                Self::dashboard_height_dip(
+                    &visible,
+                    config,
+                    filter_active || !filter_query.is_empty(),
+                )
+            }
+        };
         (HEADER_H + body_h + FOOTER_H).clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP)
     }
 
@@ -551,17 +619,24 @@ impl D2dRenderer {
         dpi: f32,
         state: &UiState<'_>,
     ) -> windows::core::Result<RenderOutcome> {
-        let pal = Palette::for_mode(state.config.theme);
+        let pal = Palette::for_mode(state.config.theme, state.config.accent);
         self.anim.borrow_mut().begin(Instant::now());
 
         let w = (phys_w as f32) * 96.0 / dpi;
         let h = (phys_h as f32) * 96.0 / dpi;
 
-        let mut hit_zones: Vec<HitZone> = Vec::with_capacity(24);
-        let mut content_height: f32 = 0.0;
-        let mut reveal_busy = false;
+        let visible = if state.view == ViewMode::Dashboard {
+            Self::visible_providers(state.report, state.config, state.filter_query)
+        } else {
+            Vec::new()
+        };
+        let show_filter = state.filter_active || !state.filter_query.is_empty();
+        let expected_height = match state.view {
+            ViewMode::Settings => settings_body_height_dip(),
+            ViewMode::Shortcuts => shortcuts_body_height_dip(),
+            ViewMode::Dashboard => Self::dashboard_height_dip(&visible, state.config, show_filter),
+        };
         let viewport_height = (h - HEADER_H - FOOTER_H).max(0.0);
-        let expected_height = Self::content_height_dip(state.report, state.config, state.view);
         let state = &UiState {
             scroll_y: state
                 .scroll_y
@@ -569,17 +644,24 @@ impl D2dRenderer {
             ..*state
         };
 
+        let mut hit_zones: Vec<HitZone> = Vec::with_capacity(32);
+        let content_height: f32;
+        let reveal_busy: bool;
+
         unsafe {
             if self
                 .surface
                 .as_ref()
                 .is_none_or(|s| s.size != (phys_w, phys_h))
             {
+                self.brushes = None;
                 self.target = None;
                 self.surface = Some(OffscreenSurface::new(target_hdc, phys_w, phys_h)?);
             }
             let rt = self.ensure_target(dpi)?;
+            self.ensure_brushes(&rt, state.config.theme, state.config.accent, &pal)?;
             let surface = self.surface.as_ref().unwrap();
+            let brushes = self.brushes.as_ref().unwrap();
             let bind_rect = RECT {
                 left: 0,
                 top: 0,
@@ -589,11 +671,9 @@ impl D2dRenderer {
             rt.BindDC(surface.mem_dc, &bind_rect)?;
 
             rt.BeginDraw();
-            let draw_res: windows::core::Result<()> = (|| {
-                rt.Clear(Some(&pal.bg));
+            rt.Clear(Some(&pal.bg));
 
                 // Subtle outer 1px border frame
-                let border_brush = rt.CreateSolidColorBrush(&pal.border, None)?;
                 let frame_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 0.5,
@@ -604,10 +684,10 @@ impl D2dRenderer {
                     radiusX: 10.0,
                     radiusY: 10.0,
                 };
-                rt.DrawRoundedRectangle(&frame_rect, &border_brush, 1.0, None);
+                rt.DrawRoundedRectangle(&frame_rect, &brushes.border, 1.0, None);
 
                 // Header
-                self.draw_header(&rt, &pal, w, state, &mut hit_zones)?;
+                self.draw_header(&rt, brushes, &pal, w, state, &mut hit_zones);
 
                 // Header divider
                 rt.DrawLine(
@@ -616,39 +696,44 @@ impl D2dRenderer {
                         y: HEADER_H,
                     },
                     D2D_POINT_2F { x: w, y: HEADER_H },
-                    &border_brush,
+                    &brushes.border,
                     1.0,
                     None,
                 );
 
-                // Scrollable body with clip
+                // Scrollable body with clip (hover is also clipped so rows under header/footer never highlight)
                 let body_clip = D2D_RECT_F {
                     left: 1.0,
                     top: HEADER_H + 1.0,
                     right: w - 1.0,
                     bottom: h - FOOTER_H - 1.0,
                 };
+                let body_hover = state.hover_point.filter(|p| is_hovered(Some(*p), body_clip));
                 rt.PushAxisAlignedClip(&body_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                 let body_zones_from = hit_zones.len();
-                let body_res = match state.view {
-                    ViewMode::Dashboard => self.draw_dashboard(&rt, &pal, w, state, &mut hit_zones),
-                    ViewMode::Settings => self.draw_settings(&rt, &pal, w, state, &mut hit_zones),
+                let (ch, busy) = match state.view {
+                    ViewMode::Dashboard => self.draw_dashboard(
+                        &rt,
+                        brushes,
+                        &pal,
+                        w,
+                        state,
+                        &visible,
+                        show_filter,
+                        body_hover,
+                        &mut hit_zones,
+                    ),
+                    ViewMode::Settings => {
+                        self.draw_settings(&rt, brushes, &pal, w, state, body_hover, &mut hit_zones)
+                    }
+                    ViewMode::Shortcuts => self.draw_shortcuts(&rt, brushes, &pal, w, state),
                 };
-                match body_res {
-                    Ok((ch, busy)) => {
-                        content_height = ch;
-                        reveal_busy = busy;
-                    }
-                    Err(err) => {
-                        rt.PopAxisAlignedClip();
-                        return Err(err);
-                    }
-                }
+                content_height = ch;
+                reveal_busy = busy;
 
                 // Minimal scrollbar indicator if content overflows
                 if content_height > viewport_height + 2.0 {
-                    let sb_brush = rt.CreateSolidColorBrush(&pal.scrollbar, None)?;
                     let ratio = (viewport_height / content_height).clamp(0.15, 1.0);
                     let track_h = (viewport_height - 12.0).max(0.0);
                     let thumb_h = track_h * ratio;
@@ -665,7 +750,7 @@ impl D2dRenderer {
                         radiusX: 2.0,
                         radiusY: 2.0,
                     };
-                    rt.FillRoundedRectangle(&sb_rect, &sb_brush);
+                    rt.FillRoundedRectangle(&sb_rect, &brushes.scrollbar);
                 }
 
                 rt.PopAxisAlignedClip();
@@ -691,22 +776,40 @@ impl D2dRenderer {
                         y: footer_y,
                     },
                     D2D_POINT_2F { x: w, y: footer_y },
-                    &border_brush,
+                    &brushes.border,
                     1.0,
                     None,
                 );
 
                 // Footer
-                self.draw_footer(&rt, &pal, w, h, state, &mut hit_zones)?;
+                self.draw_footer(&rt, brushes, &pal, w, h, state, &mut hit_zones);
 
-                // Popup entrance: header and footer fade in from the background
+                // Subtle bottom resize grip pill when cursor nears the bottom edge
+                if state
+                    .hover_point
+                    .is_some_and(|(_, py)| py >= h - RESIZE_BORDER_DIP - 2.0)
+                {
+                    let grip = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w * 0.5 - 18.0,
+                            top: h - 4.0,
+                            right: w * 0.5 + 18.0,
+                            bottom: h - 1.5,
+                        },
+                        radiusX: 1.25,
+                        radiusY: 1.25,
+                    };
+                    rt.FillRoundedRectangle(&grip, &brushes.scrollbar);
+                }
+
+                // Entrance fade for header & footer chrome
                 let chrome_fade = if state.reduced_motion {
                     0.0
                 } else {
                     1.0 - ease_out_cubic(state.open_t / 0.22)
                 };
                 if chrome_fade > 0.0 {
-                    let veil = rt.CreateSolidColorBrush(&with_alpha(pal.bg, chrome_fade), None)?;
+                    let veil = brushes.set_scratch(with_alpha(pal.bg, chrome_fade));
                     for (top, bottom) in [(1.0, HEADER_H - 0.5), (footer_y + 0.5, h - 1.0)] {
                         rt.FillRectangle(
                             &D2D_RECT_F {
@@ -715,15 +818,16 @@ impl D2dRenderer {
                                 right: w - 1.0,
                                 bottom,
                             },
-                            &veil,
+                            veil,
                         );
                     }
                 }
+
+                // Keyboard focus ring
                 if let Some(zone) = hit_zones
                     .iter()
                     .find(|z| Some(z.action) == state.focused_action)
                 {
-                    let focus = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
                     let rect = D2D_RECT_F {
                         left: zone.rect.left + 1.0,
                         top: zone.rect.top + 1.0,
@@ -737,17 +841,15 @@ impl D2dRenderer {
                                 radiusX: 5.0,
                                 radiusY: 5.0,
                             },
-                            &focus,
+                            &brushes.text_sec,
                             1.0,
                             None,
                         );
                     }
                 }
-                Ok(())
-            })();
 
             let end_res = rt.EndDraw(None, None);
-            if draw_res.is_ok() && end_res.is_ok() {
+            if end_res.is_ok() {
                 BitBlt(
                     target_hdc,
                     0,
@@ -760,9 +862,9 @@ impl D2dRenderer {
                     SRCCOPY,
                 )?;
             } else {
+                self.brushes = None;
                 self.target = None;
             }
-            draw_res?;
             end_res?;
         }
 
@@ -770,8 +872,9 @@ impl D2dRenderer {
             && (self.anim.borrow().busy || reveal_busy || state.open_t < 0.22);
         let ambient = !state.reduced_motion
             && (state.is_refreshing
+                || state.filter_active
                 || (state.view == ViewMode::Dashboard
-                    && Self::visible_providers(state.report, state.config)
+                    && visible
                         .iter()
                         .any(|p| p.status == ProviderStatus::Connected)));
         Ok(RenderOutcome {
@@ -786,21 +889,12 @@ impl D2dRenderer {
     unsafe fn draw_header(
         &self,
         rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
         pal: &Palette,
         w: f32,
         state: &UiState<'_>,
         hit_zones: &mut Vec<HitZone>,
-    ) -> windows::core::Result<()> {
-        let text_pri = rt.CreateSolidColorBrush(&pal.text_primary, None)?;
-        let text_sec = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
-        let accent_brush = rt.CreateSolidColorBrush(&pal.accent, None)?;
-        let accent_text = rt.CreateSolidColorBrush(&pal.accent_text, None)?;
-        let accent_bg = rt.CreateSolidColorBrush(&pal.accent_bg, None)?;
-        let pill_bg = rt.CreateSolidColorBrush(&pal.pill_bg, None)?;
-        let btn_hover = rt.CreateSolidColorBrush(&pal.btn_hover, None)?;
-        let track_brush = rt.CreateSolidColorBrush(&pal.track, None)?;
-
-        // Brand gauge mark (mini crisp ring + sage dot)
+    ) {
         let cy = HEADER_H * 0.5;
         let logo_cx = PAD_X + 9.0;
         rt.DrawEllipse(
@@ -809,7 +903,7 @@ impl D2dRenderer {
                 radiusX: 7.5,
                 radiusY: 7.5,
             },
-            &track_brush,
+            &b.track,
             2.2,
             None,
         );
@@ -819,7 +913,7 @@ impl D2dRenderer {
                 radiusX: 7.5,
                 radiusY: 7.5,
             },
-            &accent_brush,
+            &b.accent,
             1.6,
             None,
         );
@@ -829,11 +923,10 @@ impl D2dRenderer {
                 radiusX: 2.5,
                 radiusY: 2.5,
             },
-            &text_pri,
+            &b.text_pri,
         );
 
-        // Brand title
-        let brand_w = measure_text_width(&self._dwrite_factory, "Hoversage", &self.fmt_brand)
+        let brand_w = measure_text_width(&self.dwrite_factory, "Hoversage", &self.fmt_brand)
             .clamp(56.0, 100.0);
         let title_rect = D2D_RECT_F {
             left: PAD_X + 24.0,
@@ -841,18 +934,18 @@ impl D2dRenderer {
             right: PAD_X + 24.0 + brand_w + 4.0,
             bottom: HEADER_H,
         };
-        draw_text(rt, "Hoversage", &self.fmt_brand, title_rect, &text_pri);
+        draw_text(rt, "Hoversage", &self.fmt_brand, title_rect, &b.text_pri);
 
         // Live status pill
         let connected = state.report.live_count(&state.config.hidden_providers);
         let pill_text = if state.is_refreshing {
             "Syncing".to_string()
         } else if connected > 0 {
-            format!("{} live", connected)
+            format!("{connected} live")
         } else {
             "0 live".to_string()
         };
-        let pill_w = (measure_text_width(&self._dwrite_factory, &pill_text, &self.fmt_pill) + 16.0)
+        let pill_w = (measure_text_width(&self.dwrite_factory, &pill_text, &self.fmt_pill) + 16.0)
             .clamp(46.0, 72.0);
         let pill_left = PAD_X + 24.0 + brand_w + 8.0;
         let pill_rect = D2D_RECT_F {
@@ -868,9 +961,9 @@ impl D2dRenderer {
                 radiusY: 10.0,
             },
             if connected > 0 && !state.is_refreshing {
-                &accent_bg
+                &b.accent_bg
             } else {
-                &pill_bg
+                &b.pill_bg
             },
         );
         draw_text(
@@ -879,19 +972,20 @@ impl D2dRenderer {
             &self.fmt_pill,
             pill_rect,
             if connected > 0 && !state.is_refreshing {
-                &accent_text
+                &b.accent_text
             } else {
-                &text_sec
+                &b.text_sec
             },
         );
 
-        // Right-side compact icon buttons: Refresh, Theme, Settings, Close
-        let btn_size = 28.0;
+        // Desktop app header controls: Pin (Always on Top), Refresh, Settings, Minimize, Close to Tray
+        let btn_size = 26.0;
         let btn_gap = 4.0;
         let buttons = [
+            UiAction::ToggleAlwaysOnTop,
             UiAction::Refresh,
-            UiAction::ToggleTheme,
             UiAction::ToggleSettings,
+            UiAction::MinimizeWindow,
             UiAction::ClosePopup,
         ];
         let total_w = (buttons.len() as f32) * btn_size + ((buttons.len() - 1) as f32) * btn_gap;
@@ -911,34 +1005,33 @@ impl D2dRenderer {
                 hovered,
                 state.reduced_motion,
             );
-            let active_settings =
-                action == UiAction::ToggleSettings && state.view == ViewMode::Settings;
+            let active = (action == UiAction::ToggleSettings && state.view == ViewMode::Settings)
+                || (action == UiAction::ToggleAlwaysOnTop && state.config.always_on_top);
             let rr = D2D1_ROUNDED_RECT {
                 rect: r,
                 radiusX: 7.0,
                 radiusY: 7.0,
             };
-            if active_settings {
-                rt.FillRoundedRectangle(&rr, &accent_bg);
+            if active {
+                rt.FillRoundedRectangle(&rr, &b.accent_bg);
             } else if hv > 0.0 {
-                btn_hover.SetOpacity(hv);
-                rt.FillRoundedRectangle(&rr, &btn_hover);
-                btn_hover.SetOpacity(1.0);
+                let hover_bg = b.set_scratch(with_alpha(pal.btn_hover, hv));
+                rt.FillRoundedRectangle(&rr, hover_bg);
             }
 
-            let hover_icon =
-                rt.CreateSolidColorBrush(&mix(pal.text_secondary, pal.text_primary, hv), None)?;
-            let icon_brush = if active_settings {
-                &accent_brush
+            let icon_brush = if active {
+                &b.accent
             } else {
-                &hover_icon
+                b.set_scratch(mix(pal.text_secondary, pal.text_primary, hv))
             };
 
             let icx = bx + btn_size * 0.5;
             let icy = by + btn_size * 0.5;
             match action {
+                UiAction::ToggleAlwaysOnTop => {
+                    draw_pin_icon(rt, icx, icy, state.config.always_on_top, icon_brush)
+                }
                 UiAction::Refresh => {
-                    // Spin while syncing; a quarter-turn nudge on hover otherwise
                     let angle = if state.reduced_motion {
                         0.0
                     } else if state.is_refreshing {
@@ -946,18 +1039,10 @@ impl D2dRenderer {
                     } else {
                         hv * 90.0
                     };
-                    if angle != 0.0 {
-                        rt.SetTransform(&Matrix3x2::rotation(angle, icx, icy));
-                    }
-                    draw_refresh_icon(rt, &self.d2d_factory, icx, icy, icon_brush)?;
-                    if angle != 0.0 {
-                        rt.SetTransform(&Matrix3x2::identity());
-                    }
-                }
-                UiAction::ToggleTheme => {
-                    draw_theme_icon(rt, icx, icy, state.config.theme, icon_brush)
+                    self.icons.draw_refresh(rt, icx, icy, angle, icon_brush);
                 }
                 UiAction::ToggleSettings => draw_sliders_icon(rt, icx, icy, icon_brush),
+                UiAction::MinimizeWindow => draw_minimize_icon(rt, icx, icy, icon_brush),
                 UiAction::ClosePopup => draw_close_icon(rt, icx, icy, icon_brush),
                 _ => {}
             }
@@ -965,32 +1050,111 @@ impl D2dRenderer {
             hit_zones.push(HitZone { rect: r, action });
             bx += btn_size + btn_gap;
         }
-
-        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_dashboard(
         &self,
         rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
         pal: &Palette,
         w: f32,
         state: &UiState<'_>,
+        visible: &[&ProviderSnapshot],
+        show_filter: bool,
+        body_hover: Option<(f32, f32)>,
         hit_zones: &mut Vec<HitZone>,
-    ) -> windows::core::Result<(f32, bool)> {
-        let visible = Self::visible_providers(state.report, state.config);
+    ) -> (f32, bool) {
+        let start_y = HEADER_H - state.scroll_y;
+        let mut y = start_y + 10.0;
 
-        if visible.is_empty() && state.is_refreshing {
+        if show_filter {
+            let fr = D2D_RECT_F {
+                left: PAD_X,
+                top: y,
+                right: w - PAD_X,
+                bottom: y + 28.0,
+            };
+            let frr = D2D1_ROUNDED_RECT {
+                rect: fr,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            rt.FillRoundedRectangle(&frr, &b.card);
+            rt.DrawRoundedRectangle(
+                &frr,
+                if state.filter_active {
+                    &b.accent
+                } else {
+                    &b.border
+                },
+                1.0,
+                None,
+            );
+            draw_search_icon(rt, fr.left + 14.0, fr.top + 14.0, &b.text_muted);
+
+            let caret = if state.filter_active
+                && (state.reduced_motion || ((state.time * 2.0) as u32).is_multiple_of(2))
+            {
+                "|"
+            } else {
+                ""
+            };
+            let (display, brush) = if state.filter_query.is_empty() {
+                (
+                    if state.filter_active {
+                        format!("Filter providers...{caret}")
+                    } else {
+                        "Filter providers...".to_string()
+                    },
+                    &b.text_muted,
+                )
+            } else {
+                (format!("{}{caret}", state.filter_query), &b.text_pri)
+            };
+            draw_text(
+                rt,
+                &display,
+                &self.fmt_label,
+                D2D_RECT_F {
+                    left: fr.left + 28.0,
+                    top: fr.top,
+                    right: fr.right - 28.0,
+                    bottom: fr.bottom,
+                },
+                brush,
+            );
+            let clear_r = D2D_RECT_F {
+                left: fr.right - 24.0,
+                top: fr.top + 2.0,
+                right: fr.right - 2.0,
+                bottom: fr.bottom - 2.0,
+            };
+            draw_close_icon(
+                rt,
+                (clear_r.left + clear_r.right) * 0.5,
+                (clear_r.top + clear_r.bottom) * 0.5,
+                if is_hovered(body_hover, clear_r) {
+                    &b.text_pri
+                } else {
+                    &b.text_muted
+                },
+            );
+            hit_zones.push(HitZone {
+                rect: clear_r,
+                action: UiAction::ClearFilter,
+            });
+            y += FILTER_BAR_H;
+        }
+
+        if visible.is_empty() && state.is_refreshing && state.filter_query.is_empty() {
             // Pulsing skeleton card while the first sync runs
             let pulse = if state.reduced_motion {
                 0.75
             } else {
                 0.55 + 0.45 * (state.time * 4.0).sin().abs()
             };
-            let card = rt.CreateSolidColorBrush(&pal.card, None)?;
-            let border = rt.CreateSolidColorBrush(&pal.border, None)?;
-            let ghost = rt.CreateSolidColorBrush(&with_alpha(pal.track, pulse), None)?;
-            let text_muted = rt.CreateSolidColorBrush(&pal.text_muted, None)?;
-            let top = HEADER_H + 10.0;
+            let top = y;
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: PAD_X,
@@ -1001,22 +1165,23 @@ impl D2dRenderer {
                 radiusX: 11.0,
                 radiusY: 11.0,
             };
-            rt.FillRoundedRectangle(&rr, &card);
-            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
-            for (y, width) in [(14.0, 0.38), (44.0, 1.0), (70.0, 0.7)] {
+            rt.FillRoundedRectangle(&rr, &b.card);
+            rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+            let ghost = b.set_scratch(with_alpha(pal.track, pulse));
+            for (dy, width) in [(14.0, 0.38), (44.0, 1.0), (70.0, 0.7)] {
                 let full = w - PAD_X * 2.0 - 26.0;
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: PAD_X + 13.0,
-                            top: top + y,
+                            top: top + dy,
                             right: PAD_X + 13.0 + full * width,
-                            bottom: top + y + if y < 20.0 { 12.0 } else { 6.0 },
+                            bottom: top + dy + if dy < 20.0 { 12.0 } else { 6.0 },
                         },
                         radiusX: 3.0,
                         radiusY: 3.0,
                     },
-                    &ghost,
+                    ghost,
                 );
             }
             draw_text(
@@ -1029,73 +1194,67 @@ impl D2dRenderer {
                     right: w - PAD_X,
                     bottom: top + 130.0,
                 },
-                &text_muted,
+                &b.text_muted,
             );
-            return Ok((160.0, false));
+            return (
+                160.0 + if show_filter { FILTER_BAR_H } else { 0.0 },
+                false,
+            );
         }
 
         if visible.is_empty() {
-            let text_pri = rt.CreateSolidColorBrush(&pal.text_primary, None)?;
-            let text_muted = rt.CreateSolidColorBrush(&pal.text_muted, None)?;
-            let msg = if state.is_refreshing {
-                "Checking connected AI subscriptions..."
+            let (title, msg) = if !state.filter_query.is_empty() {
+                (
+                    "No matching tools",
+                    "Press Esc to clear the filter or check Settings.",
+                )
             } else {
-                "No AI tools detected yet.\nSign into one (Claude Code, Codex, Copilot, Kiro...) or turn on Show Offline Providers in Settings."
-            };
-            let title_r = D2D_RECT_F {
-                left: PAD_X,
-                top: HEADER_H + 40.0,
-                right: w - PAD_X,
-                bottom: HEADER_H + 66.0,
+                (
+                    "Nothing connected",
+                    "No AI tools detected yet.\nSign into one (Claude Code, Codex, Copilot, Kiro...) or turn on Show Offline in Settings.",
+                )
             };
             draw_text(
                 rt,
-                if state.is_refreshing {
-                    "Syncing..."
-                } else {
-                    "Nothing connected"
-                },
+                title,
                 &self.fmt_center_title,
-                title_r,
-                &text_pri,
+                D2D_RECT_F {
+                    left: PAD_X,
+                    top: y + 30.0,
+                    right: w - PAD_X,
+                    bottom: y + 56.0,
+                },
+                &b.text_pri,
             );
-            let sub_r = D2D_RECT_F {
-                left: PAD_X + 12.0,
-                top: HEADER_H + 72.0,
-                right: w - PAD_X - 12.0,
-                bottom: HEADER_H + 144.0,
-            };
-            draw_text(rt, msg, &self.fmt_center_muted, sub_r, &text_muted);
-            return Ok((160.0, false));
+            draw_text(
+                rt,
+                msg,
+                &self.fmt_center_muted,
+                D2D_RECT_F {
+                    left: PAD_X + 12.0,
+                    top: y + 62.0,
+                    right: w - PAD_X - 12.0,
+                    bottom: y + 134.0,
+                },
+                &b.text_muted,
+            );
+            return (
+                160.0 + if show_filter { FILTER_BAR_H } else { 0.0 },
+                false,
+            );
         }
 
-        let card_brush = rt.CreateSolidColorBrush(&pal.card, None)?;
-        let border_brush = rt.CreateSolidColorBrush(&pal.border, None)?;
-        let track_brush = rt.CreateSolidColorBrush(&pal.track, None)?;
-        let pill_bg = rt.CreateSolidColorBrush(&pal.pill_bg, None)?;
-        let text_pri = rt.CreateSolidColorBrush(&pal.text_primary, None)?;
-        let text_sec = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
-        let text_muted = rt.CreateSolidColorBrush(&pal.text_muted, None)?;
-        let accent_brush = rt.CreateSolidColorBrush(&pal.accent, None)?;
-        let accent_bg = rt.CreateSolidColorBrush(&pal.accent_bg, None)?;
-        let warn_brush = rt.CreateSolidColorBrush(&pal.warn, None)?;
-        let warn_bg = rt.CreateSolidColorBrush(&pal.warn_bg, None)?;
-        let danger_brush = rt.CreateSolidColorBrush(&pal.danger, None)?;
-        let danger_bg = rt.CreateSolidColorBrush(&pal.danger_bg, None)?;
-        let accent_text = rt.CreateSolidColorBrush(&pal.accent_text, None)?;
-        let warn_text = rt.CreateSolidColorBrush(&pal.warn_text, None)?;
-        let danger_text = rt.CreateSolidColorBrush(&pal.danger_text, None)?;
-
         let now = Utc::now();
-        let mut y = HEADER_H + 10.0 - state.scroll_y;
-        let start_y = y;
+        let compact = state.config.compact_mode;
+        let gap = if compact { COMPACT_CARD_GAP } else { CARD_GAP };
         let mut reveal_busy = false;
 
         for (idx, provider) in visible.iter().enumerate() {
             if idx > 0 {
-                y += CARD_GAP;
+                y += gap;
             }
-            let ch = card_height(provider);
+            let collapsed = state.config.collapsed_providers.contains(&provider.id);
+            let ch = card_height(provider, state.config);
             let shown = reveal(state.intro_t, idx, state.reduced_motion);
             if shown < 1.0 {
                 reveal_busy = true;
@@ -1113,53 +1272,69 @@ impl D2dRenderer {
                 radiusX: 11.0,
                 radiusY: 11.0,
             };
+            let card_hovered = is_hovered(body_hover, card_rect);
             let hv = self.anim.borrow_mut().hover(
                 HoverKey::Card(provider.id),
-                is_hovered(state.hover_point, card_rect),
+                card_hovered,
                 state.reduced_motion,
             );
-            rt.FillRoundedRectangle(&rr, &card_brush);
+            rt.FillRoundedRectangle(&rr, &b.card);
             if hv > 0.0 {
-                let edge = rt.CreateSolidColorBrush(
-                    &mix(pal.border, with_alpha(pal.accent, 0.55), hv),
-                    None,
-                )?;
-                rt.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+                let edge = b.set_scratch(mix(pal.border, with_alpha(pal.accent, 0.55), hv));
+                rt.DrawRoundedRectangle(&rr, edge, 1.0, None);
             } else {
-                rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
             }
 
-            let inner_l = card_rect.left + 13.0;
-            let inner_r = card_rect.right - 13.0;
+            let inner_l = card_rect.left + 12.0;
+            let inner_r = card_rect.right - 12.0;
 
-            // Card header row
-            let hdr_top = top + 10.0;
+            let hdr_top = top + if compact || collapsed { 8.0 } else { 10.0 };
             let hdr_bot = hdr_top + 22.0;
+            let hdr_mid = (hdr_top + hdr_bot) * 0.5;
+
+            // Collapse/expand chevron button
+            let chev_r = D2D_RECT_F {
+                left: inner_l - 4.0,
+                top: hdr_top + 1.0,
+                right: inner_l + 12.0,
+                bottom: hdr_bot - 1.0,
+            };
+            let chev_hover = is_hovered(body_hover, chev_r);
+            draw_chevron_icon(
+                rt,
+                inner_l + 3.0,
+                hdr_mid,
+                collapsed,
+                if chev_hover { &b.text_pri } else { &b.text_muted },
+            );
+            hit_zones.push(HitZone {
+                rect: chev_r,
+                action: UiAction::ToggleCollapseCard(provider.id),
+            });
 
             // Small status dot
             let dot_brush = match provider.status {
-                ProviderStatus::Connected => &accent_brush,
-                ProviderStatus::RateLimited | ProviderStatus::Error => &danger_brush,
-                ProviderStatus::Stale => &warn_brush,
-                ProviderStatus::NotDetected => &text_muted,
+                ProviderStatus::Connected => &b.accent,
+                ProviderStatus::RateLimited | ProviderStatus::Error => &b.danger,
+                ProviderStatus::Stale => &b.warn,
+                ProviderStatus::NotDetected => &b.text_muted,
             };
             let dot_center = D2D_POINT_2F {
-                x: inner_l + 3.5,
-                y: (hdr_top + hdr_bot) * 0.5,
+                x: inner_l + 16.5,
+                y: hdr_mid,
             };
             if provider.status == ProviderStatus::Connected && !state.reduced_motion {
-                // Live heartbeat: a ring expands and fades every 2.4s (staggered per card)
                 let phase = ((state.time + idx as f32 * 0.6) / 2.4).fract();
-                let halo =
-                    rt.CreateSolidColorBrush(&with_alpha(pal.accent, 0.5 * (1.0 - phase)), None)?;
-                let r = 3.2 + 5.5 * ease_out_cubic(phase);
+                let halo = b.set_scratch(with_alpha(pal.accent, 0.5 * (1.0 - phase)));
+                let r = 3.2 + 5.2 * ease_out_cubic(phase);
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: dot_center,
                         radiusX: r,
                         radiusY: r,
                     },
-                    &halo,
+                    halo,
                     1.2,
                     None,
                 );
@@ -1173,34 +1348,39 @@ impl D2dRenderer {
                 dot_brush,
             );
 
-            // Right header badge (status or credits) — measure first so name & plan never collide
+            // Right header badge (collapsed shows tightest bar summary!)
             let right_pill: Option<(String, &ID2D1SolidColorBrush, &ID2D1SolidColorBrush)> =
-                match provider.status {
-                    ProviderStatus::RateLimited => {
-                        Some(("Limit hit".to_string(), &danger_bg, &danger_text))
-                    }
-                    // Cached balance stays visible, tinted as cached.
-                    ProviderStatus::Stale => Some((
-                        provider
+                if collapsed {
+                    collapsed_pill(provider, state.config.percent_display, b)
+                } else {
+                    match provider.status {
+                        ProviderStatus::RateLimited => {
+                            Some(("Limit hit".to_string(), &b.danger_bg, &b.danger_text))
+                        }
+                        ProviderStatus::Stale => Some((
+                            provider
+                                .badge
+                                .clone()
+                                .unwrap_or_else(|| "Cached".to_string()),
+                            &b.warn_bg,
+                            &b.warn_text,
+                        )),
+                        ProviderStatus::Error => {
+                            Some(("Error".to_string(), &b.danger_bg, &b.danger_text))
+                        }
+                        ProviderStatus::NotDetected => {
+                            Some(("Offline".to_string(), &b.pill_bg, &b.text_muted))
+                        }
+                        ProviderStatus::Connected => provider
                             .badge
-                            .clone()
-                            .unwrap_or_else(|| "Cached".to_string()),
-                        &warn_bg,
-                        &warn_text,
-                    )),
-                    ProviderStatus::Error => Some(("Error".to_string(), &danger_bg, &danger_text)),
-                    ProviderStatus::NotDetected => {
-                        Some(("Offline".to_string(), &pill_bg, &text_muted))
+                            .as_ref()
+                            .map(|txt| (txt.clone(), &b.accent_bg, &b.accent_text)),
                     }
-                    ProviderStatus::Connected => provider
-                        .badge
-                        .as_ref()
-                        .map(|b| (b.clone(), &accent_bg, &accent_text)),
                 };
 
-            let left_limit = if let Some((btext, bg_b, fg_b)) = right_pill {
-                let bw = (measure_text_width(&self._dwrite_factory, &btext, &self.fmt_pill) + 16.0)
-                    .clamp(48.0, 148.0);
+            let mut left_limit = if let Some((btext, bg_b, fg_b)) = right_pill {
+                let bw = (measure_text_width(&self.dwrite_factory, &btext, &self.fmt_pill) + 16.0)
+                    .clamp(48.0, 152.0);
                 let br = D2D_RECT_F {
                     left: inner_r - bw,
                     top: hdr_top + 2.0,
@@ -1216,16 +1396,52 @@ impl D2dRenderer {
                     bg_b,
                 );
                 draw_text(rt, &btext, &self.fmt_pill, br, fg_b);
-                inner_r - bw - 8.0
+                inner_r - bw - 6.0
             } else {
                 inner_r
             };
 
-            // Provider name (measure exact DirectWrite width so plan pill sits cleanly 8px away)
-            let name_left = inner_l + 13.0;
+            // Quick single-provider Copy button when hovering a connected/cached card
+            let copyable = matches!(
+                provider.status,
+                ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
+            );
+            if copyable && (card_hovered || state.focused_action == Some(UiAction::CopyProvider(provider.id))) {
+                let copy_r = D2D_RECT_F {
+                    left: left_limit - 20.0,
+                    top: hdr_top + 1.0,
+                    right: left_limit,
+                    bottom: hdr_bot - 1.0,
+                };
+                let copy_hv = is_hovered(body_hover, copy_r);
+                if copy_hv {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: copy_r,
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &b.btn_hover,
+                    );
+                }
+                draw_copy_icon(
+                    rt,
+                    (copy_r.left + copy_r.right) * 0.5,
+                    (copy_r.top + copy_r.bottom) * 0.5,
+                    if copy_hv { &b.accent_text } else { &b.text_muted },
+                );
+                hit_zones.push(HitZone {
+                    rect: copy_r,
+                    action: UiAction::CopyProvider(provider.id),
+                });
+                left_limit -= 24.0;
+            }
+
+            // Provider name
+            let name_left = inner_l + 26.0;
             let max_name_w = (left_limit - name_left).max(40.0);
             let name_w =
-                measure_text_width(&self._dwrite_factory, &provider.name, &self.fmt_card_title)
+                measure_text_width(&self.dwrite_factory, &provider.name, &self.fmt_card_title)
                     .clamp(20.0, max_name_w);
             let name_rect = D2D_RECT_F {
                 left: name_left,
@@ -1233,9 +1449,8 @@ impl D2dRenderer {
                 right: (name_left + name_w + 4.0).min(left_limit),
                 bottom: hdr_bot,
             };
-            // The name opens the provider's own usage page, where one exists.
             let linked = provider.id.usage_url().is_some();
-            let name_hover = linked && is_hovered(state.hover_point, name_rect);
+            let name_hover = linked && is_hovered(body_hover, name_rect);
             if linked {
                 hit_zones.push(HitZone {
                     rect: name_rect,
@@ -1247,7 +1462,11 @@ impl D2dRenderer {
                 &provider.name,
                 &self.fmt_card_title,
                 name_rect,
-                if name_hover { &accent_text } else { &text_pri },
+                if name_hover {
+                    &b.accent_text
+                } else {
+                    &b.text_pri
+                },
             );
             if name_hover {
                 rt.DrawLine(
@@ -1256,10 +1475,10 @@ impl D2dRenderer {
                         y: hdr_bot - 2.0,
                     },
                     D2D_POINT_2F {
-                        x: name_left + name_w,
+                        x: (name_left + name_w).min(left_limit),
                         y: hdr_bot - 2.0,
                     },
-                    &accent_text,
+                    &b.accent_text,
                     1.0,
                     None,
                 );
@@ -1268,7 +1487,7 @@ impl D2dRenderer {
             // Plan pill next to name
             if let Some(plan) = &provider.plan {
                 let px = name_left + name_w + 8.0;
-                let pw = (measure_text_width(&self._dwrite_factory, plan, &self.fmt_pill) + 14.0)
+                let pw = (measure_text_width(&self.dwrite_factory, plan, &self.fmt_pill) + 14.0)
                     .clamp(32.0, 88.0);
                 if px + pw <= left_limit {
                     let pr = D2D_RECT_F {
@@ -1283,197 +1502,201 @@ impl D2dRenderer {
                             radiusX: 5.0,
                             radiusY: 5.0,
                         },
-                        &pill_bg,
+                        &b.pill_bg,
                     );
-                    draw_text(rt, plan, &self.fmt_pill, pr, &text_sec);
+                    draw_text(rt, plan, &self.fmt_pill, pr, &b.text_sec);
                 }
             }
 
-            // Usage bars
-            let mut row_y = hdr_bot + 9.0;
-            for (bar_idx, bar) in provider.bars.iter().enumerate() {
-                let label_text = match &bar.detail {
-                    Some(detail) if bar.resets_at.is_some() => {
-                        format!("{} · {}", bar.label, detail)
-                    }
-                    _ => bar.label.clone(),
-                };
+            if !collapsed {
+                let row_step = if compact { 27.0 } else { 35.0 };
+                let bar_offset = if compact { 17.5 } else { 21.0 };
+                let bar_h = if compact { 4.5 } else { 6.0 };
+                let mut row_y = hdr_bot + if compact { 5.0 } else { 9.0 };
 
-                // Right-aligned tabular percentage + reset / detail.
-                // Fill and number tween together, so values count up/down smoothly.
-                let target_pct = match state.config.percent_display {
-                    PercentDisplay::Used => bar.used_percent,
-                    PercentDisplay::Remaining => bar.remaining_percent(),
-                };
-                let fill_frac = self.anim.borrow_mut().bar(
-                    (provider.id, bar_idx),
-                    (target_pct / 100.0).clamp(0.0, 1.0) as f32,
-                    state.reduced_motion,
-                );
-                let pct_val = fill_frac as f64 * 100.0;
-                let pct_str = if state.config.percent_display == PercentDisplay::Used {
-                    format!("{}%", format_percent(settle(pct_val, target_pct)))
-                } else {
-                    format!("{}% left", format_percent(settle(pct_val, target_pct)))
-                };
-                // Hovering a row swaps the countdown for the exact local reset time.
-                let row_hover = is_hovered(
-                    state.hover_point,
-                    D2D_RECT_F {
-                        left: inner_l,
-                        top: row_y,
-                        right: inner_r,
-                        bottom: row_y + 29.0,
-                    },
-                );
-                let meta_str = if let Some(resets) = bar.resets_at {
-                    let when = if row_hover && resets > now {
-                        format!("resets {}", format_reset_at(resets, now))
+                for (bar_idx, bar) in provider.bars.iter().enumerate() {
+                    let label_text = match &bar.detail {
+                        Some(detail) if bar.resets_at.is_some() => {
+                            format!("{} · {}", bar.label, detail)
+                        }
+                        _ => bar.label.clone(),
+                    };
+
+                    let target_pct = match state.config.percent_display {
+                        PercentDisplay::Used => bar.used_percent,
+                        PercentDisplay::Remaining => bar.remaining_percent(),
+                    };
+                    let fill_frac = self.anim.borrow_mut().bar(
+                        provider.id,
+                        &bar.label,
+                        (target_pct / 100.0).clamp(0.0, 1.0) as f32,
+                        state.reduced_motion,
+                    );
+                    let pct_val = fill_frac as f64 * 100.0;
+                    let pct_str = if state.config.percent_display == PercentDisplay::Used {
+                        format!("{}%", format_percent(settle(pct_val, target_pct)))
                     } else {
-                        format_reset_countdown(resets, now)
+                        format!("{}% left", format_percent(settle(pct_val, target_pct)))
                     };
-                    format!("{} · {}", pct_str, when)
-                } else if let Some(detail) = &bar.detail {
-                    format!("{} · {}", pct_str, detail)
-                } else {
-                    pct_str
-                };
-
-                // Measure right-hand metadata so label and value never overlap.
-                let meta_w =
-                    measure_text_width(&self._dwrite_factory, &meta_str, &self.fmt_mono_right)
-                        .ceil();
-                let val_left = (inner_r - meta_w - 4.0).max(inner_l + 96.0);
-                let label_right = (val_left - 8.0).max(inner_l + 48.0);
-                let label_rect = D2D_RECT_F {
-                    left: inner_l,
-                    top: row_y,
-                    right: label_right,
-                    bottom: row_y + 16.0,
-                };
-                draw_text(rt, &label_text, &self.fmt_label, label_rect, &text_sec);
-
-                let val_rect = D2D_RECT_F {
-                    left: val_left,
-                    top: row_y,
-                    right: inner_r,
-                    bottom: row_y + 16.0,
-                };
-                // The number turns amber/red as a limit runs low, so a nearly empty
-                // "% left" bar still reads as a warning.
-                let meta_brush = if bar.used_percent >= 95.0 {
-                    &danger_text
-                } else if bar.used_percent >= 80.0 {
-                    &warn_text
-                } else {
-                    &text_pri
-                };
-                draw_text(rt, &meta_str, &self.fmt_mono_right, val_rect, meta_brush);
-
-                // 6px rounded progress track + fill
-                let bar_top = row_y + 21.0;
-                let bar_bot = bar_top + 6.0;
-                let track_rect = D2D_RECT_F {
-                    left: inner_l,
-                    top: bar_top,
-                    right: inner_r,
-                    bottom: bar_bot,
-                };
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: track_rect,
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    &track_brush,
-                );
-
-                if fill_frac > 0.005 {
-                    let full_w = inner_r - inner_l;
-                    let fill_w = (full_w * fill_frac).max(6.0);
-                    let fill_color = pal.bar_color(bar.used_percent);
-                    let fill_brush = rt.CreateSolidColorBrush(&fill_color, None)?;
-                    let fill_rect = D2D_RECT_F {
-                        left: inner_l,
-                        top: bar_top,
-                        right: (inner_l + fill_w).min(inner_r),
-                        bottom: bar_bot,
+                    let row_hover = is_hovered(
+                        body_hover,
+                        D2D_RECT_F {
+                            left: inner_l,
+                            top: row_y,
+                            right: inner_r,
+                            bottom: row_y + row_step - 4.0,
+                        },
+                    );
+                    let meta_str = if let Some(resets) = bar.resets_at {
+                        let when = if row_hover && resets > now {
+                            format!("resets {}", format_reset_at(resets, now))
+                        } else {
+                            format_reset_countdown(resets, now)
+                        };
+                        format!("{pct_str} · {when}")
+                    } else if let Some(detail) = &bar.detail {
+                        format!("{pct_str} · {detail}")
+                    } else {
+                        pct_str
                     };
+
+                    let meta_w =
+                        measure_text_width(&self.dwrite_factory, &meta_str, &self.fmt_mono_right)
+                            .ceil();
+                    let val_left = (inner_r - meta_w - 4.0).max(inner_l + 96.0);
+                    let label_right = (val_left - 8.0).max(inner_l + 48.0);
+                    draw_text(
+                        rt,
+                        &label_text,
+                        &self.fmt_label,
+                        D2D_RECT_F {
+                            left: inner_l,
+                            top: row_y,
+                            right: label_right,
+                            bottom: row_y + 15.0,
+                        },
+                        &b.text_sec,
+                    );
+
+                    let meta_brush = if bar.used_percent >= 95.0 {
+                        &b.danger_text
+                    } else if bar.used_percent >= 80.0 {
+                        &b.warn_text
+                    } else {
+                        &b.text_pri
+                    };
+                    draw_text(
+                        rt,
+                        &meta_str,
+                        &self.fmt_mono_right,
+                        D2D_RECT_F {
+                            left: val_left,
+                            top: row_y,
+                            right: inner_r,
+                            bottom: row_y + 15.0,
+                        },
+                        meta_brush,
+                    );
+
+                    let bar_top = row_y + bar_offset;
+                    let bar_bot = bar_top + bar_h;
+                    let rad = bar_h * 0.5;
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: fill_rect,
-                            radiusX: 3.0,
-                            radiusY: 3.0,
+                            rect: D2D_RECT_F {
+                                left: inner_l,
+                                top: bar_top,
+                                right: inner_r,
+                                bottom: bar_bot,
+                            },
+                            radiusX: rad,
+                            radiusY: rad,
                         },
-                        &fill_brush,
+                        &b.track,
                     );
-                    if state.is_refreshing && !state.reduced_motion {
-                        // Light sweep across the fill while syncing
-                        let sweep = ((state.time * 0.8 + bar_idx as f32 * 0.15).fract() * 1.4
-                            - 0.2)
-                            * full_w;
-                        let shine = rt.CreateSolidColorBrush(
-                            &D2D1_COLOR_F {
+
+                    if fill_frac > 0.005 {
+                        let full_w = inner_r - inner_l;
+                        let fill_w = (full_w * fill_frac).max(bar_h);
+                        let fill_brush = b.set_scratch(pal.bar_color(bar.used_percent));
+                        let fill_rect = D2D_RECT_F {
+                            left: inner_l,
+                            top: bar_top,
+                            right: (inner_l + fill_w).min(inner_r),
+                            bottom: bar_bot,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: fill_rect,
+                                radiusX: rad,
+                                radiusY: rad,
+                            },
+                            fill_brush,
+                        );
+                        if state.is_refreshing && !state.reduced_motion {
+                            let sweep = ((state.time * 0.8 + bar_idx as f32 * 0.15).fract() * 1.4
+                                - 0.2)
+                                * full_w;
+                            let shine = b.set_scratch(D2D1_COLOR_F {
                                 r: 1.0,
                                 g: 1.0,
                                 b: 1.0,
                                 a: 0.35,
-                            },
-                            None,
-                        )?;
-                        rt.PushAxisAlignedClip(&fill_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: inner_l + sweep,
-                                top: bar_top,
-                                right: inner_l + sweep + 36.0,
-                                bottom: bar_bot,
-                            },
-                            &shine,
-                        );
-                        rt.PopAxisAlignedClip();
+                            });
+                            rt.PushAxisAlignedClip(&fill_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: inner_l + sweep,
+                                    top: bar_top,
+                                    right: inner_l + sweep + 36.0,
+                                    bottom: bar_bot,
+                                },
+                                shine,
+                            );
+                            rt.PopAxisAlignedClip();
+                        }
                     }
+
+                    row_y += row_step;
                 }
 
-                row_y += 35.0;
+                // Footer lines (suppressed in compact mode when bars are already present)
+                for (line, foot_text) in card_footer_lines(provider, compact)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let ftop = row_y + 1.0 + line as f32 * 16.0;
+                    let foot_r = D2D_RECT_F {
+                        left: inner_l,
+                        top: ftop,
+                        right: inner_r,
+                        bottom: ftop + 16.0,
+                    };
+                    let console_link = provider.id == ProviderId::MistralVibe
+                        && provider.status == ProviderStatus::Connected
+                        && line == 0;
+                    let brush = if console_link {
+                        let width =
+                            measure_text_width(&self.dwrite_factory, &foot_text, &self.fmt_small);
+                        hit_zones.push(HitZone {
+                            rect: D2D_RECT_F {
+                                right: (foot_r.left + width + 6.0).min(foot_r.right),
+                                ..foot_r
+                            },
+                            action: UiAction::OpenConsoleLink(ProviderId::MistralVibe),
+                        });
+                        &b.accent_text
+                    } else {
+                        &b.text_muted
+                    };
+                    draw_text(rt, &foot_text, &self.fmt_small, foot_r, brush);
+                }
             }
 
-            // Keep cached status visible alongside local token telemetry.
-            for (line, foot_text) in card_footer_lines(provider)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                let top = row_y + 1.0 + line as f32 * 16.0;
-                let foot_r = D2D_RECT_F {
-                    left: inner_l,
-                    top,
-                    right: inner_r,
-                    bottom: top + 16.0,
-                };
-                let console_link = provider.id == ProviderId::MistralVibe
-                    && provider.status == ProviderStatus::Connected
-                    && line == 0;
-                let brush = if console_link {
-                    let width =
-                        measure_text_width(&self._dwrite_factory, &foot_text, &self.fmt_small);
-                    hit_zones.push(HitZone {
-                        rect: D2D_RECT_F {
-                            right: (foot_r.left + width + 6.0).min(foot_r.right),
-                            ..foot_r
-                        },
-                        action: UiAction::OpenUsagePage(ProviderId::MistralVibe),
-                    });
-                    &accent_text
-                } else {
-                    &text_muted
-                };
-                draw_text(rt, &foot_text, &self.fmt_small, foot_r, brush);
-            }
-
-            // Entrance: card fades in from the background while sliding up
+            // Staggered card entrance veil
             if shown < 1.0 {
-                let veil = rt.CreateSolidColorBrush(&with_alpha(pal.bg, 1.0 - shown), None)?;
+                let veil = b.set_scratch(with_alpha(pal.bg, 1.0 - shown));
                 rt.FillRectangle(
                     &D2D_RECT_F {
                         left: card_rect.left - 2.0,
@@ -1481,62 +1704,87 @@ impl D2dRenderer {
                         right: card_rect.right + 2.0,
                         bottom: card_rect.bottom + 2.0,
                     },
-                    &veil,
+                    veil,
                 );
             }
 
             y += ch;
         }
 
-        Ok(((y - start_y) + 22.0, reveal_busy))
+        ((y - start_y) + 12.0, reveal_busy)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_settings(
         &self,
         rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
         pal: &Palette,
         w: f32,
         state: &UiState<'_>,
+        body_hover: Option<(f32, f32)>,
         hit_zones: &mut Vec<HitZone>,
-    ) -> windows::core::Result<(f32, bool)> {
-        let card_brush = rt.CreateSolidColorBrush(&pal.card, None)?;
-        let border_brush = rt.CreateSolidColorBrush(&pal.border, None)?;
-        let pill_bg = rt.CreateSolidColorBrush(&pal.pill_bg, None)?;
-        let btn_hover = rt.CreateSolidColorBrush(&pal.btn_hover, None)?;
-        let text_pri = rt.CreateSolidColorBrush(&pal.text_primary, None)?;
-        let text_sec = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
-        let text_muted = rt.CreateSolidColorBrush(&pal.text_muted, None)?;
-        let accent_brush = rt.CreateSolidColorBrush(&pal.accent_text, None)?;
-        let accent_bg = rt.CreateSolidColorBrush(&pal.accent_bg, None)?;
+    ) -> (f32, bool) {
+        let start_y = HEADER_H - state.scroll_y;
+        let mut y = start_y + 12.0;
 
-        let mut y = HEADER_H + 12.0 - state.scroll_y;
-        let start_y = y;
-        let shown0 = reveal(state.intro_t, 0, state.reduced_motion);
-        let off0 = (1.0 - shown0) * 12.0;
-        y += off0;
-        let sec0_top = y;
+        let window_prefs: [(&str, String, bool, UiAction); WINDOW_PREFS_COUNT] = [
+            (
+                "Always on Top",
+                on_off(state.config.always_on_top),
+                state.config.always_on_top,
+                UiAction::ToggleAlwaysOnTop,
+            ),
+            (
+                "Auto-hide on Click Away",
+                on_off(state.config.auto_hide_on_blur),
+                state.config.auto_hide_on_blur,
+                UiAction::ToggleAutoHide,
+            ),
+            (
+                "Compact Mode",
+                on_off(state.config.compact_mode),
+                state.config.compact_mode,
+                UiAction::ToggleCompactMode,
+            ),
+            (
+                "Window Opacity",
+                state.config.opacity_label(),
+                state.config.window_opacity < 100,
+                UiAction::CycleOpacity,
+            ),
+            (
+                "Global Hotkey (Ctrl+Alt+H)",
+                on_off(state.config.global_hotkey),
+                state.config.global_hotkey,
+                UiAction::ToggleGlobalHotkey,
+            ),
+            (
+                "Start with Windows",
+                on_off(state.autostart_enabled),
+                state.autostart_enabled,
+                UiAction::ToggleAutostart,
+            ),
+            (
+                "Windows Search Shortcut",
+                on_off(state.shortcut_enabled),
+                state.shortcut_enabled,
+                UiAction::ToggleShortcut,
+            ),
+        ];
 
-        // Section: PREFERENCES
-        draw_text(
-            rt,
-            "PREFERENCES",
-            &self.fmt_section,
-            D2D_RECT_F {
-                left: PAD_X + 2.0,
-                top: y,
-                right: w - PAD_X,
-                bottom: y + 16.0,
-            },
-            &text_muted,
-        );
-        y += 22.0;
-
-        let prefs: [(&str, String, bool, UiAction); 6] = [
+        let display_prefs: [(&str, String, bool, UiAction); DISPLAY_PREFS_COUNT] = [
             (
                 "Appearance",
                 state.config.theme_label().to_string(),
                 false,
                 UiAction::CycleTheme,
+            ),
+            (
+                "Accent Color",
+                state.config.accent.label().to_string(),
+                true,
+                UiAction::CycleAccent,
             ),
             (
                 "Bar Display",
@@ -1548,179 +1796,101 @@ impl D2dRenderer {
                 UiAction::TogglePercentDisplay,
             ),
             (
+                "Card Order",
+                state.config.sort_order.label().to_string(),
+                state.config.sort_order != SortOrder::Default,
+                UiAction::CycleSortOrder,
+            ),
+            (
                 "Auto-Refresh",
                 format!("Every {}", state.config.refresh_label()),
                 false,
                 UiAction::CycleRefreshInterval,
             ),
             (
-                "Start with Windows",
-                if state.autostart_enabled {
-                    "On".to_string()
-                } else {
-                    "Off".to_string()
-                },
-                state.autostart_enabled,
-                UiAction::ToggleAutostart,
-            ),
-            (
                 "Show Offline Providers",
-                if state.config.show_disconnected {
-                    "On".to_string()
-                } else {
-                    "Off".to_string()
-                },
+                on_off(state.config.show_disconnected),
                 state.config.show_disconnected,
                 UiAction::ToggleShowDisconnected,
             ),
             (
                 "Limit Alerts",
-                if state.config.limit_alerts {
-                    "On".to_string()
-                } else {
-                    "Off".to_string()
-                },
+                on_off(state.config.limit_alerts),
                 state.config.limit_alerts,
                 UiAction::ToggleLimitAlerts,
             ),
         ];
 
-        let box_h = prefs.len() as f32 * 36.0;
-        let box_rect = D2D_RECT_F {
-            left: PAD_X,
-            top: y,
-            right: w - PAD_X,
-            bottom: y + box_h,
-        };
-        let rr = D2D1_ROUNDED_RECT {
-            rect: box_rect,
-            radiusX: 11.0,
-            radiusY: 11.0,
-        };
-        rt.FillRoundedRectangle(&rr, &card_brush);
-        rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+        let mut busy = false;
+        y = self.draw_pref_section(
+            rt,
+            b,
+            pal,
+            w,
+            y,
+            0,
+            "WINDOW & APP",
+            &window_prefs,
+            state,
+            body_hover,
+            hit_zones,
+            &mut busy,
+        ) + 14.0;
 
-        for (i, (label, value, is_on, action)) in prefs.into_iter().enumerate() {
-            let ry = y + i as f32 * 36.0;
-            if i > 0 {
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: PAD_X + 12.0,
-                        y: ry,
-                    },
-                    D2D_POINT_2F {
-                        x: w - PAD_X - 12.0,
-                        y: ry,
-                    },
-                    &border_brush,
-                    1.0,
-                    None,
-                );
-            }
-            let row_rect = D2D_RECT_F {
-                left: PAD_X + 1.0,
-                top: ry + 1.0,
-                right: w - PAD_X - 1.0,
-                bottom: ry + 35.0,
-            };
-            let hv = self.anim.borrow_mut().hover(
-                HoverKey::Action(action),
-                is_hovered(state.hover_point, row_rect),
-                state.reduced_motion,
-            );
-            if hv > 0.0 {
-                btn_hover.SetOpacity(hv);
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: row_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    },
-                    &btn_hover,
-                );
-                btn_hover.SetOpacity(1.0);
-            }
-            let pw = (measure_text_width(&self._dwrite_factory, &value, &self.fmt_pill) + 18.0)
-                .clamp(48.0, 116.0);
-            draw_text(
-                rt,
-                label,
-                &self.fmt_label,
-                D2D_RECT_F {
-                    left: PAD_X + 13.0,
-                    top: ry,
-                    right: w - PAD_X - 20.0 - pw,
-                    bottom: ry + 36.0,
-                },
-                &text_pri,
-            );
-            let pr = D2D_RECT_F {
-                left: w - PAD_X - 12.0 - pw,
-                top: ry + 7.0,
-                right: w - PAD_X - 12.0,
-                bottom: ry + 29.0,
-            };
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                },
-                if is_on { &accent_bg } else { &pill_bg },
-            );
-            draw_text(
-                rt,
-                &value,
-                &self.fmt_pill,
-                pr,
-                if is_on { &accent_brush } else { &text_sec },
-            );
-            hit_zones.push(HitZone {
-                rect: row_rect,
-                action,
-            });
-        }
-
-        veil_section(rt, pal, w, sec0_top, y + box_h, shown0)?;
-        y += box_h + 14.0 - off0;
-        let shown1 = reveal(state.intro_t, 1, state.reduced_motion);
-        let off1 = (1.0 - shown1) * 12.0;
-        y += off1;
-        let sec1_top = y;
+        y = self.draw_pref_section(
+            rt,
+            b,
+            pal,
+            w,
+            y,
+            1,
+            "DISPLAY & SYNC",
+            &display_prefs,
+            state,
+            body_hover,
+            hit_zones,
+            &mut busy,
+        ) + 14.0;
 
         // Section: PROVIDERS
+        let shown2 = reveal(state.intro_t, 2, state.reduced_motion);
+        if shown2 < 1.0 {
+            busy = true;
+        }
+        let off2 = (1.0 - shown2) * 12.0;
+        let sec_y = y + off2;
+
         draw_text(
             rt,
             "PROVIDERS",
             &self.fmt_section,
             D2D_RECT_F {
                 left: PAD_X + 2.0,
-                top: y,
+                top: sec_y,
                 right: w - PAD_X,
-                bottom: y + 16.0,
+                bottom: sec_y + 16.0,
             },
-            &text_muted,
+            &b.text_muted,
         );
-        y += 22.0;
-
+        let box_y = sec_y + 22.0;
         let all_ids = ProviderId::all();
-        let pbox_h = all_ids.len() as f32 * 34.0;
+        let pbox_h = all_ids.len() as f32 * SETTINGS_ROW_H;
         let pbox_rect = D2D_RECT_F {
             left: PAD_X,
-            top: y,
+            top: box_y,
             right: w - PAD_X,
-            bottom: y + pbox_h,
+            bottom: box_y + pbox_h,
         };
         let prr = D2D1_ROUNDED_RECT {
             rect: pbox_rect,
             radiusX: 11.0,
             radiusY: 11.0,
         };
-        rt.FillRoundedRectangle(&prr, &card_brush);
-        rt.DrawRoundedRectangle(&prr, &border_brush, 1.0, None);
+        rt.FillRoundedRectangle(&prr, &b.card);
+        rt.DrawRoundedRectangle(&prr, &b.border, 1.0, None);
 
         for (i, pid) in all_ids.iter().enumerate() {
-            let ry = y + i as f32 * 34.0;
+            let ry = box_y + i as f32 * SETTINGS_ROW_H;
             if i > 0 {
                 rt.DrawLine(
                     D2D_POINT_2F {
@@ -1731,7 +1901,7 @@ impl D2dRenderer {
                         x: w - PAD_X - 12.0,
                         y: ry,
                     },
-                    &border_brush,
+                    &b.border,
                     1.0,
                     None,
                 );
@@ -1740,37 +1910,60 @@ impl D2dRenderer {
                 left: PAD_X + 1.0,
                 top: ry + 1.0,
                 right: w - PAD_X - 1.0,
-                bottom: ry + 33.0,
+                bottom: ry + SETTINGS_ROW_H - 1.0,
             };
             let hv = self.anim.borrow_mut().hover(
                 HoverKey::Action(UiAction::ToggleProviderVisibility(*pid)),
-                is_hovered(state.hover_point, row_rect),
+                is_hovered(body_hover, row_rect),
                 state.reduced_motion,
             );
             if hv > 0.0 {
-                btn_hover.SetOpacity(hv);
+                let hbg = b.set_scratch(with_alpha(pal.btn_hover, hv));
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: row_rect,
                         radiusX: 8.0,
                         radiusY: 8.0,
                     },
-                    &btn_hover,
+                    hbg,
                 );
-                btn_hover.SetOpacity(1.0);
             }
             let shown = !state.config.hidden_providers.contains(pid);
+            let live = state.report.providers.iter().any(|p| {
+                p.id == *pid
+                    && matches!(
+                        p.status,
+                        ProviderStatus::Connected | ProviderStatus::RateLimited
+                    )
+            });
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: PAD_X + 16.0,
+                        y: ry + SETTINGS_ROW_H * 0.5,
+                    },
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                },
+                if !shown {
+                    &b.track
+                } else if live {
+                    &b.accent
+                } else {
+                    &b.text_muted
+                },
+            );
             draw_text(
                 rt,
                 pid.display_name(),
                 &self.fmt_label,
                 D2D_RECT_F {
-                    left: PAD_X + 13.0,
+                    left: PAD_X + 27.0,
                     top: ry,
-                    right: w - PAD_X - 90.0,
-                    bottom: ry + 34.0,
+                    right: w - PAD_X - 84.0,
+                    bottom: ry + SETTINGS_ROW_H,
                 },
-                if shown { &text_pri } else { &text_muted },
+                if shown { &b.text_pri } else { &b.text_muted },
             );
             let pill_r = D2D_RECT_F {
                 left: w - PAD_X - 66.0,
@@ -1784,14 +1977,18 @@ impl D2dRenderer {
                     radiusX: 6.0,
                     radiusY: 6.0,
                 },
-                if shown { &accent_bg } else { &pill_bg },
+                if shown { &b.accent_bg } else { &b.pill_bg },
             );
             draw_text(
                 rt,
                 if shown { "Shown" } else { "Hidden" },
                 &self.fmt_pill,
                 pill_r,
-                if shown { &accent_brush } else { &text_muted },
+                if shown {
+                    &b.accent_text
+                } else {
+                    &b.text_muted
+                },
             );
             hit_zones.push(HitZone {
                 rect: row_rect,
@@ -1799,29 +1996,251 @@ impl D2dRenderer {
             });
         }
 
-        veil_section(rt, pal, w, sec1_top, y + pbox_h, shown1)?;
-        y += pbox_h + 16.0 - off1;
-        Ok(((y - start_y) + 12.0, shown0 < 1.0 || shown1 < 1.0))
+        veil_section(rt, b, pal, w, sec_y, box_y + pbox_h, shown2);
+        y += 22.0 + pbox_h + 16.0;
+        (y - start_y, busy)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_pref_section(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
+        pal: &Palette,
+        w: f32,
+        y: f32,
+        section_idx: usize,
+        title: &str,
+        prefs: &[(&str, String, bool, UiAction)],
+        state: &UiState<'_>,
+        body_hover: Option<(f32, f32)>,
+        hit_zones: &mut Vec<HitZone>,
+        busy: &mut bool,
+    ) -> f32 {
+        let shown = reveal(state.intro_t, section_idx, state.reduced_motion);
+        if shown < 1.0 {
+            *busy = true;
+        }
+        let off = (1.0 - shown) * 12.0;
+        let sec_y = y + off;
+
+        draw_text(
+            rt,
+            title,
+            &self.fmt_section,
+            D2D_RECT_F {
+                left: PAD_X + 2.0,
+                top: sec_y,
+                right: w - PAD_X,
+                bottom: sec_y + 16.0,
+            },
+            &b.text_muted,
+        );
+        let box_y = sec_y + 22.0;
+        let box_h = prefs.len() as f32 * SETTINGS_ROW_H;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: PAD_X,
+                top: box_y,
+                right: w - PAD_X,
+                bottom: box_y + box_h,
+            },
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        rt.FillRoundedRectangle(&rr, &b.card);
+        rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+
+        for (i, (label, value, is_on, action)) in prefs.iter().enumerate() {
+            let ry = box_y + i as f32 * SETTINGS_ROW_H;
+            if i > 0 {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: PAD_X + 12.0,
+                        y: ry,
+                    },
+                    D2D_POINT_2F {
+                        x: w - PAD_X - 12.0,
+                        y: ry,
+                    },
+                    &b.border,
+                    1.0,
+                    None,
+                );
+            }
+            let row_rect = D2D_RECT_F {
+                left: PAD_X + 1.0,
+                top: ry + 1.0,
+                right: w - PAD_X - 1.0,
+                bottom: ry + SETTINGS_ROW_H - 1.0,
+            };
+            let hv = self.anim.borrow_mut().hover(
+                HoverKey::Action(*action),
+                is_hovered(body_hover, row_rect),
+                state.reduced_motion,
+            );
+            if hv > 0.0 {
+                let hbg = b.set_scratch(with_alpha(pal.btn_hover, hv));
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: row_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    hbg,
+                );
+            }
+            let pw = (measure_text_width(&self.dwrite_factory, value, &self.fmt_pill) + 18.0)
+                .clamp(48.0, 118.0);
+            draw_text(
+                rt,
+                label,
+                &self.fmt_label,
+                D2D_RECT_F {
+                    left: PAD_X + 13.0,
+                    top: ry,
+                    right: w - PAD_X - 20.0 - pw,
+                    bottom: ry + SETTINGS_ROW_H,
+                },
+                &b.text_pri,
+            );
+            let pr = D2D_RECT_F {
+                left: w - PAD_X - 12.0 - pw,
+                top: ry + 6.5,
+                right: w - PAD_X - 12.0,
+                bottom: ry + SETTINGS_ROW_H - 6.5,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                if *is_on { &b.accent_bg } else { &b.pill_bg },
+            );
+            draw_text(
+                rt,
+                value,
+                &self.fmt_pill,
+                pr,
+                if *is_on { &b.accent_text } else { &b.text_sec },
+            );
+            hit_zones.push(HitZone {
+                rect: row_rect,
+                action: *action,
+            });
+        }
+
+        veil_section(rt, b, pal, w, sec_y, box_y + box_h, shown);
+        y + 22.0 + box_h
+    }
+
+    unsafe fn draw_shortcuts(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
+        pal: &Palette,
+        w: f32,
+        state: &UiState<'_>,
+    ) -> (f32, bool) {
+        let start_y = HEADER_H - state.scroll_y;
+        let shown = reveal(state.intro_t, 0, state.reduced_motion);
+        let y = start_y + 12.0 + (1.0 - shown) * 10.0;
+
+        draw_text(
+            rt,
+            "KEYBOARD SHORTCUTS",
+            &self.fmt_section,
+            D2D_RECT_F {
+                left: PAD_X + 2.0,
+                top: y,
+                right: w - PAD_X,
+                bottom: y + 16.0,
+            },
+            &b.text_muted,
+        );
+        let box_y = y + 22.0;
+        let box_h = SHORTCUT_ROWS.len() as f32 * 28.0;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: PAD_X,
+                top: box_y,
+                right: w - PAD_X,
+                bottom: box_y + box_h,
+            },
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        rt.FillRoundedRectangle(&rr, &b.card);
+        rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+
+        for (i, (key, desc)) in SHORTCUT_ROWS.iter().enumerate() {
+            let ry = box_y + i as f32 * 28.0;
+            if i > 0 {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: PAD_X + 12.0,
+                        y: ry,
+                    },
+                    D2D_POINT_2F {
+                        x: w - PAD_X - 12.0,
+                        y: ry,
+                    },
+                    &b.border,
+                    1.0,
+                    None,
+                );
+            }
+            draw_text(
+                rt,
+                key,
+                &self.fmt_mono_left,
+                D2D_RECT_F {
+                    left: PAD_X + 12.0,
+                    top: ry,
+                    right: PAD_X + 132.0,
+                    bottom: ry + 28.0,
+                },
+                &b.accent_text,
+            );
+            draw_text(
+                rt,
+                desc,
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: PAD_X + 134.0,
+                    top: ry,
+                    right: w - PAD_X - 10.0,
+                    bottom: ry + 28.0,
+                },
+                &b.text_sec,
+            );
+        }
+
+        veil_section(rt, b, pal, w, y, box_y + box_h, shown);
+        (shortcuts_body_height_dip(), shown < 1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_footer(
         &self,
         rt: &ID2D1DCRenderTarget,
+        b: &BrushSet,
         pal: &Palette,
         w: f32,
         h: f32,
         state: &UiState<'_>,
         hit_zones: &mut Vec<HitZone>,
-    ) -> windows::core::Result<()> {
+    ) {
         let fy = h - FOOTER_H;
-        let text_muted = rt.CreateSolidColorBrush(&pal.text_muted, None)?;
-        let text_sec = rt.CreateSolidColorBrush(&pal.text_secondary, None)?;
 
+        let is_flash = state.flash.is_some();
         let left_text = match state.view {
-            _ if state.flash.is_some() => state.flash.unwrap_or_default().to_string(),
+            _ if is_flash => state.flash.unwrap_or_default().to_string(),
             ViewMode::Settings => {
                 format!("Hoversage v{} · Local only", env!("CARGO_PKG_VERSION"))
             }
+            ViewMode::Shortcuts => "Double-click header to reset spot".to_string(),
             ViewMode::Dashboard => {
                 if state.is_refreshing {
                     "Refreshing usage...".to_string()
@@ -1830,20 +2249,103 @@ impl D2dRenderer {
                     let ago_str = if ago < 15 {
                         "just now".to_string()
                     } else if ago < 60 {
-                        format!("{}s ago", ago)
+                        format!("{ago}s ago")
                     } else if ago < 3600 {
                         format!("{}m ago", ago / 60)
                     } else {
                         format!("{}h ago", ago / 3600)
                     };
-                    format!(
-                        "Synced {} · Every {}",
-                        ago_str,
-                        state.config.refresh_label()
-                    )
+                    let total_today: u64 = state
+                        .report
+                        .providers
+                        .iter()
+                        .filter(|p| !state.config.hidden_providers.contains(&p.id))
+                        .filter_map(|p| p.local_tokens.as_ref().map(|t| t.today_tokens))
+                        .fold(0, u64::saturating_add);
+                    if total_today > 0 {
+                        format!("Synced {ago_str} · {} tok", format_tokens(total_today))
+                    } else {
+                        format!("Synced {ago_str} · Every {}", state.config.refresh_label())
+                    }
                 }
             }
         };
+
+        // Right-side pill buttons
+        let mut right_x = w - PAD_X;
+        let mut push_pill = |label: &str, action: UiAction, active: bool| {
+            let pw = (measure_text_width(&self.dwrite_factory, label, &self.fmt_pill) + 14.0)
+                .clamp(42.0, 82.0);
+            let br = D2D_RECT_F {
+                left: right_x - pw,
+                top: fy + 8.0,
+                right: right_x,
+                bottom: h - 8.0,
+            };
+            let hv = self.anim.borrow_mut().hover(
+                HoverKey::Action(action),
+                is_hovered(state.hover_point, br),
+                state.reduced_motion,
+            );
+            let fill = if active {
+                &b.accent_bg
+            } else {
+                b.set_scratch(mix(pal.pill_bg, pal.btn_hover, hv))
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: br,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                fill,
+            );
+            draw_text(
+                rt,
+                label,
+                &self.fmt_pill,
+                br,
+                if active { &b.accent_text } else { &b.text_sec },
+            );
+            hit_zones.push(HitZone { rect: br, action });
+            right_x -= pw + 5.0;
+        };
+
+        match state.view {
+            ViewMode::Settings => {
+                push_pill("Done", UiAction::ToggleSettings, false);
+                push_pill("Keys ?", UiAction::ToggleShortcuts, false);
+            }
+            ViewMode::Shortcuts => {
+                push_pill("Done", UiAction::ToggleShortcuts, false);
+            }
+            ViewMode::Dashboard => {
+                let pct_label = match state.config.percent_display {
+                    PercentDisplay::Used => "% Used",
+                    PercentDisplay::Remaining => "% Left",
+                };
+                push_pill(pct_label, UiAction::TogglePercentDisplay, false);
+                push_pill(
+                    if state.config.compact_mode {
+                        "Compact"
+                    } else {
+                        "Full"
+                    },
+                    UiAction::ToggleCompactMode,
+                    state.config.compact_mode,
+                );
+                let sort_label = match state.config.sort_order {
+                    SortOrder::Default => "Sort",
+                    SortOrder::Tightest => "Tightest",
+                    SortOrder::SoonestReset => "Soonest",
+                };
+                push_pill(
+                    sort_label,
+                    UiAction::CycleSortOrder,
+                    state.config.sort_order != SortOrder::Default,
+                );
+            }
+        }
 
         draw_text(
             rt,
@@ -1852,65 +2354,83 @@ impl D2dRenderer {
             D2D_RECT_F {
                 left: PAD_X,
                 top: fy,
-                right: w - PAD_X - 90.0,
+                right: (right_x - 6.0).max(PAD_X + 40.0),
                 bottom: h,
             },
-            &text_muted,
-        );
-
-        let (btn_label, btn_action) = match state.view {
-            ViewMode::Settings => ("Done", UiAction::ToggleSettings),
-            ViewMode::Dashboard => (
-                match state.config.percent_display {
-                    PercentDisplay::Used => "% Used",
-                    PercentDisplay::Remaining => "% Left",
-                },
-                UiAction::TogglePercentDisplay,
-            ),
-        };
-
-        let bw = 62.0;
-        let br = D2D_RECT_F {
-            left: w - PAD_X - bw,
-            top: fy + 8.0,
-            right: w - PAD_X,
-            bottom: h - 8.0,
-        };
-        let hv = self.anim.borrow_mut().hover(
-            HoverKey::Footer,
-            is_hovered(state.hover_point, br),
-            state.reduced_motion,
-        );
-        let fill = rt.CreateSolidColorBrush(&mix(pal.pill_bg, pal.btn_hover, hv), None)?;
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: br,
-                radiusX: 6.0,
-                radiusY: 6.0,
+            if is_flash {
+                &b.accent_text
+            } else {
+                &b.text_muted
             },
-            &fill,
         );
-        draw_text(rt, btn_label, &self.fmt_pill, br, &text_sec);
-        hit_zones.push(HitZone {
-            rect: br,
-            action: btn_action,
-        });
-
-        Ok(())
     }
 }
 
-/// Fade a settings section in from the background (no-op once fully shown).
+fn on_off(v: bool) -> String {
+    if v {
+        "On".to_string()
+    } else {
+        "Off".to_string()
+    }
+}
+
+fn collapsed_pill<'a>(
+    p: &ProviderSnapshot,
+    display: PercentDisplay,
+    b: &'a BrushSet,
+) -> Option<(String, &'a ID2D1SolidColorBrush, &'a ID2D1SolidColorBrush)> {
+    match p.status {
+        ProviderStatus::NotDetected => Some(("Offline".into(), &b.pill_bg, &b.text_muted)),
+        ProviderStatus::Error => Some(("Error".into(), &b.danger_bg, &b.danger_text)),
+        ProviderStatus::RateLimited => Some(("Limit hit".into(), &b.danger_bg, &b.danger_text)),
+        _ => {
+            if let Some(bar) = report_text::tightest(p) {
+                let text = match display {
+                    PercentDisplay::Used => {
+                        format!("{}% used", format_percent(bar.used_percent))
+                    }
+                    PercentDisplay::Remaining => {
+                        format!("{}% left", format_percent(bar.remaining_percent()))
+                    }
+                };
+                let (bg, fg) = if bar.used_percent >= 95.0 {
+                    (&b.danger_bg, &b.danger_text)
+                } else if bar.used_percent >= 80.0 || p.status == ProviderStatus::Stale {
+                    (&b.warn_bg, &b.warn_text)
+                } else {
+                    (&b.accent_bg, &b.accent_text)
+                };
+                Some((text, bg, fg))
+            } else if let Some(badge) = &p.badge {
+                Some((badge.clone(), &b.accent_bg, &b.accent_text))
+            } else if let Some(tok) = &p.local_tokens {
+                if tok.today_tokens > 0 {
+                    Some((
+                        format!("{} tok", format_tokens(tok.today_tokens)),
+                        &b.pill_bg,
+                        &b.text_sec,
+                    ))
+                } else {
+                    Some(("Idle".into(), &b.pill_bg, &b.text_muted))
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
 unsafe fn veil_section(
     rt: &ID2D1DCRenderTarget,
+    b: &BrushSet,
     pal: &Palette,
     w: f32,
     top: f32,
     bottom: f32,
     shown: f32,
-) -> windows::core::Result<()> {
+) {
     if shown < 1.0 {
-        let veil = rt.CreateSolidColorBrush(&with_alpha(pal.bg, 1.0 - shown), None)?;
+        let veil = b.set_scratch(with_alpha(pal.bg, 1.0 - shown));
         rt.FillRectangle(
             &D2D_RECT_F {
                 left: 1.0,
@@ -1918,22 +2438,15 @@ unsafe fn veil_section(
                 right: w - 1.0,
                 bottom: bottom + 2.0,
             },
-            &veil,
+            veil,
         );
     }
-    Ok(())
 }
 
-/// The tweened value, snapped to the exact target once the animation is within float noise.
-fn settle(tweened: f64, target: f64) -> f64 {
-    if (tweened - target).abs() < 0.01 {
-        target
-    } else {
-        tweened
+fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<String>; 2] {
+    if compact && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
+        return [None, None];
     }
-}
-
-fn card_footer_lines(p: &ProviderSnapshot) -> [Option<String>; 2] {
     let tokens = p.local_tokens.as_ref().and_then(|tok| {
         (tok.today_tokens > 0 || tok.week_tokens > 0).then(|| {
             format!(
@@ -1950,15 +2463,22 @@ fn card_footer_lines(p: &ProviderSnapshot) -> [Option<String>; 2] {
     }
 }
 
-fn card_height(p: &ProviderSnapshot) -> f32 {
-    let header_h = 34.0;
-    let bars_h = (p.bars.len() as f32) * 35.0;
-    let foot_h = match card_footer_lines(p).iter().flatten().count() {
+fn card_height(p: &ProviderSnapshot, config: &AppConfig) -> f32 {
+    if config.collapsed_providers.contains(&p.id) {
+        return 38.0;
+    }
+    let compact = config.compact_mode;
+    let header_h = if compact { 28.0 } else { 34.0 };
+    let bar_row_h = if compact { 27.0 } else { 35.0 };
+    let bars_h = (p.bars.len() as f32) * bar_row_h;
+    let foot_h = match card_footer_lines(p, compact).iter().flatten().count() {
         0 => 0.0,
         1 => 20.0,
         _ => 36.0,
     };
-    let bottom_pad = if p.bars.is_empty() && foot_h == 0.0 {
+    let bottom_pad = if compact {
+        8.0
+    } else if p.bars.is_empty() && foot_h == 0.0 {
         10.0
     } else {
         11.0
@@ -2002,267 +2522,124 @@ unsafe fn draw_text(
     );
 }
 
-unsafe fn draw_refresh_icon(
-    rt: &ID2D1DCRenderTarget,
-    factory: &ID2D1Factory,
-    cx: f32,
-    cy: f32,
-    brush: &ID2D1SolidColorBrush,
-) -> windows::core::Result<()> {
-    // Circular arrow: a 300° clockwise arc ending at the top, with an arrowhead pointing right
-    let r = 5.5;
-    let start = (-30.0f32).to_radians();
-    let ring = factory.CreatePathGeometry()?;
-    let sink = ring.Open()?;
-    sink.BeginFigure(
-        D2D_POINT_2F {
-            x: cx + r * start.cos(),
-            y: cy + r * start.sin(),
-        },
-        D2D1_FIGURE_BEGIN_HOLLOW,
-    );
-    sink.AddArc(&D2D1_ARC_SEGMENT {
-        point: D2D_POINT_2F { x: cx, y: cy - r },
-        size: D2D_SIZE_F {
-            width: r,
-            height: r,
-        },
-        rotationAngle: 0.0,
-        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        arcSize: D2D1_ARC_SIZE_LARGE,
-    });
-    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-    sink.Close()?;
-    rt.DrawGeometry(&ring, brush, 1.5, None);
-
-    let head = factory.CreatePathGeometry()?;
-    let sink = head.Open()?;
-    sink.BeginFigure(
-        D2D_POINT_2F {
-            x: cx + 3.0,
-            y: cy - r,
-        },
-        D2D1_FIGURE_BEGIN_FILLED,
-    );
-    sink.AddLine(D2D_POINT_2F {
-        x: cx - 0.6,
-        y: cy - r - 3.0,
-    });
-    sink.AddLine(D2D_POINT_2F {
-        x: cx - 0.6,
-        y: cy - r + 3.0,
-    });
-    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink.Close()?;
-    rt.FillGeometry(&head, brush, None);
-    Ok(())
-}
-
-unsafe fn draw_theme_icon(
-    rt: &ID2D1DCRenderTarget,
-    cx: f32,
-    cy: f32,
-    mode: ThemeMode,
-    brush: &ID2D1SolidColorBrush,
-) {
-    match mode {
-        ThemeMode::Dark => {
-            // Minimal Sun (click to switch to Light)
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: 3.4,
-                    radiusY: 3.4,
-                },
-                brush,
-                1.4,
-                None,
-            );
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let (s, c) = a.sin_cos();
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: cx + c * 5.2,
-                        y: cy + s * 5.2,
-                    },
-                    D2D_POINT_2F {
-                        x: cx + c * 7.0,
-                        y: cy + s * 7.0,
-                    },
-                    brush,
-                    1.3,
-                    None,
-                );
-            }
-        }
-        ThemeMode::Light => {
-            // Minimal Moon circle
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: 5.2,
-                    radiusY: 5.2,
-                },
-                brush,
-                1.5,
-                None,
-            );
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: cx - 1.5,
-                        y: cy + 0.5,
-                    },
-                    radiusX: 2.2,
-                    radiusY: 2.2,
-                },
-                brush,
-            );
-        }
-    }
-}
-
-unsafe fn draw_sliders_icon(
-    rt: &ID2D1DCRenderTarget,
-    cx: f32,
-    cy: f32,
-    brush: &ID2D1SolidColorBrush,
-) {
-    let rows = [(-4.0f32, -2.0f32), (0.0, 2.5), (4.0, -1.0)];
-    for (dy, knob_dx) in rows {
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx - 6.0,
-                y: cy + dy,
-            },
-            D2D_POINT_2F {
-                x: cx + 6.0,
-                y: cy + dy,
-            },
-            brush,
-            1.3,
-            None,
-        );
-        rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: cx + knob_dx,
-                    y: cy + dy,
-                },
-                radiusX: 1.9,
-                radiusY: 1.9,
-            },
-            brush,
-        );
-    }
-}
-
-unsafe fn draw_close_icon(
-    rt: &ID2D1DCRenderTarget,
-    cx: f32,
-    cy: f32,
-    brush: &ID2D1SolidColorBrush,
-) {
-    let d = 4.5;
-    rt.DrawLine(
-        D2D_POINT_2F {
-            x: cx - d,
-            y: cy - d,
-        },
-        D2D_POINT_2F {
-            x: cx + d,
-            y: cy + d,
-        },
-        brush,
-        1.5,
-        None,
-    );
-    rt.DrawLine(
-        D2D_POINT_2F {
-            x: cx + d,
-            y: cy - d,
-        },
-        D2D_POINT_2F {
-            x: cx - d,
-            y: cy + d,
-        },
-        brush,
-        1.5,
-        None,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bars_tween_from_zero_and_settle() {
-        let mut a = AnimState::default();
-        let t0 = Instant::now();
-        a.begin(t0);
-        let key = (ProviderId::Claude, 0);
-        assert_eq!(a.bar(key, 0.6, false), 0.0);
-        assert!(a.busy);
-        a.begin(t0 + std::time::Duration::from_millis(400));
-        let mid = a.bar(key, 0.6, false);
-        assert!(mid > 0.0 && mid < 0.6);
-        a.begin(t0 + std::time::Duration::from_secs(1));
-        assert_eq!(a.bar(key, 0.6, false), 0.6);
-        assert!(!a.busy);
-        // Retarget starts from the current value, not from zero
-        a.begin(t0 + std::time::Duration::from_millis(1100));
-        assert_eq!(a.bar(key, 0.2, false), 0.6);
-    }
-
-    #[test]
-    fn hover_fades_in_and_out() {
-        let mut a = AnimState::default();
-        let t0 = Instant::now();
-        a.begin(t0);
-        let key = HoverKey::Footer;
-        assert_eq!(a.hover(key, true, false), 0.0);
-        let mut v = 0.0;
-        for i in 1..=10 {
-            a.begin(t0 + std::time::Duration::from_millis(16 * i));
-            v = a.hover(key, true, false);
-        }
-        assert_eq!(v, 1.0);
-        a.begin(t0 + std::time::Duration::from_millis(176));
-        assert!(a.hover(key, false, false) < 1.0);
-    }
 
     #[test]
     fn reduced_motion_snaps_instantly_and_settings_fits_all_providers() {
         let mut a = AnimState::default();
         let t0 = Instant::now();
         a.begin(t0);
-        assert_eq!(a.bar((ProviderId::Claude, 0), 0.75, true), 0.75);
-        assert_eq!(a.hover(HoverKey::Footer, true, true), 1.0);
+        assert_eq!(a.bar(ProviderId::Claude, "5h Session", 0.75, true), 0.75);
+        assert_eq!(
+            a.hover(HoverKey::Action(UiAction::TogglePercentDisplay), true, true),
+            1.0
+        );
         assert!(!a.busy);
         assert_eq!(reveal(0.0, 7, true), 1.0);
-        // Card 7 still animating at 0.60s when reduced motion is OFF
-        assert!(reveal(0.60, 7, false) < 1.0);
+        assert!(reveal(0.55, 7, false) < 1.0);
         assert_eq!(reveal(0.70, 7, false), 1.0);
-        // Settings grows with the provider list up to the popup cap, then scrolls
         let expected_h =
             (HEADER_H + settings_body_height_dip() + FOOTER_H).min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
             D2dRenderer::desired_height_dip(
                 &UsageReport::empty(),
                 &AppConfig::default(),
-                ViewMode::Settings
+                ViewMode::Settings,
+                false,
+                ""
             ),
             expected_h
         );
     }
 
     #[test]
+    fn settings_drawn_height_matches_expected_height() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 600) }.unwrap();
+        let config = AppConfig::default();
+        let report = UsageReport::empty();
+        let state = UiState {
+            report: &report,
+            config: &config,
+            view: ViewMode::Settings,
+            is_refreshing: false,
+            autostart_enabled: false,
+            shortcut_enabled: false,
+            scroll_y: 0.0,
+            hover_point: None,
+            focused_action: None,
+            filter_active: false,
+            filter_query: "",
+            open_t: 1.0,
+            intro_t: 1.0,
+            time: 0.0,
+            reduced_motion: true,
+            flash: None,
+        };
+        let outcome = renderer
+            .render(surface.mem_dc, 416, 600, 96.0, &state)
+            .unwrap();
+        assert!((outcome.content_height - settings_body_height_dip()).abs() < 0.01);
+    }
+
+    #[test]
+    fn sort_and_filter_order_providers_correctly() {
+        let now = Utc::now();
+        let mk = |id: ProviderId, pct: f64, reset_mins: i64| ProviderSnapshot {
+            id,
+            name: id.display_name().into(),
+            status: ProviderStatus::Connected,
+            plan: None,
+            badge: None,
+            bars: vec![crate::types::UsageBar {
+                label: "5h".into(),
+                used_percent: pct,
+                resets_at: Some(now + chrono::Duration::minutes(reset_mins)),
+                detail: None,
+            }],
+            local_tokens: None,
+            note: None,
+            fetched_at: now,
+        };
+        let report = UsageReport {
+            providers: vec![
+                mk(ProviderId::Claude, 30.0, 200),
+                mk(ProviderId::Codex, 90.0, 60),
+                mk(ProviderId::Kiro, 60.0, 10),
+            ],
+            updated_at: now,
+        };
+        let mut cfg = AppConfig {
+            sort_order: SortOrder::Tightest,
+            ..AppConfig::default()
+        };
+        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [ProviderId::Codex, ProviderId::Kiro, ProviderId::Claude]);
+
+        cfg.sort_order = SortOrder::SoonestReset;
+        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [ProviderId::Kiro, ProviderId::Codex, ProviderId::Claude]);
+
+        let filtered: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "cla")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(filtered, [ProviderId::Claude]);
+    }
+
+    #[test]
     fn native_dashboard_renders_empty_and_provider_states_in_both_themes() {
         let capture_dir = std::env::var_os("HOVERSAGE_AUDIT_CAPTURE_DIR");
         let mut renderer = D2dRenderer::new().unwrap();
-        let (width, height) = (390, 435);
+        let (width, height) = (416, 460);
         let surface = unsafe { OffscreenSurface::new(HDC::default(), width, height) }.unwrap();
         let mut report = UsageReport::empty();
         for (id, status, note) in [
@@ -2315,9 +2692,12 @@ mod tests {
                     view: ViewMode::Dashboard,
                     is_refreshing: false,
                     autostart_enabled: false,
+                    shortcut_enabled: false,
                     scroll_y: 0.0,
                     hover_point: None,
                     focused_action: None,
+                    filter_active: false,
+                    filter_query: "",
                     open_t: 0.0,
                     intro_t: 0.0,
                     time: 0.0,
@@ -2328,11 +2708,15 @@ mod tests {
                     .render(surface.mem_dc, width, height, 96.0, &state)
                     .unwrap();
                 assert!(!outcome.animating && !outcome.ambient);
+                // Ensure no duplicate UiAction in hit_zones (prevents keyboard Tab focus traps).
+                let unique: std::collections::HashSet<_> =
+                    outcome.hit_zones.iter().map(|z| z.action).collect();
+                assert_eq!(unique.len(), outcome.hit_zones.len());
                 assert_eq!(
                     outcome
                         .hit_zones
                         .iter()
-                        .any(|z| z.action == UiAction::OpenUsagePage(ProviderId::MistralVibe)),
+                        .any(|z| z.action == UiAction::OpenConsoleLink(ProviderId::MistralVibe)),
                     state_name == "provider-states"
                 );
                 if let Some(dir) = &capture_dir {

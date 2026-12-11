@@ -1,8 +1,83 @@
 use super::*;
 use chrono::{Local, NaiveDate};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
+
+#[derive(Default, Clone)]
+struct FileCounts {
+    daily_tokens: HashMap<NaiveDate, u64>,
+    daily_sessions: HashMap<NaiveDate, HashSet<String>>,
+}
+
+struct CachedFile {
+    len: u64,
+    modified: SystemTime,
+    counts: FileCounts,
+}
+
+static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
+
+fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
+    let stamps = logs::recent(root, 3);
+    let cache_lock = FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(stamps.len());
+    let mut to_parse = Vec::new();
+    let mut all_counts = Vec::with_capacity(stamps.len());
+
+    {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for stamp in stamps {
+            active_paths.insert(stamp.path.clone());
+            if let Some(hit) = cache
+                .get(&stamp.path)
+                .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
+            {
+                all_counts.push(hit.counts.clone());
+            } else {
+                to_parse.push(stamp);
+            }
+        }
+    }
+
+    let mut newly_parsed = Vec::with_capacity(to_parse.len());
+    for stamp in to_parse {
+        let mut counts = Counts::default();
+        let session = stamp.path.to_string_lossy().into_owned();
+        logs::scan(&stamp.path, "\"usage\"", |v| counts.record(&v, &session));
+        all_counts.push(counts.file.clone());
+        newly_parsed.push((stamp, counts.file));
+    }
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (stamp, counts) in newly_parsed {
+            cache.insert(
+                stamp.path,
+                CachedFile {
+                    len: stamp.len,
+                    modified: stamp.modified,
+                    counts,
+                },
+            );
+        }
+        cache.retain(|path, _| active_paths.contains(path));
+    }
+
+    let mut summary = TokenSummary::default();
+    let mut today_sessions = HashSet::new();
+    for fc in all_counts {
+        for (day, tokens) in fc.daily_tokens {
+            logs::add_date(&mut summary, today, day, tokens);
+        }
+        if let Some(sessions) = fc.daily_sessions.get(&today) {
+            today_sessions.extend(sessions.iter().cloned());
+        }
+    }
+    summary.today_sessions = today_sessions.len() as u32;
+    summary
+}
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let creds = read(&home.join(".claude/.credentials.json")).unwrap_or_default();
@@ -25,15 +100,8 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         };
         Some(label.to_owned())
     });
-    let mut counts = Counts::default();
     let today = Local::now().date_naive();
-    // project/session.jsonl, plus project/session/subagents/agent-*.jsonl for subagent turns.
-    for (_, path) in logs::recent(&home.join(".claude/projects"), 3) {
-        let session = path.to_string_lossy();
-        logs::scan(&path, "\"usage\"", |v| counts.record(&v, &session, today));
-    }
-    counts.summary.today_sessions = counts.sessions.len() as u32;
-    s.local_tokens = Some(counts.summary);
+    s.local_tokens = Some(scan_claude_logs(&home.join(".claude/projects"), today));
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
     if number(&oauth["expiresAt"]).is_some_and(|ms| ms <= Utc::now().timestamp_millis() as f64) {
@@ -84,12 +152,11 @@ static BACKOFF: OnceLock<Mutex<(Option<Instant>, u32)>> = OnceLock::new();
 
 #[derive(Default)]
 struct Counts {
-    summary: TokenSummary,
-    sessions: HashSet<String>,
+    file: FileCounts,
     seen: HashMap<String, u64>,
 }
 impl Counts {
-    fn record(&mut self, row: &Value, file: &str, today: NaiveDate) {
+    fn record(&mut self, row: &Value, file: &str) {
         let Some(ts) = date(&row["timestamp"]) else {
             return;
         };
@@ -112,10 +179,14 @@ impl Counts {
             delta = total.saturating_sub(*max);
             *max = (*max).max(total);
         }
-        if logs::add(&mut self.summary, today, ts, delta) {
-            self.sessions
-                .insert(string(&row["sessionId"]).unwrap_or(file).into());
-        }
+        let day = logs::local_date(ts);
+        let entry = self.file.daily_tokens.entry(day).or_default();
+        *entry = entry.saturating_add(delta);
+        self.file
+            .daily_sessions
+            .entry(day)
+            .or_default()
+            .insert(string(&row["sessionId"]).unwrap_or(file).into());
     }
 }
 fn parse(data: &Value, s: &mut ProviderSnapshot) -> Result<()> {
@@ -169,17 +240,23 @@ mod tests {
     #[test]
     fn duplicate_usage_counts_once() {
         let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
         let row = json!({"timestamp":now,"sessionId":"fixture","message":{"id":"message","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}});
         let mut c = Counts::default();
         for _ in 0..2 {
-            c.record(&row, "file", now.with_timezone(&Local).date_naive());
+            c.record(&row, "file");
         }
+        let mut summary = TokenSummary::default();
+        for (day, tokens) in &c.file.daily_tokens {
+            logs::add_date(&mut summary, today, *day, *tokens);
+        }
+        let sessions = c
+            .file
+            .daily_sessions
+            .get(&today)
+            .map_or(0, |s| s.len());
         assert_eq!(
-            (
-                c.summary.today_tokens,
-                c.summary.week_tokens,
-                c.sessions.len()
-            ),
+            (summary.today_tokens, summary.week_tokens, sessions),
             (10, 10, 1)
         );
     }

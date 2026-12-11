@@ -1,5 +1,90 @@
 use super::*;
 use chrono::{Local, NaiveDate};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+#[derive(Default, Clone)]
+struct FileSession {
+    daily_tokens: HashMap<NaiveDate, u64>,
+    active_days: HashSet<NaiveDate>,
+    latest: Option<(DateTime<Utc>, Value)>,
+}
+
+struct CachedSession {
+    len: u64,
+    modified: SystemTime,
+    data: FileSession,
+}
+
+static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
+
+fn scan_codex_logs(root: &Path, today: NaiveDate) -> (TokenSummary, Option<(DateTime<Utc>, Value)>) {
+    // Codex stores sessions under YYYY/MM/DD/*.jsonl; cap traversal depth to avoid runaway walks.
+    let stamps = logs::recent(root, 6);
+    let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(stamps.len());
+    let mut to_parse = Vec::new();
+    let mut all_sessions = Vec::with_capacity(stamps.len());
+
+    {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for stamp in stamps {
+            active_paths.insert(stamp.path.clone());
+            if let Some(hit) = cache
+                .get(&stamp.path)
+                .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
+            {
+                all_sessions.push(hit.data.clone());
+            } else {
+                to_parse.push(stamp);
+            }
+        }
+    }
+
+    let mut newly_parsed = Vec::with_capacity(to_parse.len());
+    for stamp in to_parse {
+        let mut session = Session::default();
+        logs::scan(&stamp.path, "\"token_count\"", |v| session.record(&v));
+        all_sessions.push(session.data.clone());
+        newly_parsed.push((stamp, session.data));
+    }
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (stamp, data) in newly_parsed {
+            cache.insert(
+                stamp.path,
+                CachedSession {
+                    len: stamp.len,
+                    modified: stamp.modified,
+                    data,
+                },
+            );
+        }
+        cache.retain(|path, _| active_paths.contains(path));
+    }
+
+    let mut summary = TokenSummary::default();
+    let mut fallback: Option<(DateTime<Utc>, Value)> = None;
+    for data in all_sessions {
+        for (day, tokens) in data.daily_tokens {
+            logs::add_date(&mut summary, today, day, tokens);
+        }
+        if data.active_days.contains(&today) {
+            summary.today_sessions += 1;
+        }
+        if data
+            .latest
+            .as_ref()
+            .is_some_and(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
+        {
+            fallback = data.latest;
+        }
+    }
+    (summary, fallback)
+}
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let creds = read(&home.join(".codex/auth.json")).unwrap_or_default();
@@ -15,23 +100,8 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     if let Some(account) = account {
         req = req.set("ChatGPT-Account-Id", account);
     }
-    let mut summary = TokenSummary::default();
-    let mut fallback = None;
     let today = Local::now().date_naive();
-    for (_, path) in logs::recent(&home.join(".codex/sessions"), usize::MAX) {
-        let mut session = Session::default();
-        logs::scan(&path, "\"token_count\"", |v| {
-            session.record(&v, &mut summary, today)
-        });
-        summary.today_sessions += u32::from(session.active);
-        if session
-            .latest
-            .as_ref()
-            .is_some_and(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
-        {
-            fallback = session.latest;
-        }
-    }
+    let (summary, fallback) = scan_codex_logs(&home.join(".codex/sessions"), today);
     s.local_tokens = Some(summary);
     match response(req.call()).and_then(|v| {
         let monthly = account.and_then(|account| fetch_monthly(a, token, account));
@@ -65,11 +135,10 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
 #[derive(Default)]
 struct Session {
     max: u64,
-    active: bool,
-    latest: Option<(DateTime<Utc>, Value)>,
+    data: FileSession,
 }
 impl Session {
-    fn record(&mut self, v: &Value, summary: &mut TokenSummary, today: NaiveDate) {
+    fn record(&mut self, v: &Value) {
         let p = &v["payload"];
         if v["type"] != "event_msg" || p["type"] != "token_count" {
             return;
@@ -81,16 +150,20 @@ impl Session {
             .iter()
             .any(|k| number(&p["rate_limits"][k]["used_percent"]).is_some())
             && self
+                .data
                 .latest
                 .as_ref()
                 .is_none_or(|(previous, _)| ts >= *previous)
         {
-            self.latest = Some((ts, p["rate_limits"].clone()));
+            self.data.latest = Some((ts, p["rate_limits"].clone()));
         }
         if let Some(total) = p["info"]["total_token_usage"]["total_tokens"].as_u64() {
             let delta = total.saturating_sub(self.max);
             self.max = self.max.max(total);
-            self.active |= logs::add(summary, today, ts, delta);
+            let day = logs::local_date(ts);
+            let entry = self.data.daily_tokens.entry(day).or_default();
+            *entry = entry.saturating_add(delta);
+            self.data.active_days.insert(day);
         }
     }
 }
@@ -210,14 +283,15 @@ mod tests {
             (now, 25),
             (now, 8),
         ] {
-            session.record(&json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":n,"window_minutes":60,"resets_at":456}},"info":{"total_token_usage":{"total_tokens":n}}}}),&mut summary,today);
+            session.record(&json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":n,"window_minutes":60,"resets_at":456}},"info":{"total_token_usage":{"total_tokens":n}}}}));
         }
-        assert_eq!(
-            (summary.today_tokens, summary.week_tokens, session.active),
-            (15, 25, true)
-        );
+        for (day, tokens) in &session.data.daily_tokens {
+            logs::add_date(&mut summary, today, *day, *tokens);
+        }
+        let active = session.data.active_days.contains(&today);
+        assert_eq!((summary.today_tokens, summary.week_tokens, active), (15, 25, true));
         let mut s = snapshot(ProviderId::Codex);
-        let (recorded_at, limits) = session.latest.unwrap();
+        let (recorded_at, limits) = session.data.latest.unwrap();
         assert_eq!(recorded_at, now);
         parse(&limits, true, None, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Stale);

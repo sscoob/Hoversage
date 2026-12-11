@@ -1,0 +1,196 @@
+//! Low-level Win32 utilities extracted from tray/window management.
+use crate::config::ThemeMode;
+use std::path::PathBuf;
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, SetLayeredWindowAttributes, SystemParametersInfoW, LWA_ALPHA,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+pub const APP_USER_MODEL_ID: windows::core::PCWSTR = w!("Hoversage.DesktopApp");
+
+/// Identify this process to the Windows taskbar and Start Menu so pinning & grouping work cleanly.
+pub fn set_app_user_model_id() {
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID);
+    }
+}
+
+/// Windows' app theme (Settings > Personalization > Colors), dark if unknown.
+pub fn system_theme() -> ThemeMode {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    if ok && value == 1 {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+pub fn query_reduced_motion(force: bool) -> bool {
+    if force {
+        return true;
+    }
+    unsafe {
+        let mut enabled: i32 = 1;
+        if SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return enabled == 0;
+        }
+    }
+    false
+}
+
+pub fn open_url(hwnd: HWND, url: &str) {
+    let url = windows::core::HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(hwnd, w!("open"), &url, None, None, SW_SHOW) };
+    if result.0 as usize <= 32 {
+        eprintln!("Could not open the browser");
+    }
+}
+
+pub fn copy_text(hwnd: HWND, text: &str) -> bool {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let mut ok = false;
+        if EmptyClipboard().is_ok() {
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    ok = SetClipboardData(CF_UNICODETEXT, HANDLE(mem.0)).is_ok();
+                }
+                if !ok {
+                    let _ = windows::Win32::Foundation::GlobalFree(mem);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Full path of the process that owns `hwnd`.
+pub fn window_exe(hwnd: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+pub fn set_window_opacity(hwnd: HWND, percent: u8) {
+    let alpha = ((percent.clamp(25, 100) as f32 / 100.0) * 255.0).round() as u8;
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+pub fn fit_popup(work: RECT, width: i32, height: i32, margin: i32) -> (i32, i32) {
+    (
+        width.min((work.right - work.left - 2 * margin).max(1)),
+        height.min((work.bottom - work.top - 2 * margin).max(1)),
+    )
+}
+
+pub fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+}
+
+pub fn dpi_for_window(hwnd: HWND) -> f32 {
+    unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d == 0 {
+            96.0
+        } else {
+            d as f32
+        }
+    }
+}
+
+pub fn dip_point(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+    let px = (lparam.0 & 0xFFFF) as i16 as f32;
+    let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let dpi = dpi_for_window(hwnd);
+    (px * 96.0 / dpi, py * 96.0 / dpi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_dimensions_fit_the_monitor_work_area_at_high_dpi() {
+        let work = RECT {
+            left: -800,
+            top: 0,
+            right: 0,
+            bottom: 440,
+        };
+        assert_eq!(fit_popup(work, 594, 1002, 18), (594, 404));
+        assert_eq!(fit_popup(work, 900, 1002, 0), (800, 440));
+    }
+}

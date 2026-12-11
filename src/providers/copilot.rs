@@ -136,7 +136,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
             .map(|r| format!("{r}/{entitlement} left"));
         s.bars.push(b);
     }
-    if !quotas.is_empty() && quotas.values().all(|q| q["unlimited"] == true) {
+    if s.bars.is_empty() && !quotas.is_empty() && quotas.values().any(|q| q["unlimited"] == true) {
         let mut b = bar("Copilot", 0., reset);
         b.detail = Some("Unlimited".into());
         s.bars.push(b);

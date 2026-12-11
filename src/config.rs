@@ -19,7 +19,82 @@ pub enum PercentDisplay {
     Remaining,
 }
 
-fn deserialize_hidden_providers<'de, D>(deserializer: D) -> Result<HashSet<ProviderId>, D::Error>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Sage,
+    Cyan,
+    Cobalt,
+    Amber,
+    Coral,
+    Mono,
+}
+
+impl AccentColor {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Sage => Self::Cyan,
+            Self::Cyan => Self::Cobalt,
+            Self::Cobalt => Self::Amber,
+            Self::Amber => Self::Coral,
+            Self::Coral => Self::Mono,
+            Self::Mono => Self::Sage,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sage => "Sage",
+            Self::Cyan => "Cyan",
+            Self::Cobalt => "Cobalt",
+            Self::Amber => "Amber",
+            Self::Coral => "Coral",
+            Self::Mono => "Mono",
+        }
+    }
+
+    /// Accent RGB in 0..=255 for dark surfaces and tray/window icons.
+    pub const fn icon_rgb(self) -> (f32, f32, f32) {
+        match self {
+            Self::Sage => (16.0, 232.0, 138.0),
+            Self::Cyan => (34.0, 211.0, 238.0),
+            Self::Cobalt => (96.0, 165.0, 250.0),
+            Self::Amber => (245.0, 158.0, 11.0),
+            Self::Coral => (251.0, 113.0, 133.0),
+            Self::Mono => (228.0, 228.0, 234.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    Default,
+    Tightest,
+    SoonestReset,
+}
+
+impl SortOrder {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Default => Self::Tightest,
+            Self::Tightest => Self::SoonestReset,
+            Self::SoonestReset => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Tightest => "Tightest",
+            Self::SoonestReset => "Soonest",
+        }
+    }
+}
+
+fn deserialize_provider_set<'de, D>(deserializer: D) -> Result<HashSet<ProviderId>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -30,6 +105,10 @@ where
         .collect())
 }
 
+fn default_opacity() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -37,9 +116,9 @@ pub struct AppConfig {
     pub percent_display: PercentDisplay,
     pub refresh_interval_secs: u64,
     pub show_disconnected: bool,
-    #[serde(deserialize_with = "deserialize_hidden_providers")]
+    #[serde(deserialize_with = "deserialize_provider_set")]
     pub hidden_providers: HashSet<ProviderId>,
-    /// Popup position chosen by dragging the header: (left, bottom) in physical pixels.
+    /// Window anchor (left, bottom) in physical pixels.
     pub popup_pos: Option<(i32, i32)>,
     /// Follow the Windows app theme (`theme` then holds the resolved light/dark mode).
     /// Missing in older configs, where the saved theme was an explicit choice.
@@ -48,6 +127,34 @@ pub struct AppConfig {
     /// Windows notification when a limit passes 80%, 95%, or runs out.
     #[serde(default = "yes")]
     pub limit_alerts: bool,
+    /// Keep the Hoversage window floating above other windows.
+    #[serde(default)]
+    pub always_on_top: bool,
+    /// When false (default), Hoversage behaves like a real desktop app and stays open when
+    /// clicking elsewhere. When true, it auto-hides to tray on focus loss like a classic flyout.
+    #[serde(default)]
+    pub auto_hide_on_blur: bool,
+    /// Dense card layout so more providers fit without scrolling.
+    #[serde(default)]
+    pub compact_mode: bool,
+    /// Card ordering on the dashboard.
+    #[serde(default)]
+    pub sort_order: SortOrder,
+    /// Single accent color on top of the monochrome palette.
+    #[serde(default)]
+    pub accent: AccentColor,
+    /// Window opacity percentage (75, 85, 92, or 100). Snaps to 100% while hovered.
+    #[serde(default = "default_opacity")]
+    pub window_opacity: u8,
+    /// Register Ctrl+Alt+H to toggle Hoversage from anywhere.
+    #[serde(default = "yes")]
+    pub global_hotkey: bool,
+    /// Providers collapsed to a single summary row on the dashboard.
+    #[serde(default, deserialize_with = "deserialize_provider_set")]
+    pub collapsed_providers: HashSet<ProviderId>,
+    /// Optional user-resized window height in DIPs (double-click header to reset).
+    #[serde(default)]
+    pub custom_height_dip: Option<f32>,
 }
 
 fn yes() -> bool {
@@ -65,12 +172,21 @@ impl Default for AppConfig {
             popup_pos: None,
             theme_follows_system: true,
             limit_alerts: true,
+            always_on_top: false,
+            auto_hide_on_blur: false,
+            compact_mode: false,
+            sort_order: SortOrder::Default,
+            accent: AccentColor::Sage,
+            window_opacity: 100,
+            global_hotkey: true,
+            collapsed_providers: HashSet::new(),
+            custom_height_dip: None,
         }
     }
 }
 
-/// Write `bytes` to a sibling temp file then rename over `path`, so crashes or
-/// concurrent readers/writers never observe a truncated JSON file.
+/// Write `bytes` to a sibling temp file then rename over `path`, retrying briefly on transient
+/// Windows Defender / indexer locks so concurrent readers never observe a truncated JSON file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
@@ -86,11 +202,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap())
 }
 
 impl AppConfig {
@@ -105,7 +230,9 @@ impl AppConfig {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.window_opacity = normalize_opacity(cfg.window_opacity);
+        cfg
     }
 
     pub fn save(&self) {
@@ -155,6 +282,40 @@ impl AppConfig {
             _ => "10m",
         }
     }
+
+    pub fn cycle_opacity(&mut self) {
+        self.window_opacity = match normalize_opacity(self.window_opacity) {
+            100 => 92,
+            92 => 85,
+            85 => 75,
+            _ => 100,
+        };
+    }
+
+    pub fn step_opacity(&mut self, brighter: bool) {
+        const LEVELS: [u8; 4] = [75, 85, 92, 100];
+        let cur = normalize_opacity(self.window_opacity);
+        let idx = LEVELS.iter().position(|&v| v == cur).unwrap_or(3);
+        let next = if brighter {
+            (idx + 1).min(LEVELS.len() - 1)
+        } else {
+            idx.saturating_sub(1)
+        };
+        self.window_opacity = LEVELS[next];
+    }
+
+    pub fn opacity_label(&self) -> String {
+        format!("{}%", normalize_opacity(self.window_opacity))
+    }
+}
+
+pub fn normalize_opacity(v: u8) -> u8 {
+    match v {
+        0..=79 => 75,
+        80..=88 => 85,
+        89..=96 => 92,
+        _ => 100,
+    }
 }
 
 #[cfg(test)]
@@ -173,10 +334,13 @@ mod tests {
         assert!(cfg.hidden_providers.contains(&ProviderId::Claude));
         assert!(cfg.hidden_providers.contains(&ProviderId::Kiro));
         assert_eq!(cfg.hidden_providers.len(), 2);
-        // An older config's theme was chosen by hand; alerts default on.
+        // An older config's theme was chosen by hand; alerts & desktop-app defaults apply.
         assert!(!cfg.theme_follows_system && cfg.limit_alerts);
+        assert!(!cfg.auto_hide_on_blur && !cfg.always_on_top && !cfg.compact_mode);
+        assert_eq!(cfg.accent, AccentColor::Sage);
+        assert_eq!(cfg.window_opacity, 100);
         let fresh = AppConfig::default();
-        assert!(fresh.theme_follows_system && fresh.limit_alerts);
+        assert!(fresh.theme_follows_system && fresh.limit_alerts && fresh.global_hotkey);
     }
 
     #[test]
@@ -189,6 +353,28 @@ mod tests {
         assert_eq!(cfg.theme_label(), "Light");
         cfg.cycle_theme(ThemeMode::Light);
         assert_eq!((cfg.theme_label(), cfg.theme), ("System", ThemeMode::Light));
+    }
+
+    #[test]
+    fn accent_sort_and_opacity_cycle_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.accent.label(), "Sage");
+        cfg.accent = cfg.accent.cycle();
+        assert_eq!(cfg.accent, AccentColor::Cyan);
+        cfg.sort_order = cfg.sort_order.cycle();
+        assert_eq!(cfg.sort_order, SortOrder::Tightest);
+        cfg.sort_order = cfg.sort_order.cycle();
+        assert_eq!(cfg.sort_order, SortOrder::SoonestReset);
+        cfg.sort_order = cfg.sort_order.cycle();
+        assert_eq!(cfg.sort_order, SortOrder::Default);
+
+        assert_eq!(cfg.window_opacity, 100);
+        cfg.cycle_opacity();
+        assert_eq!(cfg.window_opacity, 92);
+        cfg.step_opacity(false);
+        assert_eq!(cfg.window_opacity, 85);
+        cfg.step_opacity(true);
+        assert_eq!(cfg.window_opacity, 92);
     }
 
     #[test]

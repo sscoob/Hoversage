@@ -7,7 +7,14 @@ use std::{
     time::SystemTime,
 };
 
-pub(super) fn recent(root: &Path, depth: usize) -> Vec<(SystemTime, PathBuf)> {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FileStamp {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
     let mut files = Vec::new();
     let mut dirs = vec![(root.to_path_buf(), depth)];
     let cutoff = SystemTime::now()
@@ -25,24 +32,31 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<(SystemTime, PathBuf)> {
             if kind.is_dir() && levels > 0 {
                 dirs.push((path, levels - 1));
             } else if kind.is_file() && path.extension().is_some_and(|v| v == "jsonl") {
-                if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
-                    if time >= cutoff {
-                        files.push((time, path));
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if modified >= cutoff {
+                            files.push(FileStamp {
+                                path,
+                                len: meta.len(),
+                                modified,
+                            });
+                        }
                     }
                 }
             }
         }
     }
-    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
     files
 }
+
 pub(super) fn scan(path: &Path, needle: &str, mut accept: impl FnMut(Value)) {
     let Ok(file) = File::open(path) else { return };
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     while {
         line.clear();
-        matches!(reader.read_until(b'\n',&mut line),Ok(n) if n>0)
+        matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0)
     } {
         if std::str::from_utf8(&line).is_ok_and(|s| s.contains(needle)) {
             if let Ok(row) = serde_json::from_slice(&line) {
@@ -51,13 +65,14 @@ pub(super) fn scan(path: &Path, needle: &str, mut accept: impl FnMut(Value)) {
         }
     }
 }
-pub(super) fn add(
+
+pub(super) fn add_date(
     summary: &mut TokenSummary,
     today: NaiveDate,
-    ts: DateTime<Utc>,
+    date: NaiveDate,
     tokens: u64,
 ) -> bool {
-    let days = (today - ts.with_timezone(&Local).date_naive()).num_days();
+    let days = (today - date).num_days();
     if (0..7).contains(&days) {
         summary.week_tokens = summary.week_tokens.saturating_add(tokens);
     }
@@ -65,6 +80,10 @@ pub(super) fn add(
         summary.today_tokens = summary.today_tokens.saturating_add(tokens);
     }
     days == 0
+}
+
+pub(super) fn local_date(ts: DateTime<Utc>) -> NaiveDate {
+    ts.with_timezone(&Local).date_naive()
 }
 
 #[cfg(test)]
@@ -92,8 +111,8 @@ mod tests {
         drop(file);
         let files = recent(&root, 1);
         let mut values = vec![];
-        for (_, path) in &files {
-            scan(path, "usage", |v| values.push(v["usage"].as_u64()));
+        for stamp in &files {
+            scan(&stamp.path, "usage", |v| values.push(v["usage"].as_u64()));
         }
         fs::remove_file(new).unwrap();
         fs::remove_file(old).unwrap();

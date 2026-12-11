@@ -90,7 +90,7 @@ fn snapshot(id: ProviderId) -> ProviderSnapshot {
     }
 }
 
-fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
+fn probe(id: ProviderId, a: &Agent, home: &Path) -> (ProviderSnapshot, bool) {
     let mut s = snapshot(id);
     let result = match id {
         ProviderId::Claude => claude::fetch(a, home, &mut s),
@@ -108,19 +108,24 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> ProviderSnapshot {
         s.status = ProviderStatus::Error;
         s.note = Some(msg.into());
     }
-    let file = cache_file();
-    let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let fresh = matches!(
         s.status,
         ProviderStatus::Connected | ProviderStatus::RateLimited
     );
+    let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let shown = with_last_good(s, &mut cache, Utc::now());
-    if fresh {
-        if let (Some(f), Ok(json)) = (&file, serde_json::to_vec(&*cache)) {
-            let _ = crate::config::write_atomic(f, &json);
-        }
+    (shown, fresh)
+}
+
+fn persist_last_good() {
+    let Some(f) = cache_file() else { return };
+    let serialized = {
+        let cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_vec(&*cache).ok()
+    };
+    if let Some(json) = serialized {
+        let _ = crate::config::write_atomic(&f, &json);
     }
-    shown
 }
 
 // Persisted (usage numbers only, never tokens) so a restart during an outage still shows data.
@@ -236,7 +241,7 @@ fn with_last_good(
 pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
     let a = agent();
     let home = dirs::home_dir();
-    let providers = std::thread::scope(|scope| {
+    let results: Vec<(ProviderSnapshot, bool)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = ProviderId::all()
             .iter()
             .filter(|id| !skip.contains(id))
@@ -248,7 +253,7 @@ pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
                         let home = &home;
                         move || {
                             home.as_ref()
-                                .map_or_else(|| snapshot(id), |p| probe(id, a, p))
+                                .map_or_else(|| (snapshot(id), false), |p| probe(id, a, p))
                         }
                     }),
                 )
@@ -260,11 +265,16 @@ pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
                     let mut s = snapshot(id);
                     s.status = ProviderStatus::Error;
                     s.note = Some("Provider check failed".into());
-                    s
+                    (s, false)
                 })
             })
             .collect()
     });
+    let any_fresh = results.iter().any(|(_, fresh)| *fresh);
+    let providers = results.into_iter().map(|(s, _)| s).collect();
+    if any_fresh {
+        persist_last_good();
+    }
     UsageReport {
         providers,
         updated_at: Utc::now(),
@@ -398,7 +408,7 @@ mod tests {
             ProviderId::GeminiCli,
             ProviderId::Cline,
         ] {
-            assert_eq!(probe(id, &a, &dir).status, ProviderStatus::NotDetected);
+            assert_eq!(probe(id, &a, &dir).0.status, ProviderStatus::NotDetected);
         }
     }
 
