@@ -5,12 +5,48 @@ use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-const BAR_ANIM_SECS: f32 = 0.8;
+const BAR_ANIM_SECS: f32 = 0.72;
 const HOVER_ANIM_SECS: f32 = 0.14;
 
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(5)
+}
+
+/// Smooth envelope in [0, 1] for a toast/flash lasting `duration` seconds:
+/// slides/fades in over `0.18s`, holds, and fades out cleanly over the last `0.28s`.
+pub fn flash_envelope(elapsed: f32, duration: f32, reduced_motion: bool) -> (f32, f32) {
+    if elapsed >= duration {
+        return (0.0, 0.0);
+    }
+    if reduced_motion {
+        return (1.0, 0.0);
+    }
+    let fade_in = ease_out_cubic(elapsed / 0.18);
+    let fade_out = ease_out_cubic((duration - elapsed) / 0.28);
+    let alpha = fade_in.min(fade_out).clamp(0.0, 1.0);
+    let slide_y = (1.0 - fade_in) * 5.0;
+    (alpha, slide_y)
+}
+
+/// Exponentially damped spring-like follow that settles cleanly to `target`.
+pub fn damp(current: f32, target: f32, speed: f32, dt: f32, epsilon: f32) -> (f32, bool) {
+    let diff = target - current;
+    if diff.abs() <= epsilon {
+        return (target, false);
+    }
+    let factor = 1.0 - (-speed * dt).exp();
+    let next = current + diff * factor;
+    if (target - next).abs() <= epsilon {
+        (target, false)
+    } else {
+        (next, true)
+    }
 }
 
 /// Staggered entrance progress for the `idx`-th block.
@@ -52,6 +88,16 @@ pub fn settle(tweened: f64, target: f64) -> f64 {
 pub enum HoverKey {
     Action(UiAction),
     Card(AccountKey),
+    BarRow(AccountKey, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarKey {
+    Toggle(UiAction),
+    Collapse(AccountKey),
+    Press(UiAction),
+    HeaderGauge,
+    ScrollbarVis,
 }
 
 struct BarAnim {
@@ -60,11 +106,13 @@ struct BarAnim {
     start: Instant,
 }
 
-/// Per-frame animation memory: tweened bar fills (keyed by account + bar label) and hover fades.
+/// Per-frame animation memory: tweened bar fills, hover fades, damped springs, kinetic scroll.
 #[derive(Default)]
 pub struct AnimState {
     bars: HashMap<(AccountKey, String), BarAnim>,
     hover: HashMap<HoverKey, f32>,
+    scalars: HashMap<ScalarKey, f32>,
+    visual_scroll: Option<f32>,
     last: Option<Instant>,
     now: Option<Instant>,
     dt: f32,
@@ -80,6 +128,42 @@ impl AnimState {
         self.last = Some(now);
         self.now = Some(now);
         self.busy = false;
+    }
+
+    /// Snap visual scroll immediately (e.g. on view switch or window open).
+    pub fn snap_scroll(&mut self, y: f32) {
+        self.visual_scroll = Some(y);
+    }
+
+    /// Smoothly follow target `scroll_y` with crisp exponential damping; settles cleanly.
+    pub fn scroll(&mut self, target: f32, reduced_motion: bool) -> f32 {
+        if reduced_motion {
+            self.visual_scroll = Some(target);
+            return target;
+        }
+        let cur = self.visual_scroll.unwrap_or(target);
+        let (next, moving) = damp(cur, target, 22.0, self.dt, 0.25);
+        self.visual_scroll = Some(next);
+        if moving {
+            self.busy = true;
+        }
+        next
+    }
+
+    /// Smoothly damp an arbitrary scalar toward `target` (e.g. toggle thumb, chevron angle, press detent).
+    /// First observation initializes immediately to `target` so toggles never spuriously flip on first paint.
+    pub fn scalar(&mut self, key: ScalarKey, target: f32, speed: f32, reduced_motion: bool) -> f32 {
+        let entry = self.scalars.entry(key).or_insert(target);
+        if reduced_motion {
+            *entry = target;
+            return target;
+        }
+        let (next, moving) = damp(*entry, target, speed, self.dt, 0.004);
+        *entry = next;
+        if moving {
+            self.busy = true;
+        }
+        next
     }
 
     pub fn hover(&mut self, key: HoverKey, on: bool, reduced_motion: bool) -> f32 {
@@ -143,7 +227,7 @@ impl AnimState {
         let v = if p >= 1.0 {
             e.to
         } else {
-            e.from + (e.to - e.from) * ease_out_cubic(p)
+            e.from + (e.to - e.from) * ease_out_quint(p)
         };
         if p < 1.0 && (e.to - e.from).abs() > 1e-4 {
             self.busy = true;
@@ -164,7 +248,7 @@ mod tests {
         let key = AccountKey::from_key("claude");
         assert_eq!(a.bar(key, "5h Session", 0.6, false), 0.0);
         assert!(a.busy);
-        a.begin(t0 + std::time::Duration::from_millis(400));
+        a.begin(t0 + std::time::Duration::from_millis(350));
         let mid = a.bar(key, "5h Session", 0.6, false);
         assert!(mid > 0.0 && mid < 0.6);
         a.begin(t0 + std::time::Duration::from_secs(1));
@@ -190,5 +274,43 @@ mod tests {
         assert_eq!(v, 1.0);
         a.begin(t0 + std::time::Duration::from_millis(176));
         assert!(a.hover(key, false, false) < 1.0);
+    }
+
+    #[test]
+    fn scalar_scroll_and_flash_settle_cleanly() {
+        let mut a = AnimState::default();
+        let t0 = Instant::now();
+        a.begin(t0);
+        // First observation initializes at target without busy spin
+        let k = ScalarKey::Toggle(UiAction::ToggleCompactMode);
+        assert_eq!(a.scalar(k, 0.0, 20.0, false), 0.0);
+        assert!(!a.busy);
+        // Switching target drives motion then settles
+        let mut cur = 0.0;
+        for i in 1..=40 {
+            a.begin(t0 + std::time::Duration::from_millis(16 * i));
+            cur = a.scalar(k, 1.0, 20.0, false);
+        }
+        assert_eq!(cur, 1.0);
+        assert!(!a.busy);
+
+        // Kinetic scroll follows smoothly and settles
+        a.snap_scroll(0.0);
+        let mut sy = 0.0;
+        for i in 41..=85 {
+            a.begin(t0 + std::time::Duration::from_millis(16 * i));
+            sy = a.scroll(120.0, false);
+        }
+        assert_eq!(sy, 120.0);
+        assert!(!a.busy);
+
+        // Flash envelope rises smoothly, peaks at 1.0, fades to 0.0
+        let (a0, s0) = flash_envelope(0.0, 2.2, false);
+        let (amid, smid) = flash_envelope(1.0, 2.2, false);
+        let (aend, _) = flash_envelope(2.2, 2.2, false);
+        assert_eq!(a0, 0.0);
+        assert!(s0 > 0.0);
+        assert_eq!((amid, smid), (1.0, 0.0));
+        assert_eq!(aend, 0.0);
     }
 }

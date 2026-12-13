@@ -6,7 +6,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 
 /// Device-independent vector geometries built once at startup (eliminates per-frame COM churn).
@@ -82,16 +83,17 @@ impl IconGeometries {
     }
 }
 
-/// Pushpin icon: tilted 35° when unpinned, upright & solid when pinned on top.
+/// Pushpin icon: smoothly rotates between 35° (unpinned) and 0° (pinned) using `pin_t` in [0, 1].
 pub unsafe fn draw_pin_icon(
     rt: &ID2D1DCRenderTarget,
     cx: f32,
     cy: f32,
-    pinned: bool,
+    pin_t: f32,
     brush: &ID2D1SolidColorBrush,
 ) {
-    if !pinned {
-        rt.SetTransform(&Matrix3x2::rotation(35.0, cx, cy));
+    let angle = 35.0 * (1.0 - pin_t.clamp(0.0, 1.0));
+    if angle.abs() > 0.05 {
+        rt.SetTransform(&Matrix3x2::rotation(angle, cx, cy));
     }
     // Pin head bar
     rt.DrawLine(
@@ -118,7 +120,7 @@ pub unsafe fn draw_pin_icon(
         radiusX: 1.0,
         radiusY: 1.0,
     };
-    if pinned {
+    if pin_t >= 0.5 {
         rt.FillRoundedRectangle(&body, brush);
     } else {
         rt.DrawRoundedRectangle(&body, brush, 1.3, None);
@@ -151,9 +153,92 @@ pub unsafe fn draw_pin_icon(
         1.4,
         None,
     );
-    if !pinned {
+    if angle.abs() > 0.05 {
         rt.SetTransform(&Matrix3x2::identity());
     }
+}
+
+/// Live precision brand gauge mark: circular track + animated arc filled to `fill_frac`
+/// (with optional `spin_deg` rotation while syncing) + crisp center dot.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_gauge_logo(
+    factory: &ID2D1Factory,
+    rt: &ID2D1DCRenderTarget,
+    cx: f32,
+    cy: f32,
+    fill_frac: f32,
+    spin_deg: f32,
+    track_brush: &ID2D1SolidColorBrush,
+    arc_brush: &ID2D1SolidColorBrush,
+    dot_brush: &ID2D1SolidColorBrush,
+) {
+    let r = 7.5f32;
+    rt.DrawEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        },
+        track_brush,
+        2.1,
+        None,
+    );
+
+    let frac = fill_frac.clamp(0.08, 1.0);
+    if frac >= 0.995 {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            arc_brush,
+            2.1,
+            None,
+        );
+    } else if let Ok(path) = factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            let start_angle = -std::f32::consts::FRAC_PI_2 + spin_deg.to_radians();
+            let sweep = frac * std::f32::consts::TAU;
+            let end_angle = start_angle + sweep;
+            let p0 = D2D_POINT_2F {
+                x: cx + r * start_angle.cos(),
+                y: cy + r * start_angle.sin(),
+            };
+            let p1 = D2D_POINT_2F {
+                x: cx + r * end_angle.cos(),
+                y: cy + r * end_angle.sin(),
+            };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: p1,
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if sweep > std::f32::consts::PI {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                rt.DrawGeometry(&path, arc_brush, 2.1, None);
+            }
+        }
+    }
+
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: 2.3,
+            radiusY: 2.3,
+        },
+        dot_brush,
+    );
 }
 
 pub unsafe fn draw_sliders_icon(
@@ -294,68 +379,47 @@ pub unsafe fn draw_copy_icon(
     );
 }
 
-/// Tiny collapse/expand chevron (right-pointing when collapsed, down-pointing when expanded).
+/// Tiny collapse/expand chevron smoothly rotating from 0° (expanded/down) to -90° (collapsed/right)
+/// driven by `collapse_t` in [0.0, 1.0].
 pub unsafe fn draw_chevron_icon(
     rt: &ID2D1DCRenderTarget,
     cx: f32,
     cy: f32,
-    collapsed: bool,
+    collapse_t: f32,
     brush: &ID2D1SolidColorBrush,
 ) {
-    if collapsed {
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx - 1.6,
-                y: cy - 3.2,
-            },
-            D2D_POINT_2F {
-                x: cx + 2.0,
-                y: cy,
-            },
-            brush,
-            1.3,
-            None,
-        );
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx + 2.0,
-                y: cy,
-            },
-            D2D_POINT_2F {
-                x: cx - 1.6,
-                y: cy + 3.2,
-            },
-            brush,
-            1.3,
-            None,
-        );
-    } else {
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx - 3.2,
-                y: cy - 1.4,
-            },
-            D2D_POINT_2F {
-                x: cx,
-                y: cy + 2.0,
-            },
-            brush,
-            1.3,
-            None,
-        );
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: cx,
-                y: cy + 2.0,
-            },
-            D2D_POINT_2F {
-                x: cx + 3.2,
-                y: cy - 1.4,
-            },
-            brush,
-            1.3,
-            None,
-        );
+    let angle = -90.0 * collapse_t.clamp(0.0, 1.0);
+    if angle.abs() > 0.05 {
+        rt.SetTransform(&Matrix3x2::rotation(angle, cx, cy));
+    }
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx - 3.2,
+            y: cy - 1.4,
+        },
+        D2D_POINT_2F {
+            x: cx,
+            y: cy + 2.0,
+        },
+        brush,
+        1.3,
+        None,
+    );
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx,
+            y: cy + 2.0,
+        },
+        D2D_POINT_2F {
+            x: cx + 3.2,
+            y: cy - 1.4,
+        },
+        brush,
+        1.3,
+        None,
+    );
+    if angle.abs() > 0.05 {
+        rt.SetTransform(&Matrix3x2::identity());
     }
 }
 

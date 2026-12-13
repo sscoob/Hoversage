@@ -84,6 +84,7 @@ const TIMER_ICON_ID: usize = 4;
 /// One-shot: refresh just after a limit's reset time, or a few seconds after waking from sleep.
 const TIMER_SOON_ID: usize = 5;
 const TIMER_FLASH_ID: usize = 6;
+const TIMER_OPACITY_ID: usize = 7;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 
@@ -181,7 +182,7 @@ struct AppState {
     content_height: f32,
     viewport_height: f32,
     hover_point: Option<(f32, f32)>,
-    last_hover_sig: Option<(Option<usize>, i32, bool)>,
+    last_hover_sig: Option<(Option<usize>, i32, bool, bool)>,
     pressed_action: Option<UiAction>,
     focused_action: Option<UiAction>,
     filter_active: bool,
@@ -204,12 +205,16 @@ struct AppState {
     started: Instant,
     shown_at: Instant,
     intro_at: Instant,
+    last_sync_at: Option<Instant>,
     /// Current animation timer interval in ms (0 = stopped).
     anim_interval: u32,
     /// Tray gauge tween: (from, to, start).
     icon_fill: (f32, f32, Instant),
     icon_hover_at: Option<Instant>,
     icon_timer_on: bool,
+    /// Smooth window opacity transition: (from_pct, to_pct, start).
+    opacity_anim: (f32, f32, Instant),
+    opacity_timer_on: bool,
     /// Footer confirmation and when it was set.
     flash: Option<(String, Instant)>,
     cursors: CachedCursors,
@@ -302,13 +307,53 @@ impl AppState {
         }
     }
 
-    fn apply_opacity(&self) {
-        let pct = if self.tracking_mouse {
-            100
+    fn current_opacity_pct(&self) -> f32 {
+        let (from, to, start) = self.opacity_anim;
+        if self.reduced_motion || (to - from).abs() < 0.2 {
+            return to;
+        }
+        let p = (start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        from + (to - from) * ease_out_cubic(p)
+    }
+
+    fn apply_opacity(&mut self) {
+        let target = if self.tracking_mouse {
+            100.0
         } else {
-            self.config.window_opacity
+            self.config.window_opacity as f32
         };
-        set_window_opacity(self.hwnd, pct);
+        let current = self.current_opacity_pct();
+        if self.reduced_motion || (target - current).abs() < 0.5 {
+            self.opacity_anim = (target, target, Instant::now());
+            set_window_opacity(self.hwnd, target.round() as u8);
+            if self.opacity_timer_on {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_OPACITY_ID);
+                }
+                self.opacity_timer_on = false;
+            }
+            return;
+        }
+        if (self.opacity_anim.1 - target).abs() > 0.2 {
+            self.opacity_anim = (current, target, Instant::now());
+        }
+        self.tick_opacity();
+    }
+
+    fn tick_opacity(&mut self) {
+        let (from, to, start) = self.opacity_anim;
+        let p = (start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        let pct = from + (to - from) * ease_out_cubic(p);
+        set_window_opacity(self.hwnd, pct.round() as u8);
+        let active = p < 1.0 && !self.reduced_motion;
+        unsafe {
+            if active && !self.opacity_timer_on {
+                SetTimer(self.hwnd, TIMER_OPACITY_ID, 16, None);
+            } else if !active && self.opacity_timer_on {
+                let _ = KillTimer(self.hwnd, TIMER_OPACITY_ID);
+            }
+        }
+        self.opacity_timer_on = active;
     }
 
     fn sync_window_icons(&mut self) {
@@ -678,6 +723,7 @@ impl AppState {
             );
             self.report = report;
             self.is_refreshing = false;
+            self.last_sync_at = Some(Instant::now());
             self.alert(&crossed);
             self.schedule_reset_refresh();
             self.add_or_update_tray(false);
@@ -827,6 +873,7 @@ impl AppState {
         self.shown_at = now;
         self.intro_at = now;
         self.renderer.restart_intro();
+        self.renderer.snap_scroll(0.0);
         self.sync_window_styles(false);
         self.position_and_resize(
             Place::Open {
@@ -858,6 +905,12 @@ impl AppState {
         self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
         self.set_anim_interval(0);
+        if self.opacity_timer_on {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_OPACITY_ID);
+            }
+            self.opacity_timer_on = false;
+        }
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~4 MB)
         self.renderer.discard_target();
     }
@@ -1071,6 +1124,7 @@ impl AppState {
         self.focused_action = None;
         self.view = view;
         self.scroll_y = 0.0;
+        self.renderer.snap_scroll(0.0);
         self.intro_at = Instant::now();
         self.position_and_resize(Place::Keep, false);
         self.request_repaint();
@@ -1335,14 +1389,19 @@ impl AppState {
                 shortcut_enabled: self.shortcut_enabled,
                 scroll_y: self.scroll_y,
                 hover_point: self.hover_point,
+                pressed_action: self.pressed_action,
                 focused_action: self.focused_action,
                 filter_active: self.filter_active,
                 filter_query: &self.filter_query,
                 open_t: self.shown_at.elapsed().as_secs_f32(),
                 intro_t: self.intro_at.elapsed().as_secs_f32(),
                 time: self.started.elapsed().as_secs_f32(),
+                sync_pulse_t: self.last_sync_at.map(|t| t.elapsed().as_secs_f32()),
                 reduced_motion: self.reduced_motion,
-                flash: self.flash.as_ref().map(|(text, _)| text.as_str()),
+                flash: self
+                    .flash
+                    .as_ref()
+                    .map(|(text, at)| (text.as_str(), at.elapsed().as_secs_f32())),
             };
 
             if let Ok(outcome) = self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state) {
@@ -1518,6 +1577,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)
             };
 
+        let init_opacity = config.window_opacity as f32;
         let mut state = Box::new(AppState {
             hwnd: HWND::default(),
             renderer,
@@ -1559,10 +1619,13 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             started: Instant::now(),
             shown_at: Instant::now(),
             intro_at: Instant::now(),
+            last_sync_at: None,
             anim_interval: 0,
             icon_fill: (0.0, 0.0, Instant::now()),
             icon_hover_at: None,
             icon_timer_on: false,
+            opacity_anim: (init_opacity, init_opacity, Instant::now()),
+            opacity_timer_on: false,
             flash: None,
             cursors,
         });
@@ -1757,6 +1820,7 @@ unsafe extern "system" fn wnd_proc(
                     state.flash = None;
                     state.request_repaint();
                 }
+                TIMER_OPACITY_ID => state.tick_opacity(),
                 TIMER_TICK_ID if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() => {
                     state.request_repaint();
                 }
@@ -2005,7 +2069,8 @@ unsafe extern "system" fn wnd_proc(
             let hit_idx = state.hit_test_action(pt.0, pt.1).map(|(i, _)| i);
             let band = (pt.1 / 14.0) as i32;
             let near_bottom = pt.1 >= h_dip - RESIZE_BORDER_DIP - 2.0;
-            let sig = Some((hit_idx, band, near_bottom));
+            let near_edge = pt.0 >= POPUP_WIDTH_DIP - 18.0;
+            let sig = Some((hit_idx, band, near_bottom, near_edge));
             if sig != state.last_hover_sig {
                 state.last_hover_sig = sig;
                 state.request_repaint();
@@ -2191,6 +2256,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_ICON_ID);
             let _ = KillTimer(hwnd, TIMER_SOON_ID);
             let _ = KillTimer(hwnd, TIMER_FLASH_ID);
+            let _ = KillTimer(hwnd, TIMER_OPACITY_ID);
             state.remove_tray();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);

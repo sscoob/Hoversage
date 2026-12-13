@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
+### Added
+
+- **Kinetic Motion & Tactile Craft Pass:**
+  - **Live Precision Header Gauge:** The top-left Hoversage mark is now a live animated arc gauge filling to peak usage across visible providers (shifting to warning/danger color when near limit) and spinning cleanly while syncing.
+  - **Tactile Sliding Toggle Switches & Accent Swatch:** Replaced flat `On` / `Off` pills in Settings (including `PROVIDERS`) with custom animated sliding pill switches and added a live color swatch dot to the `Accent Color` selector.
+  - **Smooth Card Collapse & Hover Craft:** Collapsing/expanding cards now smoothly folds card height with a continuously rotating chevron; hovering cards adds a subtle top specular hairline and smoothly slides/fades in the quick Copy icon.
+  - **Instrument-Grade Usage Bars:** Added subtle `80%` / `95%` alert-threshold ticks (automatically flipped to `20%` / `5%` reserve marks in `% Left` mode), smooth row-hover elevation with gentle `+1px` bar emphasis, a crisp leading tip glint on active bars, and a one-shot completion shimmer wave + header pill confirmation ring when a sync finishes.
+  - **Smooth Kinetic Scroll, Auto-Fading Scrollbar & Press Detents:** Mouse-wheel and keyboard scrolling glide with exponential damping, the scrollbar thumb wakes up on scroll or edge hover and relaxes to a subtle hairline when idle, and header/footer/settings controls depress with a micro-detent on click.
+  - **Smooth Opacity Fade & Toast Motion:** Translucent window opacity (`75%`–`92%`) now smoothly fades to `100%` on hover enter/leave over `140ms`, and footer flash confirmations slide up and fade in/out cleanly with an accent indicator dot.
+- **0% Idle CPU Preserved:** All new animations are bounded and settle cleanly to `0ms` idle timers (`0.0%` CPU while open on screen) and snap instantly under Windows Reduced Motion.
+
 ## [0.7.2] - 2026-12-13
 
 ### Fixed
