@@ -86,8 +86,72 @@ fn scan_codex_logs(root: &Path, today: NaiveDate) -> (TokenSummary, Option<(Date
     (summary, fallback)
 }
 
-pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let creds = read(&home.join(".codex/auth.json")).unwrap_or_default();
+fn codex_auth_dir(profile_dir: &Path) -> Option<PathBuf> {
+    if profile_dir.join("auth.json").is_file() {
+        Some(profile_dir.to_path_buf())
+    } else if profile_dir.join(".codex/auth.json").is_file() {
+        Some(profile_dir.join(".codex"))
+    } else {
+        None
+    }
+}
+
+pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+    let t3_profiles: Vec<(t3::T3Profile, PathBuf)> =
+        t3::discover_profiles(home, "codex", &["codex"], "codex")
+            .into_iter()
+            .filter_map(|p| {
+                let dir = codex_auth_dir(&p.dir)?;
+                Some((p, dir))
+            })
+            .collect();
+
+    let default_dir = home.join(".codex");
+    let default_tok = read(&default_dir.join("auth.json"))
+        .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned));
+
+    let extra: Vec<_> = t3_profiles
+        .into_iter()
+        .filter(|(_, cdir)| {
+            let tok = read(&cdir.join("auth.json"))
+                .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned));
+            tok.is_some() && tok != default_tok
+        })
+        .collect();
+
+    if extra.is_empty() {
+        let mut s = snapshot(ProviderId::Codex);
+        let res = fetch_dir(a, &default_dir, &mut s);
+        return vec![finish_probe(s, res)];
+    }
+
+    let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
+    if default_tok.is_some() {
+        targets.push((snapshot(ProviderId::Codex), default_dir));
+    }
+    for (idx, (p, cdir)) in extra.into_iter().enumerate() {
+        let label = p
+            .display_name
+            .unwrap_or_else(|| format!("Codex #{}", idx + 2));
+        targets.push((snapshot_account(ProviderId::Codex, p.id, label), cdir));
+    }
+
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = targets
+            .into_iter()
+            .map(|(mut s, dir)| {
+                scope.spawn(move || {
+                    let res = fetch_dir(a, &dir, &mut s);
+                    finish_probe(s, res)
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    })
+}
+
+fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let creds = read(&codex_dir.join("auth.json")).unwrap_or_default();
     let Some(token) = string(&creds["tokens"]["access_token"]) else {
         return Ok(());
     };
@@ -101,7 +165,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         req = req.set("ChatGPT-Account-Id", account);
     }
     let today = Local::now().date_naive();
-    let (summary, fallback) = scan_codex_logs(&home.join(".codex/sessions"), today);
+    let (summary, fallback) = scan_codex_logs(&codex_dir.join("sessions"), today);
     s.local_tokens = Some(summary);
     match response(req.call()).and_then(|v| {
         let monthly = account.and_then(|account| fetch_monthly(a, token, account));
@@ -110,7 +174,19 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         Ok(()) => Ok(()),
         Err(error) => {
             if let Some((recorded_at, limits)) = fallback {
-                let mut cached = snapshot(ProviderId::Codex);
+                let mut cached = ProviderSnapshot {
+                    id: s.id,
+                    account_id: s.account_id.clone(),
+                    account_label: s.account_label.clone(),
+                    name: s.name.clone(),
+                    status: ProviderStatus::NotDetected,
+                    plan: None,
+                    badge: None,
+                    bars: vec![],
+                    local_tokens: None,
+                    note: None,
+                    fetched_at: Utc::now(),
+                };
                 if parse(&limits, true, None, &mut cached).is_ok() {
                     let now = Utc::now();
                     cached.bars.retain(|b| {

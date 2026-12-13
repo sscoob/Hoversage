@@ -7,8 +7,13 @@ use crate::types::{
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
 
-fn shown(p: &ProviderSnapshot, hidden: &HashSet<ProviderId>) -> bool {
+fn shown(
+    p: &ProviderSnapshot,
+    hidden: &HashSet<ProviderId>,
+    hidden_accounts: &HashSet<String>,
+) -> bool {
     !hidden.contains(&p.id)
+        && !hidden_accounts.contains(&p.key())
         && matches!(
             p.status,
             ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
@@ -22,17 +27,18 @@ pub fn tightest(p: &ProviderSnapshot) -> Option<&UsageBar> {
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
 }
 
-/// Tray tooltip: each provider's tightest limit, packed to fit Windows' 127-character cap.
+/// Tray tooltip: each provider/account's tightest limit, packed to fit Windows' 127-character cap.
 pub fn tooltip(
     report: &UsageReport,
     hidden: &HashSet<ProviderId>,
+    hidden_accounts: &HashSet<String>,
     display: PercentDisplay,
     refreshing: bool,
 ) -> String {
     let items: Vec<String> = report
         .providers
         .iter()
-        .filter(|p| shown(p, hidden))
+        .filter(|p| shown(p, hidden, hidden_accounts))
         .filter_map(|p| {
             let b = tightest(p)?;
             let value = match (p.status, display) {
@@ -47,7 +53,7 @@ pub fn tooltip(
             } else {
                 ""
             };
-            Some(format!("{} {value}{cached}", p.id.short_name()))
+            Some(format!("{} {value}{cached}", p.tooltip_label()))
         })
         .collect();
     if items.is_empty() {
@@ -96,16 +102,19 @@ pub fn crossings(
     old: &UsageReport,
     new: &UsageReport,
     hidden: &HashSet<ProviderId>,
+    hidden_accounts: &HashSet<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for p in new.providers.iter().filter(|p| {
         !hidden.contains(&p.id)
+            && !hidden_accounts.contains(&p.key())
             && matches!(
                 p.status,
                 ProviderStatus::Connected | ProviderStatus::RateLimited
             )
     }) {
-        let Some(before) = old.providers.iter().find(|o| o.id == p.id) else {
+        let pkey = p.key();
+        let Some(before) = old.providers.iter().find(|o| o.key() == pkey) else {
             continue;
         };
         for b in &p.bars {
@@ -131,7 +140,7 @@ pub fn crossings(
                 } else {
                     format!("{}% used", format_percent(b.used_percent))
                 };
-                out.push(format!("{} {}: {what}", p.id.short_name(), b.label));
+                out.push(format!("{} {}: {what}", p.alert_label(), b.label));
             }
         }
     }
@@ -185,12 +194,21 @@ pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
 }
 
 /// Readable copy of everything on screen, for pasting into a chat or note.
-pub fn summary(report: &UsageReport, hidden: &HashSet<ProviderId>, now: DateTime<Utc>) -> String {
+pub fn summary(
+    report: &UsageReport,
+    hidden: &HashSet<ProviderId>,
+    hidden_accounts: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> String {
     let mut out = format!(
         "AI usage, {}\n",
         now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p")
     );
-    for p in report.providers.iter().filter(|p| shown(p, hidden)) {
+    for p in report
+        .providers
+        .iter()
+        .filter(|p| shown(p, hidden, hidden_accounts))
+    {
         out.push('\n');
         out.push_str(&provider_summary(p, now));
         out.push('\n');
@@ -206,6 +224,8 @@ mod tests {
     fn snap(id: ProviderId, status: ProviderStatus, bars: &[(&str, f64)]) -> ProviderSnapshot {
         ProviderSnapshot {
             id,
+            account_id: None,
+            account_label: None,
             name: id.display_name().into(),
             status,
             plan: Some("Pro".into()),
@@ -237,7 +257,14 @@ mod tests {
             .iter()
             .map(|&id| snap(id, ProviderStatus::Connected, &[("a", 12.0), ("b", 88.4)]))
             .collect();
-        let tip = tooltip(&report(all), &HashSet::new(), PercentDisplay::Used, false);
+        let no_accts = HashSet::new();
+        let tip = tooltip(
+            &report(all),
+            &HashSet::new(),
+            &no_accts,
+            PercentDisplay::Used,
+            false,
+        );
         assert!(tip.chars().count() <= 127, "{tip}");
         assert!(tip.starts_with("Hoversage\nClaude 88%"), "{tip}");
         assert!(tip.contains('+'), "{tip}");
@@ -247,11 +274,23 @@ mod tests {
             &[("c", 10.0)],
         )]);
         assert_eq!(
-            tooltip(&one, &HashSet::new(), PercentDisplay::Remaining, false),
+            tooltip(
+                &one,
+                &HashSet::new(),
+                &no_accts,
+                PercentDisplay::Remaining,
+                false
+            ),
             "Hoversage\nKiro 90% left*"
         );
         assert_eq!(
-            tooltip(&report(vec![]), &HashSet::new(), PercentDisplay::Used, true),
+            tooltip(
+                &report(vec![]),
+                &HashSet::new(),
+                &no_accts,
+                PercentDisplay::Used,
+                true
+            ),
             "Hoversage - Syncing AI usage..."
         );
     }
@@ -261,19 +300,37 @@ mod tests {
         let id = ProviderId::Claude;
         let at = |u| report(vec![snap(id, ProviderStatus::Connected, &[("5h", u)])]);
         let none = HashSet::new();
-        assert!(crossings(&at(70.0), &at(79.0), &none).is_empty());
+        let no_accts = HashSet::new();
+        assert!(crossings(&at(70.0), &at(79.0), &none, &no_accts).is_empty());
         assert_eq!(
-            crossings(&at(79.0), &at(81.0), &none),
+            crossings(&at(79.0), &at(81.0), &none, &no_accts),
             ["Claude 5h: 81% used"]
         );
-        assert!(crossings(&at(81.0), &at(90.0), &none).is_empty());
+        assert!(crossings(&at(81.0), &at(90.0), &none, &no_accts).is_empty());
         assert_eq!(
-            crossings(&at(90.0), &at(100.0), &none),
+            crossings(&at(90.0), &at(100.0), &none, &no_accts),
             ["Claude 5h: used up"]
         );
         // First sight of a provider is never an alert, nor a hidden one
-        assert!(crossings(&report(vec![]), &at(99.0), &none).is_empty());
-        assert!(crossings(&at(10.0), &at(99.0), &[id].into()).is_empty());
+        assert!(crossings(&report(vec![]), &at(99.0), &none, &no_accts).is_empty());
+        assert!(crossings(&at(10.0), &at(99.0), &[id].into(), &no_accts).is_empty());
+
+        // Multi-account alerts stay isolated per account
+        let mut a1 = snap(ProviderId::Antigravity, ProviderStatus::Connected, &[("5h", 20.0)]);
+        a1.account_id = Some("antigravity".into());
+        a1.account_label = Some("Antigravity Personal".into());
+        let mut a2 = snap(ProviderId::Antigravity, ProviderStatus::Connected, &[("5h", 85.0)]);
+        a2.account_id = Some("antigravity_work".into());
+        a2.account_label = Some("Antigravity Work".into());
+        let mut a1_next = a1.clone();
+        a1_next.bars[0].used_percent = 82.0;
+        let alerts = crossings(
+            &report(vec![a1, a2.clone()]),
+            &report(vec![a1_next, a2]),
+            &none,
+            &no_accts,
+        );
+        assert_eq!(alerts, ["Antigravity Personal 5h: 82% used"]);
     }
 
     #[test]
@@ -291,6 +348,7 @@ mod tests {
         );
         let text = summary(
             &report(vec![s, snap(ProviderId::Kiro, ProviderStatus::Error, &[])]),
+            &HashSet::new(),
             &HashSet::new(),
             Utc::now(),
         );

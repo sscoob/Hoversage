@@ -2,9 +2,12 @@ use super::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use std::{os::windows::process::CommandExt, process::Command};
 
@@ -23,7 +26,13 @@ struct Cached {
 /// Google ended this client's personal sign-in (Gemini CLI moved users to Antigravity).
 pub(super) const UNSUPPORTED: &str = "Google no longer supports this sign-in";
 static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
-fn discover(home: &Path) -> Option<Config> {
+fn read_oauth_config(path: &Path) -> Option<Config> {
+    serde_json::from_value::<Config>(read(path)?).ok().filter(|c| {
+        !c.client_id.is_empty() && !c.refresh_token.is_empty() && !c.client_secret.is_empty()
+    })
+}
+
+fn discover_legacy_config(home: &Path) -> Option<Config> {
     let mut paths: Vec<_> = fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
         .into_iter()
         .flatten()
@@ -32,15 +41,7 @@ fn discover(home: &Path) -> Option<Config> {
         .collect();
     paths.sort();
     paths.push(home.join(".gemini/antigravity/acp_token.json"));
-    paths.into_iter().find_map(|p| {
-        serde_json::from_value::<Config>(read(&p)?)
-            .ok()
-            .filter(|c| {
-                !c.client_id.is_empty()
-                    && !c.refresh_token.is_empty()
-                    && !c.client_secret.is_empty()
-            })
-    })
+    paths.into_iter().find_map(|p| read_oauth_config(&p))
 }
 impl Cached {
     fn valid(&self, config: &Config, now: i64) -> bool {
@@ -80,48 +81,155 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     }
     Ok(token)
 }
-pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let result = if desktop_quota(a, home, s).is_some() || headless_quota(a, home, s).is_some() {
-        Ok(())
-    } else if let Some(config) = discover(home) {
-        access(a, config).and_then(|token| google(a, &token, s))
-    } else {
-        return Ok(());
-    };
-    // Persisted so the Gemini weekly window also survives a Hoversage restart.
-    let file = dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"));
-    let to_persist = {
-        let mut last = LAST_BARS
-            .get_or_init(|| {
-                Mutex::new(
-                    file.as_ref()
-                        .and_then(|f| serde_json::from_value(read(f)?).ok())
-                        .unwrap_or_default(),
-                )
-            })
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev_len = last.len();
-        fill_from_last(s, &mut last, result.is_ok(), Utc::now());
-        if result.is_ok() || last.len() != prev_len {
-            serde_json::to_vec(&*last).ok()
-        } else {
-            None
-        }
-    };
-    if let (Some(f), Some(json)) = (&file, to_persist) {
-        let _ = crate::config::write_atomic(f, &json);
+fn last_bars_file() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"))
+}
+
+fn load_last_bars(v: &Value) -> HashMap<String, Vec<UsageBar>> {
+    if let Ok(map) = serde_json::from_value::<HashMap<String, Vec<UsageBar>>>(v.clone()) {
+        return map;
     }
-    if s.bars.is_empty() {
-        result
+    // Backward compatibility with v0.5.0/v0.6.0 single-account array format.
+    if let Ok(bars) = serde_json::from_value::<Vec<UsageBar>>(v.clone()) {
+        let mut map = HashMap::new();
+        map.insert(ProviderId::Antigravity.as_str().to_string(), bars);
+        return map;
+    }
+    HashMap::new()
+}
+
+fn last_bars_map() -> &'static Mutex<HashMap<String, Vec<UsageBar>>> {
+    LAST_BARS.get_or_init(|| {
+        Mutex::new(
+            last_bars_file()
+                .and_then(|f| read(&f))
+                .map(|v| load_last_bars(&v))
+                .unwrap_or_default(),
+        )
+    })
+}
+
+fn persist_last_bars() {
+    let Some(f) = last_bars_file() else { return };
+    let serialized = {
+        let map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_vec(&*map).ok()
+    };
+    if let Some(json) = serialized {
+        let _ = crate::config::write_atomic(&f, &json);
+    }
+}
+
+fn merge_last_bars(s: &mut ProviderSnapshot, result: Result<()>) -> (Result<()>, bool) {
+    let key = s.key();
+    let changed = {
+        let mut map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_default();
+        let prev_len = entry.len();
+        fill_from_last(s, entry, result.is_ok(), Utc::now());
+        result.is_ok() || entry.len() != prev_len
+    };
+    let final_res = if s.bars.is_empty() { result } else { Ok(()) };
+    (final_res, changed)
+}
+
+fn has_profile_auth(profile_dir: &Path) -> bool {
+    let acp = profile_dir.join("antigravity-acp");
+    acp.join("antigravity-oauth-token").is_file() || acp.join("acp_token.json").is_file()
+}
+
+/// Fetch all Antigravity accounts: every signed-in T3 Code profile in parallel, or the
+/// standalone desktop/CLI account when no T3 Code profiles exist.
+pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+    let profiles: Vec<_> = t3::discover_profiles(home, "antigravity", &["antigravity"], "antigravity")
+        .into_iter()
+        .filter(|p| has_profile_auth(&p.dir))
+        .collect();
+
+    if profiles.is_empty() {
+        let mut s = snapshot(ProviderId::Antigravity);
+        let result = fetch_standalone(a, home, &mut s);
+        let (final_res, changed) = merge_last_bars(&mut s, result);
+        if changed {
+            persist_last_bars();
+        }
+        return vec![finish_probe(s, final_res)];
+    }
+
+    let multi = profiles.len() > 1;
+    let mut any_bars_changed = false;
+    let results: Vec<(ProviderSnapshot, bool, bool)> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = profiles
+            .into_iter()
+            .enumerate()
+            .map(|(idx, profile)| {
+                let label = profile.display_name.clone().unwrap_or_else(|| {
+                    if multi {
+                        format!("Antigravity #{}", idx + 1)
+                    } else {
+                        ProviderId::Antigravity.display_name().to_string()
+                    }
+                });
+                let mut s = snapshot_account(ProviderId::Antigravity, profile.id.clone(), label);
+                scope.spawn(move || {
+                    let result = fetch_t3_profile(a, home, &profile, &mut s);
+                    let (final_res, changed) = merge_last_bars(&mut s, result);
+                    let (shown, fresh) = finish_probe(s, final_res);
+                    (shown, fresh, changed)
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|j| j.join().ok())
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(results.len());
+    for (shown, fresh, changed) in results {
+        any_bars_changed |= changed;
+        out.push((shown, fresh));
+    }
+    if any_bars_changed {
+        persist_last_bars();
+    }
+    if out.is_empty() {
+        vec![(snapshot(ProviderId::Antigravity), false)]
+    } else {
+        out
+    }
+}
+
+fn fetch_t3_profile(
+    a: &Agent,
+    home: &Path,
+    profile: &t3::T3Profile,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
+    let key = s.key();
+    if headless_profile_quota(a, home, &profile.dir, &key, s).is_some() {
+        return Ok(());
+    }
+    if let Some(config) = read_oauth_config(&profile.dir.join("antigravity-acp/acp_token.json")) {
+        return access(a, config).and_then(|token| google(a, &token, s));
+    }
+    if profile.is_primary && desktop_quota(a, home, s).is_some() {
+        return Ok(());
+    }
+    Err("Antigravity quota unavailable")
+}
+
+fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    if desktop_quota(a, home, s).is_some() || headless_standalone_quota(a, home, s).is_some() {
+        Ok(())
+    } else if let Some(config) = discover_legacy_config(home) {
+        access(a, config).and_then(|token| google(a, &token, s))
     } else {
         Ok(())
     }
 }
 
-/// Last good quota bars. The Gemini windows only come from the running desktop app;
-/// when it is briefly unreachable the cloud fallback returns Claude & GPT alone.
-static LAST_BARS: OnceLock<Mutex<Vec<UsageBar>>> = OnceLock::new();
+/// Last good quota bars per account key.
+static LAST_BARS: OnceLock<Mutex<HashMap<String, Vec<UsageBar>>>> = OnceLock::new();
 const BAR_ORDER: [&str; 4] = [
     "Gemini · 5h",
     "Gemini · Weekly",
@@ -318,26 +426,87 @@ fn kill_on_close(child: &std::process::Child) -> Option<windows::Win32::Foundati
     }
 }
 
-/// Without the desktop app, start a private, hidden `agy` language server just long
-/// enough to read the full quota summary (the cloud API omits the Gemini windows).
-fn headless_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()> {
-    use std::io::Write;
-    use std::process::Stdio;
-    // After a failure, wait before trying again so a broken install is not respawned every poll.
-    static RETRY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    if RETRY_AT
+static RETRY_AT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn retry_blocked(key: &str) -> bool {
+    RETRY_AT
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|t| std::time::Instant::now() < t)
-    {
-        return None;
+        .get(key)
+        .is_some_and(|t| std::time::Instant::now() < *t)
+}
+
+fn mark_retry_backoff(key: &str) {
+    RETRY_AT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.to_owned(),
+            std::time::Instant::now() + Duration::from_secs(10 * 60),
+        );
+}
+
+fn spawn_agy_quota(
+    a: &Agent,
+    exe: &Path,
+    gemini_dir: &Path,
+    app_data_dir: &str,
+    log_file: &Path,
+    work_dir: &Path,
+    s: &mut ProviderSnapshot,
+) -> Option<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let child = Command::new(exe)
+        .arg("acp")
+        .arg("--gemini-dir")
+        .arg(gemini_dir)
+        .args(["--app-data-dir", app_data_dir])
+        .arg("--log-file")
+        .arg(log_file)
+        .current_dir(work_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn()
+        .ok()?;
+    let job = kill_on_close(&child);
+    let mut h = Headless { child, _job: job };
+    let pid = h.child.id();
+    let mut stdin = h.child.stdin.take()?;
+    stdin
+        .write_all(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}}"#,
+            "\n"
+        ).as_bytes())
+        .ok()?;
+    stdin.flush().ok()?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(25) {
+        std::thread::sleep(Duration::from_millis(400));
+        if matches!(h.child.try_wait(), Ok(Some(_))) {
+            return None;
+        }
+        let listeners = netstat()?;
+        for addr in listening(&listeners, pid) {
+            if ls_quota(a, &addr, None, s) {
+                drop(stdin);
+                return Some(());
+            }
+        }
     }
-    let exe = agy_exe(home)?;
-    if !signed_in() {
-        return None;
-    }
+    None
+}
+
+fn agy_scratch_dir() -> Option<std::path::PathBuf> {
     let base_dir = dirs::data_local_dir()?.join("Hoversage").join("agy");
-    // Clean up any stale per-PID dirs left behind by earlier crashed runs.
     if let Ok(entries) = fs::read_dir(&base_dir) {
         let stale_cutoff = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
@@ -354,56 +523,53 @@ fn headless_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()
             }
         }
     }
-    let dir = base_dir.join(format!("pid-{}", std::process::id()));
-    // Logs from earlier runs are ours alone; drop them so the folder never grows.
-    let _ = fs::remove_dir_all(dir.join("agy").join("log"));
+    let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base_dir.join(format!("pid-{}-{seq}", std::process::id()));
     fs::create_dir_all(&dir).ok()?;
-    let ok = (|| {
-        let child = Command::new(exe)
-            .arg("acp")
-            .arg("--gemini-dir")
-            .arg(&dir)
-            .args(["--app-data-dir", "agy"])
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .spawn()
-            .ok()?;
-        let job = kill_on_close(&child);
-        let mut h = Headless { child, _job: job };
-        let pid = h.child.id();
-        let mut stdin = h.child.stdin.take()?;
-        stdin
-            .write_all(concat!(
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#,
-                "\n",
-                r#"{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}}"#,
-                "\n"
-            ).as_bytes())
-            .ok()?;
-        stdin.flush().ok()?;
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(25) {
-            std::thread::sleep(Duration::from_millis(400));
-            if matches!(h.child.try_wait(), Ok(Some(_))) {
-                return None;
-            }
-            let listeners = netstat()?;
-            for addr in listening(&listeners, pid) {
-                if ls_quota(a, &addr, None, s) {
-                    drop(stdin);
-                    return Some(());
-                }
-            }
-        }
-        None
-    })();
-    let _ = fs::remove_dir_all(&dir);
+    Some(dir)
+}
+
+/// Start a short-lived hidden `agy` against an existing T3 Code Antigravity profile directory.
+/// Tokens stay inside the profile's own file (never copied or written by Hoversage); logs go
+/// to an ephemeral temp file that is deleted immediately when done.
+fn headless_profile_quota(
+    a: &Agent,
+    home: &Path,
+    profile_dir: &Path,
+    retry_key: &str,
+    s: &mut ProviderSnapshot,
+) -> Option<()> {
+    if retry_blocked(retry_key) {
+        return None;
+    }
+    let exe = agy_exe(home)?;
+    let scratch = agy_scratch_dir()?;
+    let log_file = scratch.join("agy.log");
+    let ok = spawn_agy_quota(a, &exe, profile_dir, "antigravity-acp", &log_file, &scratch, s);
+    let _ = fs::remove_dir_all(&scratch);
     if ok.is_none() {
-        *RETRY_AT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now() + Duration::from_secs(10 * 60));
+        mark_retry_backoff(retry_key);
+    }
+    ok
+}
+
+/// Without T3 profiles or the desktop app, start a private, hidden `agy` language server using
+/// Antigravity's Windows Credential Manager login.
+fn headless_standalone_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()> {
+    let retry_key = ProviderId::Antigravity.as_str();
+    if retry_blocked(retry_key) {
+        return None;
+    }
+    let exe = agy_exe(home)?;
+    if !signed_in() {
+        return None;
+    }
+    let scratch = agy_scratch_dir()?;
+    let log_file = scratch.join("agy.log");
+    let ok = spawn_agy_quota(a, &exe, &scratch, "agy", &log_file, &scratch, s);
+    let _ = fs::remove_dir_all(&scratch);
+    if ok.is_none() {
+        mark_retry_backoff(retry_key);
     }
     ok
 }

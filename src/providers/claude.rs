@@ -79,8 +79,78 @@ fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
     summary
 }
 
-pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let creds = read(&home.join(".claude/.credentials.json")).unwrap_or_default();
+fn claude_creds_dir(profile_dir: &Path) -> Option<PathBuf> {
+    if profile_dir.join(".credentials.json").is_file() {
+        Some(profile_dir.to_path_buf())
+    } else if profile_dir.join(".claude/.credentials.json").is_file() {
+        Some(profile_dir.join(".claude"))
+    } else {
+        None
+    }
+}
+
+pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+    let mut t3_profiles: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
+    for dir_name in ["claudeAgent", "claude"] {
+        for p in t3::discover_profiles(home, dir_name, &["claudeAgent", "claude"], "claudeAgent") {
+            if let Some(cdir) = claude_creds_dir(&p.dir) {
+                if !t3_profiles.iter().any(|(_, d)| d == &cdir) {
+                    t3_profiles.push((p, cdir));
+                }
+            }
+        }
+    }
+
+    let default_dir = home.join(".claude");
+    let default_tok = read(&default_dir.join(".credentials.json"))
+        .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned));
+
+    // Only keep T3 profiles whose token differs from ~/.claude (avoid duplicate cards).
+    let extra: Vec<_> = t3_profiles
+        .into_iter()
+        .filter(|(_, cdir)| {
+            let tok = read(&cdir.join(".credentials.json"))
+                .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned));
+            tok.is_some() && tok != default_tok
+        })
+        .collect();
+
+    if extra.is_empty() {
+        let mut s = snapshot(ProviderId::Claude);
+        let res = fetch_dir(a, &default_dir, &mut s);
+        return vec![finish_probe(s, res)];
+    }
+
+    let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
+    if default_tok.is_some() {
+        targets.push((snapshot(ProviderId::Claude), default_dir));
+    }
+    for (idx, (p, cdir)) in extra.into_iter().enumerate() {
+        let label = p
+            .display_name
+            .unwrap_or_else(|| format!("Claude Code #{}", idx + 2));
+        targets.push((
+            snapshot_account(ProviderId::Claude, p.id, label),
+            cdir,
+        ));
+    }
+
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = targets
+            .into_iter()
+            .map(|(mut s, dir)| {
+                scope.spawn(move || {
+                    let res = fetch_dir(a, &dir, &mut s);
+                    finish_probe(s, res)
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    })
+}
+
+fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let creds = read(&claude_dir.join(".credentials.json")).unwrap_or_default();
     let oauth = &creds["claudeAiOauth"];
     let Some(token) = string(&oauth["accessToken"]) else {
         return Ok(());
@@ -101,17 +171,22 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         Some(label.to_owned())
     });
     let today = Local::now().date_naive();
-    s.local_tokens = Some(scan_claude_logs(&home.join(".claude/projects"), today));
+    s.local_tokens = Some(scan_claude_logs(&claude_dir.join("projects"), today));
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
     if number(&oauth["expiresAt"]).is_some_and(|ms| ms <= Utc::now().timestamp_millis() as f64) {
         return Err(EXPIRED);
     }
-    // Back off after a rate limit: 5, 10, 20, then 30 minutes.
-    let backoff_lock = BACKOFF.get_or_init(|| Mutex::new((None, 0)));
+    // Back off per account after a rate limit: 5, 10, 20, then 30 minutes.
+    let key = s.key();
+    let backoff_lock = BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if backoff.0.is_some_and(|until| Instant::now() < until) {
+        if backoff
+            .get(&key)
+            .and_then(|(until, _)| *until)
+            .is_some_and(|until| Instant::now() < until)
+        {
             return Err("Too many requests");
         }
     }
@@ -128,13 +203,19 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         let mut backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
         match &data {
             Err("Too many requests") => {
-                let mins = (5u64 << backoff.1.min(3)).min(30);
-                *backoff = (
-                    Some(Instant::now() + std::time::Duration::from_secs(mins * 60)),
-                    backoff.1 + 1,
+                let strikes = backoff.get(&key).map_or(0, |(_, n)| *n);
+                let mins = (5u64 << strikes.min(3)).min(30);
+                backoff.insert(
+                    key,
+                    (
+                        Some(Instant::now() + std::time::Duration::from_secs(mins * 60)),
+                        strikes + 1,
+                    ),
                 );
             }
-            _ => *backoff = (None, 0),
+            _ => {
+                backoff.remove(&key);
+            }
         }
     }
     parse(
@@ -148,7 +229,8 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         s,
     )
 }
-static BACKOFF: OnceLock<Mutex<(Option<Instant>, u32)>> = OnceLock::new();
+type BackoffMap = HashMap<String, (Option<Instant>, u32)>;
+static BACKOFF: OnceLock<Mutex<BackoffMap>> = OnceLock::new();
 
 #[derive(Default)]
 struct Counts {

@@ -4,7 +4,7 @@ use crate::icon::{create_tray_icon, create_window_icon, fill_for, IconFrame};
 use crate::providers;
 use crate::report_text;
 use crate::shortcut;
-use crate::types::{ProviderId, ProviderStatus, UsageReport};
+use crate::types::{AccountKey, ProviderStatus, UsageReport};
 use crate::ui::anim::ease_out_cubic;
 use crate::ui::renderer::{
     D2dRenderer, HitZone, UiAction, UiState, ViewMode, HEADER_H, MAX_POPUP_HEIGHT_DIP,
@@ -357,7 +357,7 @@ impl AppState {
     fn peak_usage_percent(&self) -> Option<f64> {
         let mut peak: Option<f64> = None;
         for p in &self.report.providers {
-            if self.config.hidden_providers.contains(&p.id) {
+            if self.config.is_snapshot_hidden(p) {
                 continue;
             }
             if !matches!(
@@ -377,6 +377,7 @@ impl AppState {
         report_text::tooltip(
             &self.report,
             &self.config.hidden_providers,
+            &self.config.hidden_accounts,
             self.config.percent_display,
             self.is_refreshing,
         )
@@ -401,7 +402,12 @@ impl AppState {
     }
 
     fn copy_summary(&mut self) {
-        let text = report_text::summary(&self.report, &self.config.hidden_providers, Utc::now());
+        let text = report_text::summary(
+            &self.report,
+            &self.config.hidden_providers,
+            &self.config.hidden_accounts,
+            Utc::now(),
+        );
         if copy_text(self.hwnd, &text) {
             self.show_flash("Copied usage summary");
         } else {
@@ -409,13 +415,14 @@ impl AppState {
         }
     }
 
-    fn copy_provider(&mut self, pid: ProviderId) {
-        let Some(p) = self.report.providers.iter().find(|p| p.id == pid) else {
+    fn copy_provider(&mut self, akey: AccountKey) {
+        let Some(p) = self.report.providers.iter().find(|p| p.account_key() == akey) else {
             return;
         };
+        let label = p.alert_label();
         let text = report_text::provider_summary(p, Utc::now());
         if copy_text(self.hwnd, &text) {
-            self.show_flash(format!("Copied {}", pid.short_name()));
+            self.show_flash(format!("Copied {label}"));
         } else {
             self.show_flash("Could not copy to clipboard");
         }
@@ -465,7 +472,7 @@ impl AppState {
             .report
             .providers
             .iter()
-            .filter(|p| !self.config.hidden_providers.contains(&p.id))
+            .filter(|p| !self.config.is_snapshot_hidden(p))
             .flat_map(|p| p.bars.iter().filter_map(|b| b.resets_at))
             .filter(|r| *r > now)
             .min();
@@ -655,8 +662,12 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(report) = report {
-            let crossed =
-                report_text::crossings(&self.report, &report, &self.config.hidden_providers);
+            let crossed = report_text::crossings(
+                &self.report,
+                &report,
+                &self.config.hidden_providers,
+                &self.config.hidden_accounts,
+            );
             self.report = report;
             self.is_refreshing = false;
             self.alert(&crossed);
@@ -1043,7 +1054,7 @@ impl AppState {
             UiAction::Refresh => {
                 self.trigger_refresh();
             }
-            UiAction::ToggleAlwaysOnTop => {
+            UiAction::ToggleAlwaysOnTop | UiAction::SettingsAlwaysOnTop => {
                 self.config.always_on_top = !self.config.always_on_top;
                 self.config.save();
                 self.sync_window_styles(false);
@@ -1081,6 +1092,14 @@ impl AppState {
                     ViewMode::Settings => ViewMode::Dashboard,
                     _ => ViewMode::Settings,
                 };
+                self.scroll_y = 0.0;
+                self.intro_at = Instant::now();
+                self.position_and_resize(Place::Keep, false);
+                self.request_repaint();
+            }
+            UiAction::CloseSubView => {
+                self.filter_active = false;
+                self.view = ViewMode::Dashboard;
                 self.scroll_y = 0.0;
                 self.intro_at = Instant::now();
                 self.position_and_resize(Place::Keep, false);
@@ -1206,16 +1225,43 @@ impl AppState {
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
-            UiAction::ToggleCollapseCard(pid) => {
-                if !self.config.collapsed_providers.remove(&pid) {
-                    self.config.collapsed_providers.insert(pid);
+            UiAction::ToggleAccountVisibility(akey) => {
+                if let Some(snap) = self.report.providers.iter().find(|p| p.account_key() == akey) {
+                    let key = snap.key();
+                    let pid = snap.id;
+                    if self.config.hidden_providers.contains(&pid) {
+                        // Unhiding a specific account when the whole provider was hidden:
+                        // unhide provider and hide only the sibling accounts.
+                        self.config.hidden_providers.remove(&pid);
+                        for sibling in self.report.providers.iter().filter(|p| p.id == pid) {
+                            let sk = sibling.key();
+                            if sk != key {
+                                self.config.hidden_accounts.insert(sk);
+                            }
+                        }
+                        self.config.hidden_accounts.remove(&key);
+                    } else if !self.config.hidden_accounts.remove(&key) {
+                        self.config.hidden_accounts.insert(key);
+                    }
+                    self.config.save();
+                    self.add_or_update_tray(false);
+                    self.position_and_resize(Place::Keep, false);
+                    self.request_repaint();
                 }
-                self.config.save();
-                self.position_and_resize(Place::Keep, false);
-                self.request_repaint();
             }
-            UiAction::CopyProvider(pid) => {
-                self.copy_provider(pid);
+            UiAction::ToggleCollapseCard(akey) => {
+                if let Some(snap) = self.report.providers.iter().find(|p| p.account_key() == akey) {
+                    let key = snap.key();
+                    if !self.config.collapsed_providers.remove(&key) {
+                        self.config.collapsed_providers.insert(key);
+                    }
+                    self.config.save();
+                    self.position_and_resize(Place::Keep, false);
+                    self.request_repaint();
+                }
+            }
+            UiAction::CopyProvider(akey) => {
+                self.copy_provider(akey);
             }
             UiAction::ClearFilter => {
                 self.filter_active = false;
@@ -1223,8 +1269,14 @@ impl AppState {
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
-            UiAction::OpenUsagePage(pid) | UiAction::OpenConsoleLink(pid) => {
-                if let Some(url) = pid.usage_url() {
+            UiAction::OpenUsagePage(akey) | UiAction::OpenConsoleLink(akey) => {
+                if let Some(url) = self
+                    .report
+                    .providers
+                    .iter()
+                    .find(|p| p.account_key() == akey)
+                    .and_then(|p| p.id.usage_url())
+                {
                     open_url(self.hwnd, url);
                 }
             }
@@ -1384,7 +1436,8 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         let autostart_enabled = autostart::is_enabled();
         let shortcut_enabled = shortcut::is_installed();
         let report =
-            providers::cached_report(&config.hidden_providers).unwrap_or_else(UsageReport::empty);
+            providers::cached_report(&config.hidden_providers, &config.hidden_accounts)
+                .unwrap_or_else(UsageReport::empty);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let reduced_motion = query_reduced_motion(options.force_reduced_motion);
 

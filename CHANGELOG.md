@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+### Added
+
+- **Multi-Account Support:** Automatically detects and tracks multiple accounts from the same provider side-by-side (including multiple T3 Code Google Antigravity profiles, plus isolated Claude Code and Codex T3 Code profiles).
+- **T3 Code Profile Name Mapping:** Resolves hashed T3 Code profile folders (`~/.t3/userdata/providers/<driver>/<sha256>/`) back to your T3 Code `displayName` automatically and skips disabled instances.
+- **Per-Account Controls & Isolation:** Each account gets its own dashboard card, independent bar animations, independent collapse state, individual show/hide row in Settings → Providers, per-account copy button, isolated limit alerts, compact tray tooltip label, and separate last-good cache entry.
+
+### Fixed
+
+- Fixed duplicate `UiAction` focus traps in Settings view (`Always on Top` and `Done` footer button now have distinct actions from header controls).
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

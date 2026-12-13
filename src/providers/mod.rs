@@ -8,6 +8,7 @@ mod kiro;
 mod localdb;
 mod logs;
 mod sqlite;
+mod t3;
 mod vibe;
 
 use crate::types::*;
@@ -79,6 +80,8 @@ fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
 fn snapshot(id: ProviderId) -> ProviderSnapshot {
     ProviderSnapshot {
         id,
+        account_id: None,
+        account_label: None,
         name: id.display_name().into(),
         status: ProviderStatus::NotDetected,
         plan: None,
@@ -90,20 +93,30 @@ fn snapshot(id: ProviderId) -> ProviderSnapshot {
     }
 }
 
-fn probe(id: ProviderId, a: &Agent, home: &Path) -> (ProviderSnapshot, bool) {
-    let mut s = snapshot(id);
-    let result = match id {
-        ProviderId::Claude => claude::fetch(a, home, &mut s),
-        ProviderId::Codex => codex::fetch(a, home, &mut s),
-        ProviderId::Antigravity => antigravity::fetch(a, home, &mut s),
-        ProviderId::Copilot => copilot::fetch(a, home, &mut s),
-        ProviderId::GeminiCli => gemini::fetch(a, home, &mut s),
-        ProviderId::Kiro => kiro::fetch(a, home, &mut s),
-        ProviderId::Cline => cline::fetch(a, home, &mut s),
-        ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
-        ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),
-        ProviderId::Kilo => localdb::fetch(home, "kilo", &mut s),
-    };
+fn snapshot_account(
+    id: ProviderId,
+    account_id: String,
+    display_name: String,
+) -> ProviderSnapshot {
+    ProviderSnapshot {
+        id,
+        account_id: Some(account_id),
+        account_label: Some(display_name.clone()),
+        name: display_name,
+        status: ProviderStatus::NotDetected,
+        plan: None,
+        badge: None,
+        bars: vec![],
+        local_tokens: None,
+        note: None,
+        fetched_at: Utc::now(),
+    }
+}
+
+fn finish_probe(
+    mut s: ProviderSnapshot,
+    result: Result<()>,
+) -> (ProviderSnapshot, bool) {
     if let Err(msg) = result {
         s.status = ProviderStatus::Error;
         s.note = Some(msg.into());
@@ -115,6 +128,28 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> (ProviderSnapshot, bool) {
     let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let shown = with_last_good(s, &mut cache, Utc::now());
     (shown, fresh)
+}
+
+fn probe(id: ProviderId, a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+    match id {
+        ProviderId::Antigravity => antigravity::fetch_all(a, home),
+        ProviderId::Claude => claude::fetch_all(a, home),
+        ProviderId::Codex => codex::fetch_all(a, home),
+        _ => {
+            let mut s = snapshot(id);
+            let result = match id {
+                ProviderId::Copilot => copilot::fetch(a, home, &mut s),
+                ProviderId::GeminiCli => gemini::fetch(a, home, &mut s),
+                ProviderId::Kiro => kiro::fetch(a, home, &mut s),
+                ProviderId::Cline => cline::fetch(a, home, &mut s),
+                ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
+                ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),
+                ProviderId::Kilo => localdb::fetch(home, "kilo", &mut s),
+                ProviderId::Antigravity | ProviderId::Claude | ProviderId::Codex => unreachable!(),
+            };
+            vec![finish_probe(s, result)]
+        }
+    }
 }
 
 fn persist_last_good() {
@@ -133,7 +168,7 @@ fn cache_file() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("Hoversage").join("last_good.json"))
 }
 
-fn last_good() -> &'static Mutex<HashMap<ProviderId, ProviderSnapshot>> {
+fn last_good() -> &'static Mutex<HashMap<String, ProviderSnapshot>> {
     LAST_GOOD.get_or_init(|| {
         Mutex::new(
             cache_file()
@@ -146,16 +181,41 @@ fn last_good() -> &'static Mutex<HashMap<ProviderId, ProviderSnapshot>> {
 
 /// Last saved numbers, shown the moment Hoversage starts while the first sync runs.
 /// Anything older than a few minutes is marked Cached so it never passes as live.
-pub fn cached_report(skip: &HashSet<ProviderId>) -> Option<UsageReport> {
+pub fn cached_report(
+    skip: &HashSet<ProviderId>,
+    skip_accounts: &HashSet<String>,
+) -> Option<UsageReport> {
     let now = Utc::now();
     let cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
-    let providers: Vec<_> = ProviderId::all()
-        .iter()
-        .filter(|id| !skip.contains(id))
-        .filter_map(|id| cache.get(id))
-        .filter(|s| now - s.fetched_at < chrono::Duration::hours(CACHE_HOURS))
-        .map(|s| fresh_or_cached(s.clone(), now))
-        .collect();
+    let mut providers = Vec::new();
+    for &id in ProviderId::all() {
+        if skip.contains(&id) {
+            continue;
+        }
+        let mut group: Vec<&ProviderSnapshot> = cache
+            .values()
+            .filter(|s| {
+                s.id == id
+                    && !skip_accounts.contains(&s.key())
+                    && now - s.fetched_at < chrono::Duration::hours(CACHE_HOURS)
+            })
+            .collect();
+        // If multi-account entries exist for this provider, drop any stale legacy single-account entry.
+        if group.iter().any(|s| s.account_id.is_some()) {
+            group.retain(|s| s.account_id.is_some());
+        }
+        group.sort_by(|a, b| {
+            let a_primary = a.account_id.as_deref() == Some(id.as_str());
+            let b_primary = b.account_id.as_deref() == Some(id.as_str());
+            b_primary
+                .cmp(&a_primary)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.key().cmp(&b.key()))
+        });
+        for s in group {
+            providers.push(fresh_or_cached(s.clone(), now));
+        }
+    }
     let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
     Some(UsageReport {
         providers,
@@ -177,35 +237,38 @@ fn fresh_or_cached(mut s: ProviderSnapshot, now: DateTime<Utc>) -> ProviderSnaps
 }
 
 /// Entry by entry, so a provider this build does not know (another version wrote it)
-/// is skipped instead of discarding the whole cache.
-fn load_cache(v: &Value) -> HashMap<ProviderId, ProviderSnapshot> {
+/// is skipped instead of discarding the whole cache. Supports both legacy `ProviderId` keys
+/// and multi-account `"provider:account_id"` keys.
+fn load_cache(v: &Value) -> HashMap<String, ProviderSnapshot> {
     v.as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, s)| {
-            let id = serde_json::from_value(Value::String(k.clone())).ok()?;
             let snapshot: ProviderSnapshot = serde_json::from_value(s.clone()).ok()?;
-            (snapshot.id == id).then_some((id, snapshot))
+            let expected = snapshot.key();
+            (expected == *k || (snapshot.account_id.is_none() && snapshot.id.as_str() == *k))
+                .then_some((expected, snapshot))
         })
         .collect()
 }
 
-/// Last successful snapshot per provider, so a brief outage or rate limit shows
+/// Last successful snapshot per provider/account, so a brief outage or rate limit shows
 /// the previous numbers (marked Cached) instead of an empty error card.
-static LAST_GOOD: OnceLock<Mutex<HashMap<ProviderId, ProviderSnapshot>>> = OnceLock::new();
+static LAST_GOOD: OnceLock<Mutex<HashMap<String, ProviderSnapshot>>> = OnceLock::new();
 const CACHE_HOURS: i64 = 6;
 
 fn with_last_good(
     s: ProviderSnapshot,
-    cache: &mut HashMap<ProviderId, ProviderSnapshot>,
+    cache: &mut HashMap<String, ProviderSnapshot>,
     now: DateTime<Utc>,
 ) -> ProviderSnapshot {
+    let key = s.key();
     match s.status {
         ProviderStatus::Connected | ProviderStatus::RateLimited => {
-            cache.insert(s.id, s.clone());
+            cache.insert(key, s.clone());
             s
         }
-        ProviderStatus::Error => match cache.get(&s.id) {
+        ProviderStatus::Error => match cache.get(&key) {
             // An expired login means the app has not run since, so the last numbers still
             // hold, each until its own window resets.
             Some(old)
@@ -217,6 +280,9 @@ fn with_last_good(
                 } =>
             {
                 let mut old = old.clone();
+                old.name = s.name;
+                old.account_id = s.account_id;
+                old.account_label = s.account_label;
                 old.bars.retain(|b| b.resets_at.is_none_or(|r| r > now));
                 old.status = ProviderStatus::Stale;
                 old.note = Some(format!(
@@ -228,7 +294,7 @@ fn with_last_good(
             }
             _ if s.note.as_deref() == Some(EXPIRED) => ProviderSnapshot {
                 status: ProviderStatus::NotDetected,
-                note: Some(format!("Open {} once to sync", s.id.short_name())),
+                note: Some(format!("Open {} once to sync", s.alert_label())),
                 ..s
             },
             _ => s,
@@ -253,19 +319,19 @@ pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
                         let home = &home;
                         move || {
                             home.as_ref()
-                                .map_or_else(|| (snapshot(id), false), |p| probe(id, a, p))
+                                .map_or_else(|| vec![(snapshot(id), false)], |p| probe(id, a, p))
                         }
                     }),
                 )
             })
             .collect();
         jobs.into_iter()
-            .map(|(id, j)| {
+            .flat_map(|(id, j)| {
                 j.join().unwrap_or_else(|_| {
                     let mut s = snapshot(id);
                     s.status = ProviderStatus::Error;
                     s.note = Some("Provider check failed".into());
-                    (s, false)
+                    vec![(s, false)]
                 })
             })
             .collect()
@@ -309,7 +375,7 @@ mod tests {
         let mut good = snapshot(id);
         good.status = ProviderStatus::Connected;
         good.bars.push(bar("5h Session", 42.0, None));
-        let on_disk = serde_json::to_vec(&HashMap::from([(id, good)])).unwrap();
+        let on_disk = serde_json::to_vec(&HashMap::from([(good.key(), good)])).unwrap();
         let mut reloaded = load_cache(&serde_json::from_slice(&on_disk).unwrap());
         let limited = ureq::Response::new(429, "Too Many Requests", "").unwrap();
         let reasons = [
@@ -346,15 +412,26 @@ mod tests {
         assert_eq!(old.note.as_deref(), Some("Last synced 30m ago"));
     }
     #[test]
-    fn cache_skips_unknown_providers() {
+    fn cache_skips_unknown_providers_and_supports_multi_account_keys() {
         let mut good = snapshot(ProviderId::Kiro);
         good.status = ProviderStatus::Connected;
-        let mut v = serde_json::to_value(HashMap::from([(ProviderId::Kiro, good)])).unwrap();
+        let mut acct = snapshot_account(
+            ProviderId::Antigravity,
+            "antigravity_alt".into(),
+            "Antigravity Alt".into(),
+        );
+        acct.status = ProviderStatus::Connected;
+        let mut v = serde_json::to_value(HashMap::from([
+            (good.key(), good),
+            (acct.key(), acct),
+        ]))
+        .unwrap();
         v["future_tool"] = serde_json::json!({"id": "future_tool"});
         v["cline"] = v["kiro"].clone();
         let cache = load_cache(&v);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.contains_key(&ProviderId::Kiro));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("kiro"));
+        assert!(cache.contains_key("antigravity:antigravity_alt"));
     }
     #[test]
     fn expired_sign_in_keeps_data_until_a_reset() {
@@ -408,7 +485,7 @@ mod tests {
             ProviderId::GeminiCli,
             ProviderId::Cline,
         ] {
-            assert_eq!(probe(id, &a, &dir).0.status, ProviderStatus::NotDetected);
+            assert_eq!(probe(id, &a, &dir)[0].0.status, ProviderStatus::NotDetected);
         }
     }
 
@@ -418,7 +495,7 @@ mod tests {
         let mut good = snapshot(ProviderId::Kiro);
         good.status = ProviderStatus::Connected;
         good.bars.push(bar("Credits", 80., Some(now)));
-        let mut cache = HashMap::from([(good.id, good)]);
+        let mut cache = HashMap::from([(good.key(), good)]);
         let mut expired = snapshot(ProviderId::Kiro);
         expired.status = ProviderStatus::Error;
         expired.note = Some(EXPIRED.into());

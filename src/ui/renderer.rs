@@ -1,7 +1,7 @@
 use crate::config::{AccentColor, AppConfig, PercentDisplay, SortOrder, ThemeMode};
 use crate::report_text;
 use crate::types::{
-    format_percent, format_reset_at, format_reset_countdown, format_tokens, ProviderId,
+    format_percent, format_reset_at, format_reset_countdown, format_tokens, AccountKey, ProviderId,
     ProviderSnapshot, ProviderStatus, UsageReport,
 };
 use crate::ui::anim::{ease_out_cubic, mix, reveal, settle, with_alpha, AnimState, HoverKey};
@@ -65,10 +65,12 @@ pub enum ViewMode {
 pub enum UiAction {
     Refresh,
     ToggleAlwaysOnTop,
+    SettingsAlwaysOnTop,
     ToggleTheme,
     CycleTheme,
     CycleAccent,
     ToggleSettings,
+    CloseSubView,
     ToggleShortcuts,
     MinimizeWindow,
     ClosePopup,
@@ -84,10 +86,11 @@ pub enum UiAction {
     CycleOpacity,
     ToggleGlobalHotkey,
     ToggleProviderVisibility(ProviderId),
-    OpenUsagePage(ProviderId),
-    OpenConsoleLink(ProviderId),
-    ToggleCollapseCard(ProviderId),
-    CopyProvider(ProviderId),
+    ToggleAccountVisibility(AccountKey),
+    OpenUsagePage(AccountKey),
+    OpenConsoleLink(AccountKey),
+    ToggleCollapseCard(AccountKey),
+    CopyProvider(AccountKey),
     ClearFilter,
 }
 
@@ -278,8 +281,57 @@ impl Drop for OffscreenSurface {
     }
 }
 
-fn settings_body_height_dip() -> f32 {
-    let providers_count = ProviderId::all().len() as f32;
+struct ProviderSettingRow {
+    label: String,
+    shown: bool,
+    live: bool,
+    action: UiAction,
+}
+
+/// Build Settings -> PROVIDERS rows: one row per account when a provider has multiple accounts
+/// (e.g. Antigravity Personal, Antigravity Work), else one row for the provider itself.
+fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<ProviderSettingRow> {
+    let mut rows = Vec::with_capacity(ProviderId::all().len() + 4);
+    for &pid in ProviderId::all() {
+        let matches: Vec<&ProviderSnapshot> =
+            report.providers.iter().filter(|p| p.id == pid).collect();
+        if matches.len() > 1 {
+            let provider_hidden = config.hidden_providers.contains(&pid);
+            for snap in matches {
+                let key = snap.key();
+                let shown = !provider_hidden && !config.hidden_accounts.contains(&key);
+                let live = matches!(
+                    snap.status,
+                    ProviderStatus::Connected | ProviderStatus::RateLimited
+                );
+                rows.push(ProviderSettingRow {
+                    label: snap.name.clone(),
+                    shown,
+                    live,
+                    action: UiAction::ToggleAccountVisibility(snap.account_key()),
+                });
+            }
+        } else {
+            let shown = !config.hidden_providers.contains(&pid);
+            let live = matches.first().is_some_and(|p| {
+                matches!(
+                    p.status,
+                    ProviderStatus::Connected | ProviderStatus::RateLimited
+                )
+            });
+            rows.push(ProviderSettingRow {
+                label: pid.display_name().to_string(),
+                shown,
+                live,
+                action: UiAction::ToggleProviderVisibility(pid),
+            });
+        }
+    }
+    rows
+}
+
+fn settings_body_height_dip(report: &UsageReport, config: &AppConfig) -> f32 {
+    let providers_count = provider_setting_rows(report, config).len() as f32;
     12.0 + (22.0 + WINDOW_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
         + (22.0 + DISPLAY_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
         + (22.0 + providers_count * SETTINGS_ROW_H + 16.0)
@@ -527,12 +579,13 @@ impl D2dRenderer {
         let mut list: Vec<&'a ProviderSnapshot> = report
             .providers
             .iter()
-            .filter(|p| !config.hidden_providers.contains(&p.id))
+            .filter(|p| !config.is_snapshot_hidden(p))
             .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
             .filter(|p| {
                 q.is_empty()
                     || p.name.to_ascii_lowercase().contains(&q)
                     || p.id.short_name().to_ascii_lowercase().contains(&q)
+                    || p.id.display_name().to_ascii_lowercase().contains(&q)
             })
             .collect();
 
@@ -597,7 +650,7 @@ impl D2dRenderer {
             return custom.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP);
         }
         let body_h = match view {
-            ViewMode::Settings => settings_body_height_dip(),
+            ViewMode::Settings => settings_body_height_dip(report, config),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => {
                 let visible = Self::visible_providers(report, config, filter_query);
@@ -632,7 +685,7 @@ impl D2dRenderer {
         };
         let show_filter = state.filter_active || !state.filter_query.is_empty();
         let expected_height = match state.view {
-            ViewMode::Settings => settings_body_height_dip(),
+            ViewMode::Settings => settings_body_height_dip(state.report, state.config),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => Self::dashboard_height_dip(&visible, state.config, show_filter),
         };
@@ -937,7 +990,9 @@ impl D2dRenderer {
         draw_text(rt, "Hoversage", &self.fmt_brand, title_rect, &b.text_pri);
 
         // Live status pill
-        let connected = state.report.live_count(&state.config.hidden_providers);
+        let connected = state
+            .report
+            .live_count(&state.config.hidden_providers, &state.config.hidden_accounts);
         let pill_text = if state.is_refreshing {
             "Syncing".to_string()
         } else if connected > 0 {
@@ -1253,7 +1308,8 @@ impl D2dRenderer {
             if idx > 0 {
                 y += gap;
             }
-            let collapsed = state.config.collapsed_providers.contains(&provider.id);
+            let akey = provider.account_key();
+            let collapsed = state.config.is_snapshot_collapsed(provider);
             let ch = card_height(provider, state.config);
             let shown = reveal(state.intro_t, idx, state.reduced_motion);
             if shown < 1.0 {
@@ -1274,7 +1330,7 @@ impl D2dRenderer {
             };
             let card_hovered = is_hovered(body_hover, card_rect);
             let hv = self.anim.borrow_mut().hover(
-                HoverKey::Card(provider.id),
+                HoverKey::Card(akey),
                 card_hovered,
                 state.reduced_motion,
             );
@@ -1310,7 +1366,7 @@ impl D2dRenderer {
             );
             hit_zones.push(HitZone {
                 rect: chev_r,
-                action: UiAction::ToggleCollapseCard(provider.id),
+                action: UiAction::ToggleCollapseCard(akey),
             });
 
             // Small status dot
@@ -1406,7 +1462,7 @@ impl D2dRenderer {
                 provider.status,
                 ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
             );
-            if copyable && (card_hovered || state.focused_action == Some(UiAction::CopyProvider(provider.id))) {
+            if copyable && (card_hovered || state.focused_action == Some(UiAction::CopyProvider(akey))) {
                 let copy_r = D2D_RECT_F {
                     left: left_limit - 20.0,
                     top: hdr_top + 1.0,
@@ -1432,7 +1488,7 @@ impl D2dRenderer {
                 );
                 hit_zones.push(HitZone {
                     rect: copy_r,
-                    action: UiAction::CopyProvider(provider.id),
+                    action: UiAction::CopyProvider(akey),
                 });
                 left_limit -= 24.0;
             }
@@ -1454,7 +1510,7 @@ impl D2dRenderer {
             if linked {
                 hit_zones.push(HitZone {
                     rect: name_rect,
-                    action: UiAction::OpenUsagePage(provider.id),
+                    action: UiAction::OpenUsagePage(akey),
                 });
             }
             draw_text(
@@ -1527,7 +1583,7 @@ impl D2dRenderer {
                         PercentDisplay::Remaining => bar.remaining_percent(),
                     };
                     let fill_frac = self.anim.borrow_mut().bar(
-                        provider.id,
+                        akey,
                         &bar.label,
                         (target_pct / 100.0).clamp(0.0, 1.0) as f32,
                         state.reduced_motion,
@@ -1684,7 +1740,7 @@ impl D2dRenderer {
                                 right: (foot_r.left + width + 6.0).min(foot_r.right),
                                 ..foot_r
                             },
-                            action: UiAction::OpenConsoleLink(ProviderId::MistralVibe),
+                            action: UiAction::OpenConsoleLink(akey),
                         });
                         &b.accent_text
                     } else {
@@ -1733,7 +1789,7 @@ impl D2dRenderer {
                 "Always on Top",
                 on_off(state.config.always_on_top),
                 state.config.always_on_top,
-                UiAction::ToggleAlwaysOnTop,
+                UiAction::SettingsAlwaysOnTop,
             ),
             (
                 "Auto-hide on Click Away",
@@ -1873,8 +1929,8 @@ impl D2dRenderer {
             &b.text_muted,
         );
         let box_y = sec_y + 22.0;
-        let all_ids = ProviderId::all();
-        let pbox_h = all_ids.len() as f32 * SETTINGS_ROW_H;
+        let provider_rows = provider_setting_rows(state.report, state.config);
+        let pbox_h = provider_rows.len() as f32 * SETTINGS_ROW_H;
         let pbox_rect = D2D_RECT_F {
             left: PAD_X,
             top: box_y,
@@ -1889,7 +1945,7 @@ impl D2dRenderer {
         rt.FillRoundedRectangle(&prr, &b.card);
         rt.DrawRoundedRectangle(&prr, &b.border, 1.0, None);
 
-        for (i, pid) in all_ids.iter().enumerate() {
+        for (i, prow) in provider_rows.iter().enumerate() {
             let ry = box_y + i as f32 * SETTINGS_ROW_H;
             if i > 0 {
                 rt.DrawLine(
@@ -1913,7 +1969,7 @@ impl D2dRenderer {
                 bottom: ry + SETTINGS_ROW_H - 1.0,
             };
             let hv = self.anim.borrow_mut().hover(
-                HoverKey::Action(UiAction::ToggleProviderVisibility(*pid)),
+                HoverKey::Action(prow.action),
                 is_hovered(body_hover, row_rect),
                 state.reduced_motion,
             );
@@ -1928,14 +1984,6 @@ impl D2dRenderer {
                     hbg,
                 );
             }
-            let shown = !state.config.hidden_providers.contains(pid);
-            let live = state.report.providers.iter().any(|p| {
-                p.id == *pid
-                    && matches!(
-                        p.status,
-                        ProviderStatus::Connected | ProviderStatus::RateLimited
-                    )
-            });
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
@@ -1945,9 +1993,9 @@ impl D2dRenderer {
                     radiusX: 2.8,
                     radiusY: 2.8,
                 },
-                if !shown {
+                if !prow.shown {
                     &b.track
-                } else if live {
+                } else if prow.live {
                     &b.accent
                 } else {
                     &b.text_muted
@@ -1955,7 +2003,7 @@ impl D2dRenderer {
             );
             draw_text(
                 rt,
-                pid.display_name(),
+                &prow.label,
                 &self.fmt_label,
                 D2D_RECT_F {
                     left: PAD_X + 27.0,
@@ -1963,7 +2011,11 @@ impl D2dRenderer {
                     right: w - PAD_X - 84.0,
                     bottom: ry + SETTINGS_ROW_H,
                 },
-                if shown { &b.text_pri } else { &b.text_muted },
+                if prow.shown {
+                    &b.text_pri
+                } else {
+                    &b.text_muted
+                },
             );
             let pill_r = D2D_RECT_F {
                 left: w - PAD_X - 66.0,
@@ -1977,14 +2029,14 @@ impl D2dRenderer {
                     radiusX: 6.0,
                     radiusY: 6.0,
                 },
-                if shown { &b.accent_bg } else { &b.pill_bg },
+                if prow.shown { &b.accent_bg } else { &b.pill_bg },
             );
             draw_text(
                 rt,
-                if shown { "Shown" } else { "Hidden" },
+                if prow.shown { "Shown" } else { "Hidden" },
                 &self.fmt_pill,
                 pill_r,
-                if shown {
+                if prow.shown {
                     &b.accent_text
                 } else {
                     &b.text_muted
@@ -1992,7 +2044,7 @@ impl D2dRenderer {
             );
             hit_zones.push(HitZone {
                 rect: row_rect,
-                action: UiAction::ToggleProviderVisibility(*pid),
+                action: prow.action,
             });
         }
 
@@ -2259,7 +2311,7 @@ impl D2dRenderer {
                         .report
                         .providers
                         .iter()
-                        .filter(|p| !state.config.hidden_providers.contains(&p.id))
+                        .filter(|p| !state.config.is_snapshot_hidden(p))
                         .filter_map(|p| p.local_tokens.as_ref().map(|t| t.today_tokens))
                         .fold(0, u64::saturating_add);
                     if total_today > 0 {
@@ -2313,11 +2365,11 @@ impl D2dRenderer {
 
         match state.view {
             ViewMode::Settings => {
-                push_pill("Done", UiAction::ToggleSettings, false);
+                push_pill("Done", UiAction::CloseSubView, false);
                 push_pill("Keys ?", UiAction::ToggleShortcuts, false);
             }
             ViewMode::Shortcuts => {
-                push_pill("Done", UiAction::ToggleShortcuts, false);
+                push_pill("Done", UiAction::CloseSubView, false);
             }
             ViewMode::Dashboard => {
                 let pct_label = match state.config.percent_display {
@@ -2464,7 +2516,7 @@ fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<String>; 2]
 }
 
 fn card_height(p: &ProviderSnapshot, config: &AppConfig) -> f32 {
-    if config.collapsed_providers.contains(&p.id) {
+    if config.is_snapshot_collapsed(p) {
         return 38.0;
     }
     let compact = config.compact_mode;
@@ -2531,7 +2583,10 @@ mod tests {
         let mut a = AnimState::default();
         let t0 = Instant::now();
         a.begin(t0);
-        assert_eq!(a.bar(ProviderId::Claude, "5h Session", 0.75, true), 0.75);
+        assert_eq!(
+            a.bar(AccountKey::from_key("claude"), "5h Session", 0.75, true),
+            0.75
+        );
         assert_eq!(
             a.hover(HoverKey::Action(UiAction::TogglePercentDisplay), true, true),
             1.0
@@ -2540,18 +2595,84 @@ mod tests {
         assert_eq!(reveal(0.0, 7, true), 1.0);
         assert!(reveal(0.55, 7, false) < 1.0);
         assert_eq!(reveal(0.70, 7, false), 1.0);
-        let expected_h =
-            (HEADER_H + settings_body_height_dip() + FOOTER_H).min(MAX_POPUP_HEIGHT_DIP);
+        let empty = UsageReport::empty();
+        let cfg = AppConfig::default();
+        let expected_h = (HEADER_H + settings_body_height_dip(&empty, &cfg) + FOOTER_H)
+            .min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
-            D2dRenderer::desired_height_dip(
-                &UsageReport::empty(),
-                &AppConfig::default(),
-                ViewMode::Settings,
-                false,
-                ""
-            ),
+            D2dRenderer::desired_height_dip(&empty, &cfg, ViewMode::Settings, false, ""),
             expected_h
         );
+    }
+
+    #[test]
+    fn multi_account_provider_renders_distinct_cards_and_settings_rows() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 600) }.unwrap();
+        let now = Utc::now();
+        let mk = |aid: &str, name: &str, pct: f64| ProviderSnapshot {
+            id: ProviderId::Antigravity,
+            account_id: Some(aid.into()),
+            account_label: Some(name.into()),
+            name: name.into(),
+            status: ProviderStatus::Connected,
+            plan: Some("AI Pro".into()),
+            badge: None,
+            bars: vec![crate::types::UsageBar {
+                label: "Gemini · 5h".into(),
+                used_percent: pct,
+                resets_at: None,
+                detail: None,
+            }],
+            local_tokens: None,
+            note: None,
+            fetched_at: now,
+        };
+        let report = UsageReport {
+            providers: vec![
+                mk("antigravity", "Antigravity Personal", 15.0),
+                mk("antigravity_work", "Antigravity Work", 5.0),
+            ],
+            updated_at: now,
+        };
+        let config = AppConfig::default();
+        assert_eq!(report.live_count(&config.hidden_providers, &config.hidden_accounts), 2);
+        // Settings expands by 1 extra row for the 2nd account, and all hit_zones stay unique.
+        let rows = provider_setting_rows(&report, &config);
+        assert_eq!(rows.len(), ProviderId::all().len() + 1);
+
+        for view in [ViewMode::Dashboard, ViewMode::Settings] {
+            let state = UiState {
+                report: &report,
+                config: &config,
+                view,
+                is_refreshing: false,
+                autostart_enabled: false,
+                shortcut_enabled: false,
+                scroll_y: 0.0,
+                hover_point: None,
+                focused_action: None,
+                filter_active: false,
+                filter_query: "",
+                open_t: 1.0,
+                intro_t: 1.0,
+                time: 0.0,
+                reduced_motion: true,
+                flash: None,
+            };
+            let outcome = renderer
+                .render(surface.mem_dc, 416, 600, 96.0, &state)
+                .unwrap();
+            let unique: std::collections::HashSet<_> =
+                outcome.hit_zones.iter().map(|z| z.action).collect();
+            assert_eq!(unique.len(), outcome.hit_zones.len());
+            if view == ViewMode::Settings {
+                assert!(
+                    (outcome.content_height - settings_body_height_dip(&report, &config)).abs()
+                        < 0.01
+                );
+            }
+        }
     }
 
     #[test]
@@ -2581,7 +2702,9 @@ mod tests {
         let outcome = renderer
             .render(surface.mem_dc, 416, 600, 96.0, &state)
             .unwrap();
-        assert!((outcome.content_height - settings_body_height_dip()).abs() < 0.01);
+        assert!(
+            (outcome.content_height - settings_body_height_dip(&report, &config)).abs() < 0.01
+        );
     }
 
     #[test]
@@ -2589,6 +2712,8 @@ mod tests {
         let now = Utc::now();
         let mk = |id: ProviderId, pct: f64, reset_mins: i64| ProviderSnapshot {
             id,
+            account_id: None,
+            account_label: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
             plan: None,
@@ -2666,6 +2791,8 @@ mod tests {
         ] {
             report.providers.push(ProviderSnapshot {
                 id,
+                account_id: None,
+                account_label: None,
                 name: id.display_name().into(),
                 status,
                 plan: None,
@@ -2677,8 +2804,11 @@ mod tests {
             });
         }
         let empty = UsageReport::empty();
-        assert_eq!(report.live_count(&Default::default()), 1);
-        assert_eq!(report.live_count(&[ProviderId::MistralVibe].into()), 0);
+        assert_eq!(report.live_count(&Default::default(), &Default::default()), 1);
+        assert_eq!(
+            report.live_count(&[ProviderId::MistralVibe].into(), &Default::default()),
+            0
+        );
         for (theme, label) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
             let config = AppConfig {
                 theme,
@@ -2713,10 +2843,10 @@ mod tests {
                     outcome.hit_zones.iter().map(|z| z.action).collect();
                 assert_eq!(unique.len(), outcome.hit_zones.len());
                 assert_eq!(
-                    outcome
-                        .hit_zones
-                        .iter()
-                        .any(|z| z.action == UiAction::OpenConsoleLink(ProviderId::MistralVibe)),
+                    outcome.hit_zones.iter().any(|z| z.action
+                        == UiAction::OpenConsoleLink(AccountKey::from_key(
+                            ProviderId::MistralVibe.as_str()
+                        ))),
                     state_name == "provider-states"
                 );
                 if let Some(dir) = &capture_dir {

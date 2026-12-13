@@ -1,5 +1,5 @@
 //! Per-frame UI animation state: bar tweening, hover fades, staggered reveal, color math.
-use crate::types::ProviderId;
+use crate::types::AccountKey;
 use crate::ui::renderer::UiAction;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -51,7 +51,7 @@ pub fn settle(tweened: f64, target: f64) -> f64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverKey {
     Action(UiAction),
-    Card(ProviderId),
+    Card(AccountKey),
 }
 
 struct BarAnim {
@@ -60,10 +60,10 @@ struct BarAnim {
     start: Instant,
 }
 
-/// Per-frame animation memory: tweened bar fills (keyed by provider + bar label) and hover fades.
+/// Per-frame animation memory: tweened bar fills (keyed by account + bar label) and hover fades.
 #[derive(Default)]
 pub struct AnimState {
-    bars: HashMap<(ProviderId, String), BarAnim>,
+    bars: HashMap<(AccountKey, String), BarAnim>,
     hover: HashMap<HoverKey, f32>,
     last: Option<Instant>,
     now: Option<Instant>,
@@ -105,13 +105,13 @@ impl AnimState {
     /// Tweened bar fill in [0, 1]; starts from 0 the first time a bar is seen.
     pub fn bar(
         &mut self,
-        provider: ProviderId,
+        account: AccountKey,
         label: &str,
         target: f32,
         reduced_motion: bool,
     ) -> f32 {
         let now = self.now.unwrap_or_else(Instant::now);
-        let key = (provider, label.to_owned());
+        let key = (account, label.to_owned());
         if reduced_motion {
             self.bars.insert(
                 key,
@@ -161,17 +161,18 @@ mod tests {
         let mut a = AnimState::default();
         let t0 = Instant::now();
         a.begin(t0);
-        assert_eq!(a.bar(ProviderId::Claude, "5h Session", 0.6, false), 0.0);
+        let key = AccountKey::from_key("claude");
+        assert_eq!(a.bar(key, "5h Session", 0.6, false), 0.0);
         assert!(a.busy);
         a.begin(t0 + std::time::Duration::from_millis(400));
-        let mid = a.bar(ProviderId::Claude, "5h Session", 0.6, false);
+        let mid = a.bar(key, "5h Session", 0.6, false);
         assert!(mid > 0.0 && mid < 0.6);
         a.begin(t0 + std::time::Duration::from_secs(1));
-        assert_eq!(a.bar(ProviderId::Claude, "5h Session", 0.6, false), 0.6);
+        assert_eq!(a.bar(key, "5h Session", 0.6, false), 0.6);
         assert!(!a.busy);
         // Retarget starts from the current value, not from zero
         a.begin(t0 + std::time::Duration::from_millis(1100));
-        assert_eq!(a.bar(ProviderId::Claude, "5h Session", 0.2, false), 0.6);
+        assert_eq!(a.bar(key, "5h Session", 0.2, false), 0.6);
     }
 
     #[test]

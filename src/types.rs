@@ -18,6 +18,21 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderId::Claude => "claude",
+            ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "antigravity",
+            ProviderId::Copilot => "copilot",
+            ProviderId::GeminiCli => "gemini_cli",
+            ProviderId::Kiro => "kiro",
+            ProviderId::Cline => "cline",
+            ProviderId::MistralVibe => "mistral_vibe",
+            ProviderId::OpenCode => "opencode",
+            ProviderId::Kilo => "kilo",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             ProviderId::Claude => "Claude Code",
@@ -111,9 +126,30 @@ pub struct TokenSummary {
     pub today_sessions: u32,
 }
 
+/// Compact stable hash of `ProviderSnapshot::key()` for `Copy` UI actions & animation keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccountKey(pub u64);
+
+impl AccountKey {
+    pub fn from_key(key: &str) -> Self {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in key.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Self(h)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSnapshot {
     pub id: ProviderId,
+    /// Stable per-account identifier when multiple accounts exist for the same provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Optional short label for tooltips/alerts when multiple accounts exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     pub name: String,
     pub status: ProviderStatus,
     /// Plan badge text, e.g. "Pro", "Edu", "AI Pro", "Free".
@@ -127,6 +163,45 @@ pub struct ProviderSnapshot {
     /// Short status note or error summary (never contains secrets/tokens).
     pub note: Option<String>,
     pub fetched_at: DateTime<Utc>,
+}
+
+impl ProviderSnapshot {
+    /// Unique stable key across single- and multi-account providers (e.g. `"claude"` or
+    /// `"antigravity:antigravity_work"`).
+    pub fn key(&self) -> String {
+        match &self.account_id {
+            Some(aid) if !aid.is_empty() => format!("{}:{aid}", self.id.as_str()),
+            _ => self.id.as_str().to_string(),
+        }
+    }
+
+    pub fn account_key(&self) -> AccountKey {
+        AccountKey::from_key(&self.key())
+    }
+
+    /// Label used in alerts and summaries (keeps account distinction clear).
+    pub fn alert_label(&self) -> String {
+        self.account_label
+            .clone()
+            .unwrap_or_else(|| self.id.short_name().to_string())
+    }
+
+    /// Compact label for the 127-character Windows tray tooltip.
+    pub fn tooltip_label(&self) -> String {
+        match &self.account_label {
+            Some(lbl) => {
+                if let Some(rest) = lbl
+                    .strip_prefix("Antigravity ")
+                    .or_else(|| lbl.strip_prefix("antigravity "))
+                {
+                    format!("AG {}", rest.trim())
+                } else {
+                    lbl.clone()
+                }
+            }
+            None => self.id.short_name().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,11 +218,16 @@ impl UsageReport {
         }
     }
 
-    pub fn live_count(&self, hidden: &std::collections::HashSet<ProviderId>) -> usize {
+    pub fn live_count(
+        &self,
+        hidden: &std::collections::HashSet<ProviderId>,
+        hidden_accounts: &std::collections::HashSet<String>,
+    ) -> usize {
         self.providers
             .iter()
             .filter(|p| {
                 !hidden.contains(&p.id)
+                    && !hidden_accounts.contains(&p.key())
                     && matches!(
                         p.status,
                         ProviderStatus::Connected | ProviderStatus::RateLimited

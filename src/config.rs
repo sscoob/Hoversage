@@ -149,9 +149,12 @@ pub struct AppConfig {
     /// Register Ctrl+Alt+H to toggle Hoversage from anywhere.
     #[serde(default = "yes")]
     pub global_hotkey: bool,
-    /// Providers collapsed to a single summary row on the dashboard.
-    #[serde(default, deserialize_with = "deserialize_provider_set")]
-    pub collapsed_providers: HashSet<ProviderId>,
+    /// Per-account hide list (keyed by `ProviderSnapshot::key()`) for multi-account providers.
+    #[serde(default)]
+    pub hidden_accounts: HashSet<String>,
+    /// Cards collapsed to a single summary row on the dashboard (keyed by `ProviderSnapshot::key()`).
+    #[serde(default)]
+    pub collapsed_providers: HashSet<String>,
     /// Optional user-resized window height in DIPs (double-click header to reset).
     #[serde(default)]
     pub custom_height_dip: Option<f32>,
@@ -179,6 +182,7 @@ impl Default for AppConfig {
             accent: AccentColor::Sage,
             window_opacity: 100,
             global_hotkey: true,
+            hidden_accounts: HashSet::new(),
             collapsed_providers: HashSet::new(),
             custom_height_dip: None,
         }
@@ -306,6 +310,13 @@ impl AppConfig {
 
     pub fn opacity_label(&self) -> String {
         format!("{}%", normalize_opacity(self.window_opacity))
+    }
+    pub fn is_snapshot_hidden(&self, p: &crate::types::ProviderSnapshot) -> bool {
+        self.hidden_providers.contains(&p.id) || self.hidden_accounts.contains(&p.key())
+    }
+
+    pub fn is_snapshot_collapsed(&self, p: &crate::types::ProviderSnapshot) -> bool {
+        self.collapsed_providers.contains(&p.key())
     }
 }
 
