@@ -11,7 +11,7 @@ use std::{
 };
 use std::{os::windows::process::CommandExt, process::Command};
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Eq, Hash, Clone)]
 struct Config {
     client_id: String,
     client_secret: String,
@@ -25,7 +25,7 @@ struct Cached {
 }
 /// Google ended this client's personal sign-in (Gemini CLI moved users to Antigravity).
 pub(super) const UNSUPPORTED: &str = "Google no longer supports this sign-in";
-static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<Config, Cached>>> = OnceLock::new();
 fn read_oauth_config(path: &Path) -> Option<Config> {
     serde_json::from_value::<Config>(read(path)?).ok().filter(|c| {
         !c.client_id.is_empty() && !c.refresh_token.is_empty() && !c.client_secret.is_empty()
@@ -57,13 +57,13 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     ) {
         return Err("Unrecognized Google token endpoint");
     }
-    let mut cache = CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let cache_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Utc::now().timestamp();
-    if let Some(hit) = cache.as_ref().filter(|entry| entry.valid(&c, now)) {
-        return Ok(hit.access.clone());
+    {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&c).filter(|entry| entry.valid(&c, now)) {
+            return Ok(hit.access.clone());
+        }
     }
     let data = response(a.post(&c.token_uri).send_form(&[
         ("client_id", &c.client_id),
@@ -73,11 +73,15 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     ]))?;
     let token = string(&data["access_token"]).ok_or(INVALID)?.to_owned();
     if let Some(ttl) = data["expires_in"].as_i64().filter(|n| *n > 60) {
-        *cache = Some(Cached {
-            config: c,
-            access: token.clone(),
-            expires: now.saturating_add(ttl),
-        });
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            c.clone(),
+            Cached {
+                config: c,
+                access: token.clone(),
+                expires: now.saturating_add(ttl),
+            },
+        );
     }
     Ok(token)
 }
@@ -109,10 +113,20 @@ fn last_bars_map() -> &'static Mutex<HashMap<String, Vec<UsageBar>>> {
     })
 }
 
+fn prune_last_bars(map: &mut HashMap<String, Vec<UsageBar>>) {
+    let prefix = format!("{}:", ProviderId::Antigravity.as_str());
+    let has_scoped = map.keys().any(|k| k.starts_with(&prefix));
+    if has_scoped {
+        map.remove(ProviderId::Antigravity.as_str());
+    }
+    map.retain(|_, bars| !bars.is_empty());
+}
+
 fn persist_last_bars() {
     let Some(f) = last_bars_file() else { return };
     let serialized = {
-        let map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
+        prune_last_bars(&mut map);
         serde_json::to_vec(&*map).ok()
     };
     if let Some(json) = serialized {
@@ -140,7 +154,11 @@ fn has_profile_auth(profile_dir: &Path) -> bool {
 
 /// Fetch all Antigravity accounts: every signed-in T3 Code profile in parallel, or the
 /// standalone desktop/CLI account when no T3 Code profiles exist.
-pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+pub(super) fn fetch_all(
+    a: &Agent,
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+) -> Vec<(ProviderSnapshot, bool)> {
     let profiles: Vec<_> = t3::discover_profiles(home, "antigravity", &["antigravity"], "antigravity")
         .into_iter()
         .filter(|p| has_profile_auth(&p.dir))
@@ -148,6 +166,9 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
 
     if profiles.is_empty() {
         let mut s = snapshot(ProviderId::Antigravity);
+        if skip_accounts.contains(&s.key()) {
+            return vec![(s, false)];
+        }
         let result = fetch_standalone(a, home, &mut s);
         let (final_res, changed) = merge_last_bars(&mut s, result);
         if changed {
@@ -171,7 +192,11 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
                     }
                 });
                 let mut s = snapshot_account(ProviderId::Antigravity, profile.id.clone(), label);
+                let skipped = skip_accounts.contains(&s.key());
                 scope.spawn(move || {
+                    if skipped {
+                        return (s, false, false);
+                    }
                     let result = fetch_t3_profile(a, home, &profile, &mut s);
                     let (final_res, changed) = merge_last_bars(&mut s, result);
                     let (shown, fresh) = finish_probe(s, final_res);
@@ -471,6 +496,12 @@ fn kill_on_close(child: &std::process::Child) -> Option<windows::Win32::Foundati
 
 static RETRY_AT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn clear_backoff() {
+    if let Some(lock) = RETRY_AT.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 fn retry_blocked(key: &str) -> bool {
     RETRY_AT
@@ -1060,5 +1091,18 @@ mod tests {
         let mut other = config();
         other.client_id.push('2');
         assert!(!hit.valid(&other, 0));
+
+        // prune_last_bars drops superseded bare "antigravity" when scoped keys exist
+        let mut map = HashMap::from([
+            ("antigravity".to_string(), vec![bar("Gemini · 5h", 20.0, None)]),
+            (
+                "antigravity:work".to_string(),
+                vec![bar("Gemini · 5h", 40.0, None)],
+            ),
+            ("antigravity:empty".to_string(), vec![]),
+        ]);
+        prune_last_bars(&mut map);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("antigravity:work"));
     }
 }

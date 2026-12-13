@@ -21,10 +21,22 @@ fn main() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let report = providers::fetch_all(&config::AppConfig::load().hidden_providers);
+        let cfg = config::AppConfig::load();
+        let mut report = providers::fetch_all(&cfg.hidden_providers, &cfg.hidden_accounts);
+        report.providers.retain(|p| !cfg.is_snapshot_hidden(p));
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
-            Err(e) => eprintln!("Failed to serialize usage report: {e}"),
+            Err(e) => {
+                eprintln!("Failed to serialize usage report: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--quit") {
+        if !tray::request_quit() {
+            std::process::exit(1);
         }
         return;
     }
@@ -52,7 +64,13 @@ fn main() {
                     "Start Menu / Windows Search shortcut removed."
                 }
             ),
-            Err(e) => eprintln!("Shortcut error: {e}"),
+            Err(e) => {
+                eprintln!("Shortcut error: {e}");
+                unsafe {
+                    CoUninitialize();
+                }
+                std::process::exit(1);
+            }
         }
         unsafe {
             CoUninitialize();
@@ -78,5 +96,6 @@ fn main() {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
         eprintln!("Hoversage failed to start: {err}");
+        std::process::exit(1);
     }
 }

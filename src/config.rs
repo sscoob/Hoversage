@@ -236,6 +236,10 @@ impl AppConfig {
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
         cfg.window_opacity = normalize_opacity(cfg.window_opacity);
+        cfg.custom_height_dip = cfg
+            .custom_height_dip
+            .filter(|h| h.is_finite())
+            .map(|h| h.clamp(240.0, 720.0));
         cfg
     }
 

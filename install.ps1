@@ -30,16 +30,34 @@ if (-not (Test-Path $ReleaseExe)) {
     throw "Release binary not found at $ReleaseExe"
 }
 
-# Stop any running Hoversage instances so the installed executable can be replaced cleanly.
+# Ask any running Hoversage instance to quit cleanly (removes tray icon without leaving a ghost).
 $running = Get-Process -Name "hoversage" -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host "Stopping running Hoversage instance(s)..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    Start-Process -FilePath $ReleaseExe -ArgumentList "--quit" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    $stillRunning = Get-Process -Name "hoversage" -ErrorAction SilentlyContinue
+    if ($stillRunning) {
+        $stillRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+        $stillRunning | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 250
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Copy-Item -Path $ReleaseExe -Destination $InstallExe -Force
+$copied = $false
+for ($attempt = 1; $attempt -le 5; $attempt++) {
+    try {
+        Copy-Item -Path $ReleaseExe -Destination $InstallExe -Force
+        $copied = $true
+        break
+    } catch {
+        if ($attempt -eq 5) { throw }
+        Start-Sleep -Milliseconds (200 * $attempt)
+    }
+}
+if (-not $copied) {
+    throw "Failed to copy $ReleaseExe to $InstallExe"
+}
 
 # Register the Start Menu shortcut so Windows Search finds Hoversage immediately.
 Start-Process -FilePath $InstallExe -ArgumentList "--install-shortcut" -Wait -NoNewWindow

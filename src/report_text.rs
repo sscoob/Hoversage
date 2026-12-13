@@ -81,7 +81,7 @@ pub fn tooltip(
         }
         lines.push(line);
         let tip = lines.join("\n");
-        if tip.chars().count() <= 127 {
+        if tip.encode_utf16().count() <= 127 {
             return tip;
         }
     }

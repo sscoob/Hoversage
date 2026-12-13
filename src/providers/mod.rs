@@ -72,7 +72,11 @@ fn date(v: &Value) -> Option<DateTime<Utc>> {
 fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
     UsageBar {
         label: label.into(),
-        used_percent: used.clamp(0., 100.),
+        used_percent: if used.is_finite() {
+            used.clamp(0., 100.)
+        } else {
+            0.
+        },
         resets_at,
         detail: None,
     }
@@ -130,13 +134,28 @@ fn finish_probe(
     (shown, fresh)
 }
 
-fn probe(id: ProviderId, a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+/// Clear transient CLI/process retry backoffs on explicit user manual refresh.
+/// Preserves remote API 429 rate-limit backoffs (e.g. Claude) so manual refresh stays polite.
+pub fn clear_transient_backoffs() {
+    antigravity::clear_backoff();
+    kiro::clear_backoff();
+}
+
+fn probe(
+    id: ProviderId,
+    a: &Agent,
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+) -> Vec<(ProviderSnapshot, bool)> {
     match id {
-        ProviderId::Antigravity => antigravity::fetch_all(a, home),
-        ProviderId::Claude => claude::fetch_all(a, home),
-        ProviderId::Codex => codex::fetch_all(a, home),
+        ProviderId::Antigravity => antigravity::fetch_all(a, home, skip_accounts),
+        ProviderId::Claude => claude::fetch_all(a, home, skip_accounts),
+        ProviderId::Codex => codex::fetch_all(a, home, skip_accounts),
         _ => {
             let mut s = snapshot(id);
+            if skip_accounts.contains(&s.key()) {
+                return vec![(s, false)];
+            }
             let result = match id {
                 ProviderId::Copilot => copilot::fetch(a, home, &mut s),
                 ProviderId::GeminiCli => gemini::fetch(a, home, &mut s),
@@ -152,10 +171,22 @@ fn probe(id: ProviderId, a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)
     }
 }
 
+fn prune_last_good(cache: &mut HashMap<String, ProviderSnapshot>, now: DateTime<Utc>) {
+    let max_age = chrono::Duration::days(7);
+    cache.retain(|_, s| now - s.fetched_at < max_age);
+    let multi_providers: HashSet<ProviderId> = cache
+        .values()
+        .filter(|s| s.account_id.is_some())
+        .map(|s| s.id)
+        .collect();
+    cache.retain(|_, s| s.account_id.is_some() || !multi_providers.contains(&s.id));
+}
+
 fn persist_last_good() {
     let Some(f) = cache_file() else { return };
     let serialized = {
-        let cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+        prune_last_good(&mut cache, Utc::now());
         serde_json::to_vec(&*cache).ok()
     };
     if let Some(json) = serialized {
@@ -213,7 +244,12 @@ pub fn cached_report(
                 .then_with(|| a.key().cmp(&b.key()))
         });
         for s in group {
-            providers.push(fresh_or_cached(s.clone(), now));
+            let had_bars = !s.bars.is_empty();
+            let shown = fresh_or_cached(s.clone(), now);
+            if had_bars && shown.bars.is_empty() && shown.badge.is_none() {
+                continue;
+            }
+            providers.push(shown);
         }
     }
     let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
@@ -277,6 +313,9 @@ fn with_last_good(
                         || (old.bars.is_empty() && old.badge.is_some())
                 } else {
                     now - old.fetched_at < chrono::Duration::hours(CACHE_HOURS)
+                        && (old.bars.is_empty()
+                            || old.bars.iter().any(|b| b.resets_at.is_none_or(|r| r > now))
+                            || old.badge.is_some())
                 } =>
             {
                 let mut old = old.clone();
@@ -303,8 +342,8 @@ fn with_last_good(
     }
 }
 
-/// Check every provider except `skip` (hidden in Settings: never read or contacted).
-pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
+/// Check every provider except `skip` and `skip_accounts` (hidden in Settings: never read or contacted).
+pub fn fetch_all(skip: &HashSet<ProviderId>, skip_accounts: &HashSet<String>) -> UsageReport {
     let a = agent();
     let home = dirs::home_dir();
     let results: Vec<(ProviderSnapshot, bool)> = std::thread::scope(|scope| {
@@ -318,8 +357,10 @@ pub fn fetch_all(skip: &HashSet<ProviderId>) -> UsageReport {
                         let a = &a;
                         let home = &home;
                         move || {
-                            home.as_ref()
-                                .map_or_else(|| vec![(snapshot(id), false)], |p| probe(id, a, p))
+                            home.as_ref().map_or_else(
+                                || vec![(snapshot(id), false)],
+                                |p| probe(id, a, p, skip_accounts),
+                            )
                         }
                     }),
                 )
@@ -478,6 +519,7 @@ mod tests {
         let a = agent();
         let dir = std::env::temp_dir().join(format!("hoversage-absent-{}", std::process::id()));
         assert!(!dir.exists());
+        let no_accts = HashSet::new();
         for id in [
             ProviderId::Claude,
             ProviderId::Codex,
@@ -485,7 +527,10 @@ mod tests {
             ProviderId::GeminiCli,
             ProviderId::Cline,
         ] {
-            assert_eq!(probe(id, &a, &dir)[0].0.status, ProviderStatus::NotDetected);
+            assert_eq!(
+                probe(id, &a, &dir, &no_accts)[0].0.status,
+                ProviderStatus::NotDetected
+            );
         }
     }
 
@@ -502,5 +547,48 @@ mod tests {
         let result = with_last_good(expired, &mut cache, now);
         assert_eq!(result.status, ProviderStatus::NotDetected);
         assert!(result.bars.is_empty());
+    }
+
+    #[test]
+    fn bar_clamps_nan_and_prune_removes_superseded_and_old_cache_entries() {
+        assert_eq!(bar("x", f64::NAN, None).used_percent, 0.0);
+        assert_eq!(bar("x", 150.0, None).used_percent, 100.0);
+
+        let now = Utc::now();
+        let mut legacy = snapshot(ProviderId::Antigravity);
+        legacy.status = ProviderStatus::Connected;
+        legacy.fetched_at = now;
+        let mut scoped = snapshot_account(
+            ProviderId::Antigravity,
+            "antigravity_a".into(),
+            "Antigravity A".into(),
+        );
+        scoped.status = ProviderStatus::Connected;
+        scoped.fetched_at = now;
+        let mut ancient = snapshot(ProviderId::Kiro);
+        ancient.status = ProviderStatus::Connected;
+        ancient.fetched_at = now - chrono::Duration::days(10);
+
+        let mut cache = HashMap::from([
+            (legacy.key(), legacy),
+            (scoped.key(), scoped),
+            (ancient.key(), ancient),
+        ]);
+        prune_last_good(&mut cache, now);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("antigravity:antigravity_a"));
+
+        // Non-expired error must not fall back to a Stale card whose bars have all already reset.
+        let mut reset_good = snapshot(ProviderId::Claude);
+        reset_good.status = ProviderStatus::Connected;
+        reset_good.fetched_at = now - chrono::Duration::minutes(30);
+        reset_good
+            .bars
+            .push(bar("5h", 80.0, Some(now - chrono::Duration::minutes(1))));
+        let mut c2 = HashMap::from([(reset_good.key(), reset_good)]);
+        let mut err_snap = snapshot(ProviderId::Claude);
+        err_snap.status = ProviderStatus::Error;
+        err_snap.note = Some("Usage service unavailable".into());
+        assert_eq!(with_last_good(err_snap, &mut c2, now).status, ProviderStatus::Error);
     }
 }

@@ -63,7 +63,7 @@ fn scan_codex_logs(root: &Path, today: NaiveDate) -> (TokenSummary, Option<(Date
                 },
             );
         }
-        cache.retain(|path, _| active_paths.contains(path));
+        cache.retain(|path, _| !path.starts_with(root) || active_paths.contains(path));
     }
 
     let mut summary = TokenSummary::default();
@@ -96,7 +96,11 @@ fn codex_auth_dir(profile_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+pub(super) fn fetch_all(
+    a: &Agent,
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+) -> Vec<(ProviderSnapshot, bool)> {
     let t3_profiles: Vec<(t3::T3Profile, PathBuf)> =
         t3::discover_profiles(home, "codex", &["codex"], "codex")
             .into_iter()
@@ -110,24 +114,46 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
     let default_tok = read(&default_dir.join("auth.json"))
         .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned));
 
-    let extra: Vec<_> = t3_profiles
-        .into_iter()
-        .filter(|(_, cdir)| {
-            let tok = read(&cdir.join("auth.json"))
-                .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned));
-            tok.is_some() && tok != default_tok
-        })
-        .collect();
+    let mut default_label: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    if let Some(tok) = &default_tok {
+        seen_tokens.insert(tok.clone());
+    }
+    let mut extra: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
+    for (p, cdir) in t3_profiles {
+        let Some(tok) = read(&cdir.join("auth.json"))
+            .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned))
+        else {
+            continue;
+        };
+        if default_tok.as_deref() == Some(tok.as_str()) {
+            if default_label.is_none() {
+                default_label = p.display_name;
+            }
+            continue;
+        }
+        if seen_tokens.insert(tok) {
+            extra.push((p, cdir));
+        }
+    }
 
     if extra.is_empty() {
         let mut s = snapshot(ProviderId::Codex);
+        if skip_accounts.contains(&s.key()) {
+            return vec![(s, false)];
+        }
         let res = fetch_dir(a, &default_dir, &mut s);
         return vec![finish_probe(s, res)];
     }
 
     let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
     if default_tok.is_some() {
-        targets.push((snapshot(ProviderId::Codex), default_dir));
+        let mut s = snapshot(ProviderId::Codex);
+        if let Some(lbl) = default_label {
+            s.account_label = Some(lbl.clone());
+            s.name = lbl;
+        }
+        targets.push((s, default_dir));
     }
     for (idx, (p, cdir)) in extra.into_iter().enumerate() {
         let label = p
@@ -140,7 +166,11 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
         let jobs: Vec<_> = targets
             .into_iter()
             .map(|(mut s, dir)| {
+                let skipped = skip_accounts.contains(&s.key());
                 scope.spawn(move || {
+                    if skipped {
+                        return (s, false);
+                    }
                     let res = fetch_dir(a, &dir, &mut s);
                     finish_probe(s, res)
                 })

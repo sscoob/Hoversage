@@ -22,12 +22,17 @@ fn fresh(t: &Value, now: DateTime<Utc>) -> bool {
     date(&t["expires_at"]).is_some_and(|e| e - now > chrono::Duration::seconds(60))
 }
 
+/// At most every 30 minutes, so a dead login does not spawn kiro-cli each poll.
+static LAST_REFRESH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub(super) fn clear_backoff() {
+    *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Let kiro-cli refresh its own expired login (it owns and rewrites the token).
 fn refresh(dir: &Path) {
-    // At most every 30 minutes, so a dead login does not spawn kiro-cli each poll.
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60)) {
             return;
         }
@@ -208,6 +213,9 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     // Monthly plan credits first, then trial/bonus pools.
     s.bars
         .sort_by_key(|b| matches!(b.label.as_str(), "Trial" | "Bonus"));
+    if s.bars.is_empty() {
+        s.note = Some("No active credit pools".into());
+    }
     s.status = if s.bars.iter().any(|b| b.used_percent >= 100.)
         && v["overageConfiguration"]["overageStatus"] != "ENABLED"
     {

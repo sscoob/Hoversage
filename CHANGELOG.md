@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-13
+
+### Fixed
+
+- **Eliminated ~9% continuous idle CPU burn while staying open on screen:** Connected provider dot halos now render as a static soft glow once settled (pulsing only while refreshing or briefly on open), `AnimState::bar` no longer spins 60 FPS for zero-delta bars, and the filter caret blinks at 2 FPS (`500ms`) instead of 25 FPS (`40ms`) — dropping settled desktop idle CPU to `0%`.
+- **Fixed `/` filter shortcut typing a literal `/` into the filter box:** Suppressed the queued `WM_CHAR('/')` immediately following `WM_KEYDOWN('/')` when activating the live filter.
+- **Fixed unclickable filter input bar & added `Ctrl+Backspace` clear:** Clicking the filter box now re-activates typing (`UiAction::FocusFilter`), and `Ctrl+Backspace` clears the active query.
+- **Fixed multi-account Claude Code & Codex JSONL log cache cross-eviction:** Scoped cache retention per account root directory so parallel multi-account polls no longer wipe each other's parsed file cache.
+- **Fixed hidden individual accounts still polling in background & showing in `--json`:** `providers::fetch_all` now honors `hidden_accounts` (skipping subprocess/API work while keeping Settings rows toggleable and triggering a fetch when unhidden), and `--json` filters out hidden accounts.
+- **Fixed OAuth token renewal mutexes held across blocking network I/O:** Dropped `antigravity::CACHE` and `gemini::RENEWED` locks before HTTP POSTs and keyed Antigravity's OAuth cache per account config.
+- **Fixed manual Refresh unable to retry after transient `agy` / `kiro-cli` backoff:** Explicit Refresh (`R` / `F5` / Refresh button / tray middle-click) now clears transient process backoffs while keeping remote 429 rate-limit backoffs intact.
+- **Fixed multi-account Claude & Codex token deduplication and primary display names:** Deduplicated identical T3 tokens and preserved the matching T3 profile `displayName` when multiple accounts exist.
+- **Fixed Win32 window & view edge cases:** Guarded `sync_window_styles` against re-entrant `WM_ACTIVATE(WA_INACTIVE)` when toggling Auto-hide, restored size and opacity when un-minimizing from taskbar/tray, unified view switches (`set_view`) to always reset scroll/focus/filter (including tray menu Settings and `Esc`), tracked `WM_ENTERSIZEMOVE` height so dragging never accidentally locks `custom_height_dip`, handled `WM_CANCELMODE`, and nudged scroll on `Tab` focus near viewport edges.
+- **Fixed cache hygiene & edge cases:** Pruned superseded legacy single-account keys and >7-day entries from `last_good.json` and `antigravity_last.json`, prevented empty all-reset `Stale` fallback cards, guarded `NaN` usage percentages and `custom_height_dip`, trimmed `GITHUB_TOKEN`/`GH_TOKEN`, handled empty Kiro credit lists, checked UTF-16 length for Windows tray tooltips, added `--quit` for clean tray-icon removal in `install.ps1` with copy retries, and returned non-zero exit codes on CLI failures.
+
 ## [0.7.1] - 2026-12-13
 
 ### Fixed

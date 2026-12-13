@@ -59,13 +59,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT,
-    WM_POWERBROADCAST, WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NULL, WM_PAINT, WM_POWERBROADCAST, WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 
 const CLASS_NAME: PCWSTR = w!("HoversageFlyoutWindow");
@@ -184,9 +185,12 @@ struct AppState {
     pressed_action: Option<UiAction>,
     focused_action: Option<UiAction>,
     filter_active: bool,
+    suppress_next_filter_char: bool,
     filter_query: String,
     hit_zones: Vec<HitZone>,
     tracking_mouse: bool,
+    syncing_style: bool,
+    sizing_start_h: Option<i32>,
     tray_icon: Option<HICON>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
@@ -209,8 +213,6 @@ struct AppState {
     /// Footer confirmation and when it was set.
     flash: Option<(String, Instant)>,
     cursors: CachedCursors,
-    /// Used on WM_EXITSIZEMOVE to distinguish height resize from pure drag.
-    last_auto_height_px: i32,
 }
 
 impl AppState {
@@ -262,6 +264,7 @@ impl AppState {
                 next_ex |= WS_EX_APPWINDOW.0;
             }
             if next_ex != cur_ex {
+                self.syncing_style = true;
                 if was_visible && re_show_if_visible {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -279,6 +282,7 @@ impl AppState {
                     let _ = ShowWindow(self.hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(self.hwnd);
                 }
+                self.syncing_style = false;
             }
             let z = if self.config.always_on_top {
                 HWND_TOPMOST
@@ -623,7 +627,10 @@ impl AppState {
         }
     }
 
-    fn trigger_refresh(&mut self) {
+    fn trigger_refresh(&mut self, manual: bool) {
+        if manual {
+            providers::clear_transient_backoffs();
+        }
         if self.is_refreshing {
             self.refresh_queued = true;
             return;
@@ -631,9 +638,10 @@ impl AppState {
         let shared = Arc::clone(&self.shared_result);
         let hwnd_raw = self.hwnd.0 as isize;
         let hidden = self.config.hidden_providers.clone();
+        let hidden_accounts = self.config.hidden_accounts.clone();
 
         let worker = std::thread::Builder::new().spawn(move || {
-            let report = providers::fetch_all(&hidden);
+            let report = providers::fetch_all(&hidden, &hidden_accounts);
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
             unsafe {
                 let _ = PostMessageW(
@@ -679,7 +687,7 @@ impl AppState {
             }
             if self.refresh_queued {
                 self.refresh_queued = false;
-                self.trigger_refresh();
+                self.trigger_refresh(false);
             }
         }
     }
@@ -743,7 +751,6 @@ impl AppState {
                 (14.0 * scale).round() as i32
             };
             let (phys_w, phys_h) = fit_popup(work, desired_w, desired_h, margin);
-            self.last_auto_height_px = phys_h;
 
             let (x, y) = match (place, anchor) {
                 (Place::Snap(SnapPreset::BottomRight), _) => (
@@ -793,7 +800,7 @@ impl AppState {
         let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
 
         if (Utc::now() - self.report.updated_at).num_seconds() > 60 {
-            self.trigger_refresh();
+            self.trigger_refresh(false);
         }
 
         if already_visible && !minimized {
@@ -809,6 +816,8 @@ impl AppState {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(self.hwnd);
             }
+            self.position_and_resize(Place::Keep, false);
+            self.apply_opacity();
             self.request_repaint();
             return;
         }
@@ -846,6 +855,7 @@ impl AppState {
         self.pressed_action = None;
         self.focused_action = None;
         self.filter_active = false;
+        self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
         self.set_anim_interval(0);
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~4 MB)
@@ -1039,6 +1049,30 @@ impl AppState {
             (None, true) => count - 1,
         };
         self.focused_action = Some(self.hit_zones[index].action);
+        // Nudge scroll when Tab lands on a partially clipped row at the top/bottom of the body.
+        let r = self.hit_zones[index].rect;
+        let body_top = HEADER_H + 1.0;
+        let body_bottom = body_top + self.viewport_height - 2.0;
+        if r.top >= body_top - 0.5 && r.bottom <= body_bottom + 0.5 {
+            if r.top < body_top + 6.0 && self.scroll_y > 0.0 {
+                self.scroll_by(-34.0);
+            } else if r.bottom > body_bottom - 6.0
+                && self.scroll_y < (self.content_height - self.viewport_height).max(0.0)
+            {
+                self.scroll_by(34.0);
+            }
+        }
+        self.request_repaint();
+    }
+
+    fn set_view(&mut self, view: ViewMode) {
+        self.filter_active = false;
+        self.suppress_next_filter_char = false;
+        self.focused_action = None;
+        self.view = view;
+        self.scroll_y = 0.0;
+        self.intro_at = Instant::now();
+        self.position_and_resize(Place::Keep, false);
         self.request_repaint();
     }
 
@@ -1052,7 +1086,7 @@ impl AppState {
     fn handle_action(&mut self, action: UiAction) {
         match action {
             UiAction::Refresh => {
-                self.trigger_refresh();
+                self.trigger_refresh(true);
             }
             UiAction::ToggleAlwaysOnTop | UiAction::SettingsAlwaysOnTop => {
                 self.config.always_on_top = !self.config.always_on_top;
@@ -1087,34 +1121,21 @@ impl AppState {
                 self.show_flash(format!("Accent: {}", self.config.accent.label()));
             }
             UiAction::ToggleSettings => {
-                self.filter_active = false;
-                self.view = match self.view {
+                let next = match self.view {
                     ViewMode::Settings => ViewMode::Dashboard,
                     _ => ViewMode::Settings,
                 };
-                self.scroll_y = 0.0;
-                self.intro_at = Instant::now();
-                self.position_and_resize(Place::Keep, false);
-                self.request_repaint();
+                self.set_view(next);
             }
             UiAction::CloseSubView => {
-                self.filter_active = false;
-                self.view = ViewMode::Dashboard;
-                self.scroll_y = 0.0;
-                self.intro_at = Instant::now();
-                self.position_and_resize(Place::Keep, false);
-                self.request_repaint();
+                self.set_view(ViewMode::Dashboard);
             }
             UiAction::ToggleShortcuts => {
-                self.filter_active = false;
-                self.view = match self.view {
+                let next = match self.view {
                     ViewMode::Shortcuts => ViewMode::Dashboard,
                     _ => ViewMode::Shortcuts,
                 };
-                self.scroll_y = 0.0;
-                self.intro_at = Instant::now();
-                self.position_and_resize(Place::Keep, false);
-                self.request_repaint();
+                self.set_view(next);
             }
             UiAction::MinimizeWindow => {
                 self.minimize_window();
@@ -1219,7 +1240,7 @@ impl AppState {
                 }
                 self.config.save();
                 if needs_fetch {
-                    self.trigger_refresh();
+                    self.trigger_refresh(false);
                 }
                 self.add_or_update_tray(false);
                 self.position_and_resize(Place::Keep, false);
@@ -1229,6 +1250,8 @@ impl AppState {
                 if let Some(snap) = self.report.providers.iter().find(|p| p.account_key() == akey) {
                     let key = snap.key();
                     let pid = snap.id;
+                    let was_not_detected = snap.status == ProviderStatus::NotDetected;
+                    let mut unhid = false;
                     if self.config.hidden_providers.contains(&pid) {
                         // Unhiding a specific account when the whole provider was hidden:
                         // unhide provider and hide only the sibling accounts.
@@ -1240,10 +1263,16 @@ impl AppState {
                             }
                         }
                         self.config.hidden_accounts.remove(&key);
-                    } else if !self.config.hidden_accounts.remove(&key) {
+                        unhid = true;
+                    } else if self.config.hidden_accounts.remove(&key) {
+                        unhid = true;
+                    } else {
                         self.config.hidden_accounts.insert(key);
                     }
                     self.config.save();
+                    if unhid && was_not_detected {
+                        self.trigger_refresh(false);
+                    }
                     self.add_or_update_tray(false);
                     self.position_and_resize(Place::Keep, false);
                     self.request_repaint();
@@ -1263,8 +1292,14 @@ impl AppState {
             UiAction::CopyProvider(akey) => {
                 self.copy_provider(akey);
             }
+            UiAction::FocusFilter => {
+                self.filter_active = true;
+                self.suppress_next_filter_char = false;
+                self.request_repaint();
+            }
             UiAction::ClearFilter => {
                 self.filter_active = false;
+                self.suppress_next_filter_char = false;
                 self.filter_query.clear();
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
@@ -1324,6 +1359,8 @@ impl AppState {
                     16
                 } else if outcome.ambient {
                     40
+                } else if outcome.caret_blink {
+                    500
                 } else {
                     0
                 };
@@ -1341,6 +1378,34 @@ impl AppState {
             self.paint_to_dc(hdc);
             let _ = EndPaint(self.hwnd, &ps);
         }
+    }
+}
+
+/// Gracefully ask any running Hoversage instance to quit (removing its tray icon cleanly).
+/// Returns true if a running instance was found and exited (or none was running).
+pub fn request_quit() -> bool {
+    unsafe {
+        let replace_msg = RegisterWindowMessageW(REPLACE_MSG_NAME);
+        let Some(existing) = FindWindowW(CLASS_NAME, None)
+            .ok()
+            .filter(|h| !h.0.is_null())
+        else {
+            return true;
+        };
+        if replace_msg != 0 {
+            let _ = PostMessageW(existing, replace_msg, WPARAM(0), LPARAM(0));
+        }
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if FindWindowW(CLASS_NAME, None)
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .is_none()
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1475,9 +1540,12 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             pressed_action: None,
             focused_action: None,
             filter_active: false,
+            suppress_next_filter_char: false,
             filter_query: String::new(),
             hit_zones: Vec::new(),
             tracking_mouse: false,
+            syncing_style: false,
+            sizing_start_h: None,
             tray_icon: None,
             win_icon_big: None,
             win_icon_small: None,
@@ -1497,7 +1565,6 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             icon_timer_on: false,
             flash: None,
             cursors,
-            last_auto_height_px: 300,
         });
 
         let state_ptr = &mut *state as *mut AppState;
@@ -1527,7 +1594,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         app.sync_hotkey(false);
         app.reset_refresh_timer();
         SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
-        app.trigger_refresh();
+        app.trigger_refresh(false);
 
         if options.open_on_start {
             app.show_popup(false);
@@ -1645,7 +1712,7 @@ unsafe extern "system" fn wnd_proc(
             match event {
                 WM_LBUTTONUP => state.toggle_popup(true),
                 WM_RBUTTONUP => state.show_context_menu(),
-                WM_MBUTTONUP => state.trigger_refresh(),
+                WM_MBUTTONUP => state.trigger_refresh(true),
                 WM_MOUSEMOVE
                     if state
                         .icon_hover_at
@@ -1670,7 +1737,7 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 {
                 TIMER_REFRESH_ID => {
                     state.finish_refresh();
-                    state.trigger_refresh();
+                    state.trigger_refresh(false);
                 }
                 TIMER_ANIM_ID => {
                     if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
@@ -1683,7 +1750,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_SOON_ID => {
                     let _ = KillTimer(hwnd, TIMER_SOON_ID);
                     state.finish_refresh();
-                    state.trigger_refresh();
+                    state.trigger_refresh(false);
                 }
                 TIMER_FLASH_ID => {
                     let _ = KillTimer(hwnd, TIMER_FLASH_ID);
@@ -1707,7 +1774,7 @@ unsafe extern "system" fn wnd_proc(
                         state.show_popup(false);
                     }
                 }
-                MENU_REFRESH => state.trigger_refresh(),
+                MENU_REFRESH => state.trigger_refresh(true),
                 MENU_PIN => state.handle_action(UiAction::ToggleAlwaysOnTop),
                 MENU_COMPACT => state.handle_action(UiAction::ToggleCompactMode),
                 MENU_AUTOSTART => state.handle_action(UiAction::ToggleAutostart),
@@ -1728,12 +1795,10 @@ unsafe extern "system" fn wnd_proc(
                     state.snap_window(SnapPreset::Center, "Snapped to center");
                 }
                 MENU_SETTINGS => {
-                    if state.view != ViewMode::Settings {
-                        state.view = ViewMode::Settings;
-                    }
                     state.show_popup(false);
-                    state.position_and_resize(Place::Keep, false);
-                    state.request_repaint();
+                    if state.view != ViewMode::Settings {
+                        state.set_view(ViewMode::Settings);
+                    }
                 }
                 MENU_QUIT => {
                     let _ = DestroyWindow(hwnd);
@@ -1743,6 +1808,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
+            if state.syncing_style {
+                return LRESULT(0);
+            }
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
                 state.last_deactivated_at = Some(Instant::now());
@@ -1774,6 +1842,12 @@ unsafe extern "system" fn wnd_proc(
             if state.filter_active && state.view == ViewMode::Dashboard {
                 let code = wparam.0 as u32;
                 if let Some(ch) = char::from_u32(code) {
+                    if state.suppress_next_filter_char {
+                        state.suppress_next_filter_char = false;
+                        if ch == '/' {
+                            return LRESULT(0);
+                        }
+                    }
                     if !ch.is_control() && state.filter_query.chars().count() < 32 {
                         state.filter_query.push(ch);
                         state.scroll_y = 0.0;
@@ -1783,6 +1857,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            state.suppress_next_filter_char = false;
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN => {
@@ -1808,7 +1883,15 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     k if k == VK_BACK.0 => {
-                        if state.filter_query.pop().is_some() {
+                        let changed = if ctrl {
+                            let had = !state.filter_query.is_empty();
+                            state.filter_query.clear();
+                            had
+                        } else {
+                            state.filter_query.pop().is_some()
+                        };
+                        if changed {
+                            state.scroll_y = 0.0;
                             state.position_and_resize(Place::Keep, false);
                             state.request_repaint();
                         }
@@ -1823,11 +1906,7 @@ unsafe extern "system" fn wnd_proc(
                     state.handle_action(UiAction::ClearFilter);
                 }
                 k if k == VK_ESCAPE.0 && state.view != ViewMode::Dashboard => {
-                    state.view = ViewMode::Dashboard;
-                    state.scroll_y = 0.0;
-                    state.intro_at = Instant::now();
-                    state.position_and_resize(Place::Keep, false);
-                    state.request_repaint();
+                    state.set_view(ViewMode::Dashboard);
                 }
                 k if k == VK_ESCAPE.0 => state.hide_popup(),
                 k if k == u16::from(b'C') && ctrl && first => state.copy_summary(),
@@ -1836,6 +1915,7 @@ unsafe extern "system" fn wnd_proc(
                     && first =>
                 {
                     state.filter_active = true;
+                    state.suppress_next_filter_char = k == VK_OEM_2.0 && !ctrl;
                     state.position_and_resize(Place::Keep, false);
                     state.request_repaint();
                 }
@@ -2016,16 +2096,26 @@ unsafe extern "system" fn wnd_proc(
             }
             hit
         }
+        WM_CANCELMODE => {
+            state.pressed_action = None;
+            state.request_repaint();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ENTERSIZEMOVE => {
+            let mut r = RECT::default();
+            state.sizing_start_h = GetWindowRect(hwnd, &mut r).ok().map(|()| r.bottom - r.top);
+            LRESULT(0)
+        }
         WM_EXITSIZEMOVE => {
+            let start_h = state.sizing_start_h.take();
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 state.config.popup_pos = Some((r.left, r.bottom));
                 let phys_h = r.bottom - r.top;
-                if (phys_h - state.last_auto_height_px).abs() > 4 {
+                if start_h.is_some_and(|h0| (phys_h - h0).abs() > 2) {
                     let h_dip = (phys_h as f32) * 96.0 / state.dpi();
                     state.config.custom_height_dip =
                         Some(h_dip.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP));
-                    state.last_auto_height_px = phys_h;
                 }
                 state.config.save();
             }
@@ -2069,7 +2159,6 @@ unsafe extern "system" fn wnd_proc(
                     (desired_h_dip * scale).round() as i32,
                     0,
                 );
-                state.last_auto_height_px = phys_h;
                 let z = if state.config.always_on_top {
                     HWND_TOPMOST
                 } else {

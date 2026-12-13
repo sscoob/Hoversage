@@ -62,7 +62,7 @@ fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
                 },
             );
         }
-        cache.retain(|path, _| active_paths.contains(path));
+        cache.retain(|path, _| !path.starts_with(root) || active_paths.contains(path));
     }
 
     let mut summary = TokenSummary::default();
@@ -89,7 +89,11 @@ fn claude_creds_dir(profile_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)> {
+pub(super) fn fetch_all(
+    a: &Agent,
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+) -> Vec<(ProviderSnapshot, bool)> {
     let mut t3_profiles: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
     for dir_name in ["claudeAgent", "claude"] {
         for p in t3::discover_profiles(home, dir_name, &["claudeAgent", "claude"], "claudeAgent") {
@@ -105,25 +109,46 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
     let default_tok = read(&default_dir.join(".credentials.json"))
         .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned));
 
-    // Only keep T3 profiles whose token differs from ~/.claude (avoid duplicate cards).
-    let extra: Vec<_> = t3_profiles
-        .into_iter()
-        .filter(|(_, cdir)| {
-            let tok = read(&cdir.join(".credentials.json"))
-                .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned));
-            tok.is_some() && tok != default_tok
-        })
-        .collect();
+    let mut default_label: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    if let Some(tok) = &default_tok {
+        seen_tokens.insert(tok.clone());
+    }
+    let mut extra: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
+    for (p, cdir) in t3_profiles {
+        let Some(tok) = read(&cdir.join(".credentials.json"))
+            .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned))
+        else {
+            continue;
+        };
+        if default_tok.as_deref() == Some(tok.as_str()) {
+            if default_label.is_none() {
+                default_label = p.display_name;
+            }
+            continue;
+        }
+        if seen_tokens.insert(tok) {
+            extra.push((p, cdir));
+        }
+    }
 
     if extra.is_empty() {
         let mut s = snapshot(ProviderId::Claude);
+        if skip_accounts.contains(&s.key()) {
+            return vec![(s, false)];
+        }
         let res = fetch_dir(a, &default_dir, &mut s);
         return vec![finish_probe(s, res)];
     }
 
     let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
     if default_tok.is_some() {
-        targets.push((snapshot(ProviderId::Claude), default_dir));
+        let mut s = snapshot(ProviderId::Claude);
+        if let Some(lbl) = default_label {
+            s.account_label = Some(lbl.clone());
+            s.name = lbl;
+        }
+        targets.push((s, default_dir));
     }
     for (idx, (p, cdir)) in extra.into_iter().enumerate() {
         let label = p
@@ -139,7 +164,11 @@ pub(super) fn fetch_all(a: &Agent, home: &Path) -> Vec<(ProviderSnapshot, bool)>
         let jobs: Vec<_> = targets
             .into_iter()
             .map(|(mut s, dir)| {
+                let skipped = skip_accounts.contains(&s.key());
                 scope.spawn(move || {
+                    if skipped {
+                        return (s, false);
+                    }
                     let res = fetch_dir(a, &dir, &mut s);
                     finish_probe(s, res)
                 })
@@ -341,5 +370,45 @@ mod tests {
             (summary.today_tokens, summary.week_tokens, sessions),
             (10, 10, 1)
         );
+    }
+
+    #[test]
+    fn multi_account_log_cache_does_not_cross_evict() {
+        let base = std::env::temp_dir().join(format!(
+            "hs-claude-cache-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let root_a = base.join("acct_a");
+        let root_b = base.join("acct_b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
+        let line = json!({
+            "timestamp": now,
+            "sessionId": "s1",
+            "message": {"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 7}}
+        })
+        .to_string();
+        let fa = root_a.join("a.jsonl");
+        let fb = root_b.join("b.jsonl");
+        std::fs::write(&fa, format!("{line}\n")).unwrap();
+        std::fs::write(&fb, format!("{line}\n")).unwrap();
+
+        let sa = scan_claude_logs(&root_a, today);
+        let sb = scan_claude_logs(&root_b, today);
+        assert_eq!(sa.today_tokens, 12);
+        assert_eq!(sb.today_tokens, 12);
+
+        let cache = FILE_CACHE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(cache.contains_key(&fa));
+        assert!(cache.contains_key(&fb));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

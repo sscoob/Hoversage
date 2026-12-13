@@ -91,6 +91,7 @@ pub enum UiAction {
     OpenConsoleLink(AccountKey),
     ToggleCollapseCard(AccountKey),
     CopyProvider(AccountKey),
+    FocusFilter,
     ClearFilter,
 }
 
@@ -131,8 +132,10 @@ pub struct RenderOutcome {
     pub viewport_height: f32,
     /// A transition is running: repaint at full frame rate.
     pub animating: bool,
-    /// Only slow ambient motion (pulses) is on screen: repaint at a lower rate.
+    /// Active spinner/shimmer or brief open pulse: repaint at 25 fps.
     pub ambient: bool,
+    /// Filter input caret blink: repaint at 2 fps.
+    pub caret_blink: bool,
 }
 
 /// Reusable Direct2D brush cache bound to the current render target + (theme, accent).
@@ -925,17 +928,19 @@ impl D2dRenderer {
             && (self.anim.borrow().busy || reveal_busy || state.open_t < 0.22);
         let ambient = !state.reduced_motion
             && (state.is_refreshing
-                || state.filter_active
-                || (state.view == ViewMode::Dashboard
+                || (state.open_t < 2.4
+                    && state.view == ViewMode::Dashboard
                     && visible
                         .iter()
                         .any(|p| p.status == ProviderStatus::Connected)));
+        let caret_blink = !state.reduced_motion && state.filter_active;
         Ok(RenderOutcome {
             hit_zones,
             content_height,
             viewport_height,
             animating,
             ambient,
+            caret_blink,
         })
     }
 
@@ -1185,6 +1190,15 @@ impl D2dRenderer {
                 right: fr.right - 2.0,
                 bottom: fr.bottom - 2.0,
             };
+            hit_zones.push(HitZone {
+                rect: D2D_RECT_F {
+                    left: fr.left,
+                    top: fr.top,
+                    right: clear_r.left,
+                    bottom: fr.bottom,
+                },
+                action: UiAction::FocusFilter,
+            });
             draw_close_icon(
                 rt,
                 (clear_r.left + clear_r.right) * 0.5,
@@ -1380,10 +1394,15 @@ impl D2dRenderer {
                 x: inner_l + 16.5,
                 y: hdr_mid,
             };
-            if provider.status == ProviderStatus::Connected && !state.reduced_motion {
-                let phase = ((state.time + idx as f32 * 0.6) / 2.4).fract();
-                let halo = b.set_scratch(with_alpha(pal.accent, 0.5 * (1.0 - phase)));
-                let r = 3.2 + 5.2 * ease_out_cubic(phase);
+            if provider.status == ProviderStatus::Connected {
+                let pulse_active = !state.reduced_motion && (state.is_refreshing || state.open_t < 2.4);
+                let (halo_alpha, r) = if pulse_active {
+                    let phase = ((state.time + idx as f32 * 0.6) / 2.4).fract();
+                    (0.5 * (1.0 - phase), 3.2 + 5.2 * ease_out_cubic(phase))
+                } else {
+                    (0.24, 5.2)
+                };
+                let halo = b.set_scratch(with_alpha(pal.accent, halo_alpha));
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: dot_center,
@@ -2872,5 +2891,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settled_dashboard_stops_ambient_timer_and_filter_bar_is_clickable() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 460) }.unwrap();
+        let now = Utc::now();
+        let report = UsageReport {
+            providers: vec![ProviderSnapshot {
+                id: ProviderId::Claude,
+                account_id: None,
+                account_label: None,
+                name: "Claude Code".into(),
+                status: ProviderStatus::Connected,
+                plan: Some("Pro".into()),
+                badge: None,
+                bars: vec![crate::types::UsageBar {
+                    label: "5h Session".into(),
+                    used_percent: 40.0,
+                    resets_at: None,
+                    detail: None,
+                }],
+                local_tokens: None,
+                note: None,
+                fetched_at: now,
+            }],
+            updated_at: now,
+        };
+        let config = AppConfig::default();
+
+        // First render at open_t = 0.0 -> animating/ambient active
+        let state = UiState {
+            report: &report,
+            config: &config,
+            view: ViewMode::Dashboard,
+            is_refreshing: false,
+            autostart_enabled: false,
+            shortcut_enabled: false,
+            scroll_y: 0.0,
+            hover_point: None,
+            focused_action: None,
+            filter_active: false,
+            filter_query: "",
+            open_t: 0.5,
+            intro_t: 0.5,
+            time: 0.5,
+            reduced_motion: false,
+            flash: None,
+        };
+        let opening = renderer
+            .render(surface.mem_dc, 416, 460, 96.0, &state)
+            .unwrap();
+        assert!(opening.ambient);
+
+        // Once settled (reduced_motion=false, open_t >= 2.4, bar tween finished), timers stop -> 0% idle CPU.
+        renderer.restart_intro();
+        let settled_state = UiState {
+            open_t: 5.0,
+            intro_t: 5.0,
+            time: 5.0,
+            reduced_motion: true,
+            ..state
+        };
+        // Snap bar anim cleanly via reduced_motion first, then render with reduced_motion=false
+        let _ = renderer
+            .render(surface.mem_dc, 416, 460, 96.0, &settled_state)
+            .unwrap();
+        let idle = renderer
+            .render(
+                surface.mem_dc,
+                416,
+                460,
+                96.0,
+                &UiState {
+                    reduced_motion: false,
+                    ..settled_state
+                },
+            )
+            .unwrap();
+        assert!(!idle.animating && !idle.ambient && !idle.caret_blink);
+
+        // Active filter uses slow caret_blink (not 25fps ambient) and exposes clickable FocusFilter + ClearFilter.
+        let filtering = renderer
+            .render(
+                surface.mem_dc,
+                416,
+                460,
+                96.0,
+                &UiState {
+                    reduced_motion: false,
+                    filter_active: true,
+                    filter_query: "cla",
+                    ..settled_state
+                },
+            )
+            .unwrap();
+        assert!(!filtering.ambient && filtering.caret_blink);
+        assert!(filtering.hit_zones.iter().any(|z| z.action == UiAction::FocusFilter));
+        assert!(filtering.hit_zones.iter().any(|z| z.action == UiAction::ClearFilter));
     }
 }

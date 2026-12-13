@@ -16,8 +16,9 @@ fn stored_token(v: &Value) -> Option<&str> {
 fn token(home: &Path) -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = env::var(key) {
-            if !value.trim().is_empty() {
-                return Some(value);
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
         }
     }

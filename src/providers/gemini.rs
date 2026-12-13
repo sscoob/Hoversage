@@ -60,10 +60,12 @@ fn google_login(settings: &Value) -> bool {
 static RENEWED: Mutex<Option<(String, String, i64)>> = Mutex::new(None);
 
 fn renew(a: &Agent, refresh: &str, now: i64) -> Result<String> {
-    let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((r, token, exp)) = cache.as_ref() {
-        if r == refresh && *exp > now + 60_000 {
-            return Ok(token.clone());
+    {
+        let cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((r, token, exp)) = cache.as_ref() {
+            if r == refresh && *exp > now + 60_000 {
+                return Ok(token.clone());
+            }
         }
     }
     let (id, secret) = client().ok_or(EXPIRED)?;
@@ -82,7 +84,8 @@ fn renew(a: &Agent, refresh: &str, now: i64) -> Result<String> {
     })?;
     let token = string(&data["access_token"]).ok_or(INVALID)?.to_owned();
     let ttl = data["expires_in"].as_i64().unwrap_or(0);
-    *cache = Some((refresh.to_owned(), token.clone(), now + ttl * 1000));
+    *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((refresh.to_owned(), token.clone(), now + ttl * 1000));
     Ok(token)
 }
 

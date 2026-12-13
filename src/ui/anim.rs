@@ -145,7 +145,7 @@ impl AnimState {
         } else {
             e.from + (e.to - e.from) * ease_out_cubic(p)
         };
-        if p < 1.0 {
+        if p < 1.0 && (e.to - e.from).abs() > 1e-4 {
             self.busy = true;
         }
         v
