@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-13
+
+### Fixed
+
+- Fixed multi-account Google Antigravity profiles mirroring the same Windows Credential Manager account when launched from Windows Explorer / Windows Search: `agy` now explicitly receives `AGY_ACP_FORCE_FILE_STORAGE=1` and `SSH_CONNECTION` for T3 Code profiles (while stripping inherited parent `ANTIGRAVITY_*` / `GEMINI_HOME` env vars).
+- Added strict identity verification in `ls_quota`: every T3 Code Antigravity profile verifies that `GetUserStatus.userStatus.email` matches that profile's `antigravity-oauth-token` `id_token_email` before accepting any quota bars, preventing cross-account leaks.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added

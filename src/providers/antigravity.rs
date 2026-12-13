@@ -212,14 +212,22 @@ fn fetch_t3_profile(
     if let Some(config) = read_oauth_config(&profile.dir.join("antigravity-acp/acp_token.json")) {
         return access(a, config).and_then(|token| google(a, &token, s));
     }
-    if profile.is_primary && desktop_quota(a, home, s).is_some() {
+    if profile.is_primary
+        && desktop_quota(
+            a,
+            home,
+            profile_expected_email(&profile.dir).as_deref(),
+            s,
+        )
+        .is_some()
+    {
         return Ok(());
     }
     Err("Antigravity quota unavailable")
 }
 
 fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    if desktop_quota(a, home, s).is_some() || headless_standalone_quota(a, home, s).is_some() {
+    if desktop_quota(a, home, None, s).is_some() || headless_standalone_quota(a, home, s).is_some() {
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {
         access(a, config).and_then(|token| google(a, &token, s))
@@ -288,8 +296,28 @@ fn netstat() -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn profile_expected_email(profile_dir: &Path) -> Option<String> {
+    let raw = read(&profile_dir.join("antigravity-acp/antigravity-oauth-token"))?;
+    string(&raw["id_token_email"]).map(|e| e.trim().to_owned())
+}
+
+fn email_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    match expected {
+        None => true,
+        Some(want) => actual.is_some_and(|got| got.trim().eq_ignore_ascii_case(want.trim())),
+    }
+}
+
 /// Ask a running Antigravity language server for the same quota summary its UI shows.
-fn ls_quota(a: &Agent, addr: &str, csrf: Option<&str>, s: &mut ProviderSnapshot) -> bool {
+/// When `expected_email` is provided, rejects any response whose authenticated `userStatus.email`
+/// does not match, guaranteeing one account's quota can never leak into another account's card.
+fn ls_quota(
+    a: &Agent,
+    addr: &str,
+    csrf: Option<&str>,
+    expected_email: Option<&str>,
+    s: &mut ProviderSnapshot,
+) -> bool {
     let rpc = |method, body| {
         let url = format!("http://{addr}/exa.language_server_pb.LanguageServerService/{method}");
         let mut req = a.post(&url).timeout(Duration::from_secs(4));
@@ -298,6 +326,15 @@ fn ls_quota(a: &Agent, addr: &str, csrf: Option<&str>, s: &mut ProviderSnapshot)
         }
         response(req.send_json(body))
     };
+    let status = rpc("GetUserStatus", json!({})).ok();
+    if expected_email.is_some() {
+        let actual = status
+            .as_ref()
+            .and_then(|st| string(&st["userStatus"]["email"]));
+        if !email_matches(expected_email, actual) {
+            return false;
+        }
+    }
     let Ok(data) = rpc("RetrieveUserQuotaSummary", json!({"request":{}})) else {
         return false;
     };
@@ -307,7 +344,7 @@ fn ls_quota(a: &Agent, addr: &str, csrf: Option<&str>, s: &mut ProviderSnapshot)
     }
     s.bars = bars;
     s.status = ProviderStatus::Connected;
-    if let Ok(status) = rpc("GetUserStatus", json!({})) {
+    if let Some(status) = status {
         let user = &status["userStatus"];
         s.plan = string(&user["userTier"]["name"])
             .or_else(|| string(&user["planStatus"]["planInfo"]["planName"]))
@@ -316,7 +353,12 @@ fn ls_quota(a: &Agent, addr: &str, csrf: Option<&str>, s: &mut ProviderSnapshot)
     true
 }
 
-fn desktop_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()> {
+fn desktop_quota(
+    a: &Agent,
+    home: &Path,
+    expected_email: Option<&str>,
+    s: &mut ProviderSnapshot,
+) -> Option<()> {
     let dir = fs::read_dir(home.join(".gemini/antigravity/daemon")).ok()?;
     // Closed hubs leave discovery files behind. Only send the hub credential
     // to the loopback listener still owned by that file's process.
@@ -336,7 +378,8 @@ fn desktop_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Option<()>
             continue;
         };
         let addr = format!("127.0.0.1:{}", hub.http_port);
-        if owns_listener(&listeners, &addr, hub.pid) && ls_quota(a, &addr, Some(&hub.csrf_token), s)
+        if owns_listener(&listeners, &addr, hub.pid)
+            && ls_quota(a, &addr, Some(&hub.csrf_token), expected_email, s)
         {
             return Some(());
         }
@@ -449,6 +492,7 @@ fn mark_retry_backoff(key: &str) {
         );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_agy_quota(
     a: &Agent,
     exe: &Path,
@@ -456,25 +500,46 @@ fn spawn_agy_quota(
     app_data_dir: &str,
     log_file: &Path,
     work_dir: &Path,
+    force_file_storage: bool,
+    expected_email: Option<&str>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
     use std::io::Write;
     use std::process::Stdio;
 
-    let child = Command::new(exe)
-        .arg("acp")
+    let mut cmd = Command::new(exe);
+    cmd.arg("acp")
         .arg("--gemini-dir")
         .arg(gemini_dir)
         .args(["--app-data-dir", app_data_dir])
         .arg("--log-file")
         .arg(log_file)
         .current_dir(work_dir)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        // Strip inherited Antigravity/Gemini env vars so a parent harness never overrides the target profile.
+        .env_remove("ANTIGRAVITY_GEMINI_DIR")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+        .env_remove("GEMINI_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .spawn()
-        .ok()?;
+        .creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    if force_file_storage {
+        // Force agy's composite_token_storage to read `<gemini_dir>/<app_data_dir>/antigravity-oauth-token`
+        // instead of the shared Windows Credential Manager (`gemini:antigravity`) entry.
+        cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+    } else {
+        cmd.env_remove("AGY_ACP_FORCE_FILE_STORAGE")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY");
+    }
+
+    let child = cmd.spawn().ok()?;
     let job = kill_on_close(&child);
     let mut h = Headless { child, _job: job };
     let pid = h.child.id();
@@ -496,7 +561,7 @@ fn spawn_agy_quota(
         }
         let listeners = netstat()?;
         for addr in listening(&listeners, pid) {
-            if ls_quota(a, &addr, None, s) {
+            if ls_quota(a, &addr, None, expected_email, s) {
                 drop(stdin);
                 return Some(());
             }
@@ -543,9 +608,20 @@ fn headless_profile_quota(
         return None;
     }
     let exe = agy_exe(home)?;
+    let expected = profile_expected_email(profile_dir);
     let scratch = agy_scratch_dir()?;
     let log_file = scratch.join("agy.log");
-    let ok = spawn_agy_quota(a, &exe, profile_dir, "antigravity-acp", &log_file, &scratch, s);
+    let ok = spawn_agy_quota(
+        a,
+        &exe,
+        profile_dir,
+        "antigravity-acp",
+        &log_file,
+        &scratch,
+        true,
+        expected.as_deref(),
+        s,
+    );
     let _ = fs::remove_dir_all(&scratch);
     if ok.is_none() {
         mark_retry_backoff(retry_key);
@@ -566,7 +642,9 @@ fn headless_standalone_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -
     }
     let scratch = agy_scratch_dir()?;
     let log_file = scratch.join("agy.log");
-    let ok = spawn_agy_quota(a, &exe, &scratch, "agy", &log_file, &scratch, s);
+    let ok = spawn_agy_quota(
+        a, &exe, &scratch, "agy", &log_file, &scratch, false, None, s,
+    );
     let _ = fs::remove_dir_all(&scratch);
     if ok.is_none() {
         mark_retry_backoff(retry_key);
@@ -949,6 +1027,21 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn email_identity_verification_blocks_cross_account_leaks() {
+        assert!(email_matches(None, None));
+        assert!(email_matches(None, Some("any@example.com")));
+        assert!(email_matches(
+            Some("Alice@Example.com"),
+            Some("alice@example.com ")
+        ));
+        assert!(!email_matches(
+            Some("alice@example.com"),
+            Some("bob@example.com")
+        ));
+        assert!(!email_matches(Some("alice@example.com"), None));
+    }
+
     #[test]
     fn cache_expiry_and_identity() {
         let config = || Config {
