@@ -33,15 +33,7 @@ fn read_oauth_config(path: &Path) -> Option<Config> {
 }
 
 fn discover_legacy_config(home: &Path) -> Option<Config> {
-    let mut paths: Vec<_> = fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path().join("antigravity-acp/acp_token.json"))
-        .collect();
-    paths.sort();
-    paths.push(home.join(".gemini/antigravity/acp_token.json"));
-    paths.into_iter().find_map(|p| read_oauth_config(&p))
+    read_oauth_config(&home.join(".gemini/antigravity/acp_token.json"))
 }
 impl Cached {
     fn valid(&self, config: &Config, now: i64) -> bool {
@@ -161,7 +153,7 @@ pub(super) fn fetch_all(
 ) -> Vec<(ProviderSnapshot, bool)> {
     let profiles: Vec<_> = t3::discover_profiles(home, "antigravity", &["antigravity"], "antigravity")
         .into_iter()
-        .filter(|p| has_profile_auth(&p.dir))
+        .filter(|p| skip_accounts.contains(&format!("antigravity:{}", p.id)) || has_profile_auth(&p.dir))
         .collect();
 
     if profiles.is_empty() {

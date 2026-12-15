@@ -40,13 +40,16 @@ pub fn tooltip(
         .iter()
         .filter(|p| shown(p, hidden, hidden_accounts))
         .filter_map(|p| {
-            let b = tightest(p)?;
-            let value = match (p.status, display) {
-                (ProviderStatus::RateLimited, _) => "limit hit".to_string(),
-                (_, PercentDisplay::Used) => format!("{}%", format_percent(b.used_percent)),
-                (_, PercentDisplay::Remaining) => {
-                    format!("{}% left", format_percent(b.remaining_percent()))
+            let value = if let Some(b) = tightest(p) {
+                match (p.status, display) {
+                    (ProviderStatus::RateLimited, _) => "limit hit".to_string(),
+                    (_, PercentDisplay::Used) => format!("{}%", format_percent(b.used_percent)),
+                    (_, PercentDisplay::Remaining) => {
+                        format!("{}% left", format_percent(b.remaining_percent()))
+                    }
                 }
+            } else {
+                p.badge.clone().or_else(|| p.plan.clone())?
             };
             let cached = if p.status == ProviderStatus::Stale {
                 "*"
@@ -176,10 +179,8 @@ pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
         out.push_str(&line);
         out.push('\n');
     }
-    if p.bars.is_empty() && p.badge.is_none() {
-        if let Some(note) = &p.note {
-            out.push_str(&format!("  {note}\n"));
-        }
+    if let Some(note) = &p.note {
+        out.push_str(&format!("  {note}\n"));
     }
     if let Some(t) = &p.local_tokens {
         if t.week_tokens > 0 {
@@ -226,6 +227,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            profile_aliases: None,
             name: id.display_name().into(),
             status,
             plan: Some("Pro".into()),
@@ -316,10 +318,18 @@ mod tests {
         assert!(crossings(&at(10.0), &at(99.0), &[id].into(), &no_accts).is_empty());
 
         // Multi-account alerts stay isolated per account
-        let mut a1 = snap(ProviderId::Antigravity, ProviderStatus::Connected, &[("5h", 20.0)]);
+        let mut a1 = snap(
+            ProviderId::Antigravity,
+            ProviderStatus::Connected,
+            &[("5h", 20.0)],
+        );
         a1.account_id = Some("antigravity".into());
         a1.account_label = Some("Antigravity Personal".into());
-        let mut a2 = snap(ProviderId::Antigravity, ProviderStatus::Connected, &[("5h", 85.0)]);
+        let mut a2 = snap(
+            ProviderId::Antigravity,
+            ProviderStatus::Connected,
+            &[("5h", 85.0)],
+        );
         a2.account_id = Some("antigravity_work".into());
         a2.account_label = Some("Antigravity Work".into());
         let mut a1_next = a1.clone();

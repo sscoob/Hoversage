@@ -302,7 +302,7 @@ fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<Provid
     for &pid in ProviderId::all() {
         let matches: Vec<&ProviderSnapshot> =
             report.providers.iter().filter(|p| p.id == pid).collect();
-        if matches.len() > 1 {
+        if matches.len() > 1 || matches.first().is_some_and(|s| config.hidden_accounts.contains(&s.key())) {
             let provider_hidden = config.hidden_providers.contains(&pid);
             for snap in matches {
                 let key = snap.key();
@@ -337,11 +337,13 @@ fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<Provid
     rows
 }
 
-fn settings_body_height_dip(report: &UsageReport, config: &AppConfig) -> f32 {
-    let providers_count = provider_setting_rows(report, config).len() as f32;
+fn settings_body_height_dip(report: &UsageReport) -> f32 {
+    let providers_count: usize = ProviderId::all().iter()
+        .map(|id| report.providers.iter().filter(|s| s.id == *id).count().max(1))
+        .sum();
     12.0 + (22.0 + WINDOW_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
         + (22.0 + DISPLAY_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
-        + (22.0 + providers_count * SETTINGS_ROW_H + 16.0)
+        + (22.0 + providers_count as f32 * SETTINGS_ROW_H + 16.0)
 }
 
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
@@ -662,7 +664,7 @@ impl D2dRenderer {
             return custom.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP);
         }
         let body_h = match view {
-            ViewMode::Settings => settings_body_height_dip(report, config),
+            ViewMode::Settings => settings_body_height_dip(report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => {
                 let visible = Self::visible_providers(report, config, filter_query);
@@ -697,7 +699,7 @@ impl D2dRenderer {
         };
         let show_filter = state.filter_active || !state.filter_query.is_empty();
         let expected_height = match state.view {
-            ViewMode::Settings => settings_body_height_dip(state.report, state.config),
+            ViewMode::Settings => settings_body_height_dip(state.report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => Self::dashboard_height_dip(&visible, state.config, show_filter),
         };
@@ -2964,6 +2966,7 @@ fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<String>; 2]
     match p.status {
         ProviderStatus::Error => [p.note.clone(), None],
         ProviderStatus::Stale => [p.note.clone(), tokens],
+        _ if p.id == ProviderId::RooCode => [tokens, p.note.clone()],
         _ => [tokens.or_else(|| p.note.clone()), None],
     }
 }
@@ -3053,7 +3056,7 @@ mod tests {
         assert_eq!(reveal(0.70, 7, false), 1.0);
         let empty = UsageReport::empty();
         let cfg = AppConfig::default();
-        let expected_h = (HEADER_H + settings_body_height_dip(&empty, &cfg) + FOOTER_H)
+        let expected_h = (HEADER_H + settings_body_height_dip(&empty) + FOOTER_H)
             .min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
             D2dRenderer::desired_height_dip(&empty, &cfg, ViewMode::Settings, false, ""),
@@ -3070,6 +3073,7 @@ mod tests {
             id: ProviderId::Antigravity,
             account_id: Some(aid.into()),
             account_label: Some(name.into()),
+            profile_aliases: None,
             name: name.into(),
             status: ProviderStatus::Connected,
             plan: Some("AI Pro".into()),
@@ -3126,7 +3130,7 @@ mod tests {
             assert_eq!(unique.len(), outcome.hit_zones.len());
             if view == ViewMode::Settings {
                 assert!(
-                    (outcome.content_height - settings_body_height_dip(&report, &config)).abs()
+                    (outcome.content_height - settings_body_height_dip(&report)).abs()
                         < 0.01
                 );
             }
@@ -3163,8 +3167,15 @@ mod tests {
             .render(surface.mem_dc, 416, 600, 96.0, &state)
             .unwrap();
         assert!(
-            (outcome.content_height - settings_body_height_dip(&report, &config)).abs() < 0.01
+            (outcome.content_height - settings_body_height_dip(&report)).abs() < 0.01
         );
+        let last = UiAction::ToggleProviderVisibility(ProviderId::SiliconFlow);
+        assert!(outcome.hit_zones.iter().all(|z| z.action != last));
+        let bottom = UiState { scroll_y: f32::MAX, ..state };
+        let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
+        let zone = outcome.hit_zones.iter().find(|z| z.action == last).unwrap();
+        assert!(zone.rect.top >= HEADER_H && zone.rect.bottom <= 400. - FOOTER_H);
+        assert!(zone.rect.bottom > zone.rect.top);
     }
 
     #[test]
@@ -3174,6 +3185,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            profile_aliases: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
             plan: None,
@@ -3253,6 +3265,7 @@ mod tests {
                 id,
                 account_id: None,
                 account_label: None,
+                profile_aliases: None,
                 name: id.display_name().into(),
                 status,
                 plan: None,
@@ -3346,6 +3359,7 @@ mod tests {
                 id: ProviderId::Claude,
                 account_id: None,
                 account_label: None,
+                profile_aliases: None,
                 name: "Claude Code".into(),
                 status: ProviderStatus::Connected,
                 plan: Some("Pro".into()),

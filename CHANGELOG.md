@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-15
+
+### Added
+
+- Six providers bring the total to 16. Cursor shows plan and usage limits, OpenRouter shows key spend and caps, and DeepSeek, Moonshot and SiliconFlow show balances.
+- Roo Code reports local tokens, tasks and spend across supported editors. Copied tasks count once.
+
+### Changed
+
+- Provider names, serialized keys and billing links share one registry. Claude and Codex share T3 account discovery and probing.
+- Tray summaries include balances for providers without quota bars. Copied reports include spend and balance details.
+
+### Fixed
+
+- Hidden Claude and Codex profiles bypass credential reads during duplicate detection. Standalone Antigravity no longer falls back to disabled T3 profile credentials.
+- Cache pruning preserves default Claude and Codex accounts alongside their T3 siblings. A refresh clears obsolete cached figures for signed-out providers.
+- Fixed a hidden account toggle when only one account remains. Settings height calculation avoids allocating a second list of row labels.
+- Windows tray text preserves complete UTF-16 characters. SQLite loads from the Windows system directory, and the shortcut CLI handles COM initialization failures.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

@@ -18,6 +18,115 @@ pub(super) struct T3Profile {
     pub is_primary: bool,
 }
 
+/// A hidden row has no credential path. Keep it in Settings so the user can restore it.
+type Target = (ProviderSnapshot, Option<PathBuf>);
+
+pub(super) fn account_targets(
+    id: ProviderId,
+    default_dir: PathBuf,
+    profiles: impl Iterator<Item = T3Profile>,
+    hidden: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+    credential_dir: impl Fn(&Path) -> Option<PathBuf>,
+    token: impl Fn(&Path) -> Option<String>,
+) -> Vec<Target> {
+    let mut default = snapshot(id);
+    let default_hidden = hidden.contains(id.as_str());
+    let default_token = (!default_hidden).then(|| token(&default_dir)).flatten();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut targets: Vec<Target> = Vec::new();
+    if !default_hidden {
+        default.profile_aliases = Some(Vec::new());
+    }
+    let mut profile_ids = HashSet::new();
+    for profile in profiles {
+        if profile_ids.contains(&profile.id) {
+            continue;
+        }
+        let label = profile
+            .display_name
+            .clone()
+            .unwrap_or_else(|| format!("{} #{}", id.display_name(), targets.len() + 2));
+        let mut row = snapshot_account(id, profile.id.clone(), label);
+        let key = row.key();
+        if aliases
+            .iter()
+            .any(|(owner, group)| hidden.contains(owner) && group.contains(&key))
+        {
+            continue;
+        }
+        if hidden.contains(&row.key()) {
+            profile_ids.insert(profile.id);
+            targets.push((row, None));
+            continue;
+        }
+        // With a hidden default we cannot compare its token. Only probe profiles previously
+        // identified as distinct accounts, so a copy of the default cannot bypass its toggle.
+        if default_hidden
+            && !aliases.contains_key(id.as_str())
+            && !last_good()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&row.key())
+        {
+            continue;
+        }
+        let Some(path) = credential_dir(&profile.dir) else {
+            continue;
+        };
+        let Some(key) = token(&path) else { continue };
+        profile_ids.insert(profile.id);
+        if default_token.as_ref() == Some(&key) {
+            default
+                .profile_aliases
+                .get_or_insert_with(Vec::new)
+                .push(row.key());
+            if default.account_label.is_none() {
+                if let Some(label) = profile.display_name {
+                    default.name = label.clone();
+                    default.account_label = Some(label);
+                }
+            }
+        } else if let Some(&idx) = seen.get(&key) {
+            targets[idx]
+                .0
+                .profile_aliases
+                .get_or_insert_with(Vec::new)
+                .push(row.key());
+        } else {
+            seen.insert(key, targets.len());
+            row.profile_aliases = Some(Vec::new());
+            targets.push((row, Some(path)));
+        }
+    }
+    if default_hidden || default_token.is_some() || targets.is_empty() {
+        targets.insert(0, (default, (!default_hidden).then_some(default_dir)));
+    }
+    targets
+}
+
+pub(super) fn probe_targets(
+    targets: Vec<Target>,
+    fetch: impl Fn(&Path, &mut ProviderSnapshot) -> Result<()> + Sync,
+) -> Vec<(ProviderSnapshot, bool)> {
+    std::thread::scope(|scope| {
+        let fetch = &fetch;
+        let jobs: Vec<_> = targets
+            .into_iter()
+            .map(|(mut row, path)| {
+                scope.spawn(move || {
+                    let Some(path) = path else {
+                        return (row, false);
+                    };
+                    let result = fetch(&path, &mut row);
+                    finish_probe(row, result)
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+    })
+}
+
 #[derive(Debug, Clone)]
 struct InstanceMeta {
     key: String,
@@ -195,6 +304,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_profiles_keep_a_toggle_without_reading_credentials() {
+        let profile = T3Profile {
+            id: "work".into(),
+            dir: "work".into(),
+            display_name: None,
+            is_primary: false,
+        };
+        let targets = account_targets(
+            ProviderId::Claude,
+            "home".into(),
+            std::iter::once(profile),
+            &HashSet::from(["claude".into(), "claude:work".into()]),
+            &HashMap::new(),
+            |_| panic!("opened hidden directory"),
+            |_| panic!("read hidden credential"),
+        );
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|(_, path)| path.is_none()));
+    }
+
+    #[test]
+    fn hidden_default_alias_never_opens_and_a_new_sibling_is_still_detected() {
+        let profile = |id: &str| T3Profile {
+            id: id.into(),
+            dir: id.into(),
+            display_name: None,
+            is_primary: false,
+        };
+        let discover = || ["copy", "work"].into_iter().map(profile);
+        let scopes = account_targets(
+            ProviderId::Codex,
+            "default".into(),
+            discover(),
+            &HashSet::new(),
+            &HashMap::new(),
+            |dir| Some(dir.to_owned()),
+            |dir| Some(if dir == Path::new("work") { "b" } else { "a" }.to_owned()),
+        );
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.hide_account(&scopes[0].0);
+        let scopes = account_targets(
+            ProviderId::Codex,
+            "default".into(),
+            discover(),
+            &cfg.hidden_accounts,
+            &cfg.hidden_profile_aliases,
+            |dir| {
+                assert_eq!(dir, Path::new("work"));
+                Some(dir.to_owned())
+            },
+            |dir| {
+                assert_eq!(dir, Path::new("work"));
+                Some("b".into())
+            },
+        );
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[1].0.key(), "codex:work");
+    }
+
+    #[test]
     fn sha256_matches_t3_provider_instance_hashes() {
         assert_eq!(
             sha256_hex(b"antigravity"),
@@ -243,7 +412,10 @@ mod tests {
 
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].id, "antigravity");
-        assert_eq!(found[0].display_name.as_deref(), Some("Antigravity Personal"));
+        assert_eq!(
+            found[0].display_name.as_deref(),
+            Some("Antigravity Personal")
+        );
         assert_eq!(found[1].id, "antigravity_work");
         assert_eq!(found[1].display_name.as_deref(), Some("Antigravity Work"));
     }

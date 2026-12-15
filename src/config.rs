@@ -1,6 +1,6 @@
 use crate::types::ProviderId;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,6 +152,8 @@ pub struct AppConfig {
     /// Per-account hide list (keyed by `ProviderSnapshot::key()`) for multi-account providers.
     #[serde(default)]
     pub hidden_accounts: HashSet<String>,
+    /// Alias keys recorded when an account is hidden, independent of usage cache expiry.
+    pub hidden_profile_aliases: HashMap<String, Vec<String>>,
     /// Cards collapsed to a single summary row on the dashboard (keyed by `ProviderSnapshot::key()`).
     #[serde(default)]
     pub collapsed_providers: HashSet<String>,
@@ -183,6 +185,7 @@ impl Default for AppConfig {
             window_opacity: 100,
             global_hotkey: true,
             hidden_accounts: HashSet::new(),
+            hidden_profile_aliases: HashMap::new(),
             collapsed_providers: HashSet::new(),
             custom_height_dip: None,
         }
@@ -223,6 +226,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppConfig {
+    pub fn hide_account(&mut self, row: &crate::types::ProviderSnapshot) {
+        let key = row.key();
+        self.hidden_accounts.insert(key.clone());
+        if let Some(aliases) = &row.profile_aliases {
+            self.hidden_profile_aliases.insert(key, aliases.clone());
+        }
+    }
+
+    pub fn show_account(&mut self, key: &str) -> bool {
+        self.hidden_profile_aliases.remove(key);
+        self.hidden_accounts.remove(key)
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("Hoversage").join("config.json"))
     }

@@ -20,7 +20,10 @@ struct CachedSession {
 
 static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
 
-fn scan_codex_logs(root: &Path, today: NaiveDate) -> (TokenSummary, Option<(DateTime<Utc>, Value)>) {
+fn scan_codex_logs(
+    root: &Path,
+    today: NaiveDate,
+) -> (TokenSummary, Option<(DateTime<Utc>, Value)>) {
     // Codex stores sessions under YYYY/MM/DD/*.jsonl; cap traversal depth to avoid runaway walks.
     let stamps = logs::recent(root, 6);
     let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -100,84 +103,22 @@ pub(super) fn fetch_all(
     a: &Agent,
     home: &Path,
     skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<(ProviderSnapshot, bool)> {
-    let t3_profiles: Vec<(t3::T3Profile, PathBuf)> =
-        t3::discover_profiles(home, "codex", &["codex"], "codex")
-            .into_iter()
-            .filter_map(|p| {
-                let dir = codex_auth_dir(&p.dir)?;
-                Some((p, dir))
-            })
-            .collect();
-
-    let default_dir = home.join(".codex");
-    let default_tok = read(&default_dir.join("auth.json"))
-        .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned));
-
-    let mut default_label: Option<String> = None;
-    let mut seen_tokens: HashSet<String> = HashSet::new();
-    if let Some(tok) = &default_tok {
-        seen_tokens.insert(tok.clone());
-    }
-    let mut extra: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
-    for (p, cdir) in t3_profiles {
-        let Some(tok) = read(&cdir.join("auth.json"))
-            .and_then(|v| string(&v["tokens"]["access_token"]).map(str::to_owned))
-        else {
-            continue;
-        };
-        if default_tok.as_deref() == Some(tok.as_str()) {
-            if default_label.is_none() {
-                default_label = p.display_name;
-            }
-            continue;
-        }
-        if seen_tokens.insert(tok) {
-            extra.push((p, cdir));
-        }
-    }
-
-    if extra.is_empty() {
-        let mut s = snapshot(ProviderId::Codex);
-        if skip_accounts.contains(&s.key()) {
-            return vec![(s, false)];
-        }
-        let res = fetch_dir(a, &default_dir, &mut s);
-        return vec![finish_probe(s, res)];
-    }
-
-    let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
-    if default_tok.is_some() {
-        let mut s = snapshot(ProviderId::Codex);
-        if let Some(lbl) = default_label {
-            s.account_label = Some(lbl.clone());
-            s.name = lbl;
-        }
-        targets.push((s, default_dir));
-    }
-    for (idx, (p, cdir)) in extra.into_iter().enumerate() {
-        let label = p
-            .display_name
-            .unwrap_or_else(|| format!("Codex #{}", idx + 2));
-        targets.push((snapshot_account(ProviderId::Codex, p.id, label), cdir));
-    }
-
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = targets
-            .into_iter()
-            .map(|(mut s, dir)| {
-                let skipped = skip_accounts.contains(&s.key());
-                scope.spawn(move || {
-                    if skipped {
-                        return (s, false);
-                    }
-                    let res = fetch_dir(a, &dir, &mut s);
-                    finish_probe(s, res)
-                })
-            })
-            .collect();
-        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-    })
+    let profiles = t3::discover_profiles(home, "codex", &["codex"], "codex").into_iter();
+    let targets = t3::account_targets(
+        ProviderId::Codex,
+        home.join(".codex"),
+        profiles,
+        skip_accounts,
+        aliases,
+        codex_auth_dir,
+        |dir| {
+            let data = read(&dir.join("auth.json"))?;
+            string(data.pointer("/tokens/access_token")?).map(str::to_owned)
+        },
+    );
+    t3::probe_targets(targets, |dir, s| fetch_dir(a, dir, s))
 }
 
 fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
@@ -208,6 +149,7 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                     id: s.id,
                     account_id: s.account_id.clone(),
                     account_label: s.account_label.clone(),
+                    profile_aliases: s.profile_aliases.clone(),
                     name: s.name.clone(),
                     status: ProviderStatus::NotDetected,
                     plan: None,
@@ -395,7 +337,10 @@ mod tests {
             logs::add_date(&mut summary, today, *day, *tokens);
         }
         let active = session.data.active_days.contains(&today);
-        assert_eq!((summary.today_tokens, summary.week_tokens, active), (15, 25, true));
+        assert_eq!(
+            (summary.today_tokens, summary.week_tokens, active),
+            (15, 25, true)
+        );
         let mut s = snapshot(ProviderId::Codex);
         let (recorded_at, limits) = session.data.latest.unwrap();
         assert_eq!(recorded_at, now);

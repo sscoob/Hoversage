@@ -502,9 +502,7 @@ impl AppState {
             (&mut nid.szInfoTitle[..], title),
             (&mut nid.szInfo[..], body.as_str()),
         ] {
-            for (i, ch) in src.encode_utf16().take(dst.len() - 1).enumerate() {
-                dst[i] = ch;
-            }
+            crate::win_util::copy_wide(dst, src);
         }
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -627,10 +625,7 @@ impl AppState {
 
         if include_tip {
             let tip = self.build_tooltip();
-            let wide: Vec<u16> = tip.encode_utf16().take(127).collect();
-            for (i, ch) in wide.into_iter().enumerate() {
-                nid.szTip[i] = ch;
-            }
+            crate::win_util::copy_wide(&mut nid.szTip, &tip);
         }
 
         unsafe {
@@ -684,9 +679,10 @@ impl AppState {
         let hwnd_raw = self.hwnd.0 as isize;
         let hidden = self.config.hidden_providers.clone();
         let hidden_accounts = self.config.hidden_accounts.clone();
+        let aliases = self.config.hidden_profile_aliases.clone();
 
         let worker = std::thread::Builder::new().spawn(move || {
-            let report = providers::fetch_all(&hidden, &hidden_accounts);
+            let report = providers::fetch_all(&hidden, &hidden_accounts, &aliases);
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
             unsafe {
                 let _ = PostMessageW(
@@ -1313,15 +1309,15 @@ impl AppState {
                         for sibling in self.report.providers.iter().filter(|p| p.id == pid) {
                             let sk = sibling.key();
                             if sk != key {
-                                self.config.hidden_accounts.insert(sk);
+                                self.config.hide_account(sibling);
                             }
                         }
-                        self.config.hidden_accounts.remove(&key);
+                        self.config.show_account(&key);
                         unhid = true;
-                    } else if self.config.hidden_accounts.remove(&key) {
+                    } else if self.config.show_account(&key) {
                         unhid = true;
                     } else {
-                        self.config.hidden_accounts.insert(key);
+                        self.config.hide_account(snap);
                     }
                     self.config.save();
                     if unhid && was_not_detected {

@@ -22,7 +22,11 @@ fn main() {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
         let cfg = config::AppConfig::load();
-        let mut report = providers::fetch_all(&cfg.hidden_providers, &cfg.hidden_accounts);
+        let mut report = providers::fetch_all(
+            &cfg.hidden_providers,
+            &cfg.hidden_accounts,
+            &cfg.hidden_profile_aliases,
+        );
         report.providers.retain(|p| !cfg.is_snapshot_hidden(p));
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -49,10 +53,16 @@ fn main() {
         return;
     }
 
-    if args.iter().any(|a| a == "--install-shortcut" || a == "--uninstall-shortcut") {
+    if args
+        .iter()
+        .any(|a| a == "--install-shortcut" || a == "--uninstall-shortcut")
+    {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if let Err(err) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
+                eprintln!("Could not initialize Windows shortcuts: {err}");
+                std::process::exit(1);
+            }
         }
         let install = args.iter().any(|a| a == "--install-shortcut");
         match shortcut::set_enabled(install) {

@@ -72,6 +72,22 @@ pub fn open_url(hwnd: HWND, url: &str) {
     }
 }
 
+/// Fill a fixed Windows string buffer, reserving its terminator and whole surrogate pairs.
+pub fn copy_wide(dst: &mut [u16], text: &str) {
+    let mut end = 0;
+    for ch in text.chars() {
+        let next = end + ch.len_utf16();
+        if next >= dst.len() || ch == '\0' {
+            break;
+        }
+        ch.encode_utf16(&mut dst[end..next]);
+        end = next;
+    }
+    if let Some(nul) = dst.get_mut(end) {
+        *nul = 0;
+    }
+}
+
 pub fn copy_text(hwnd: HWND, text: &str) -> bool {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -181,6 +197,16 @@ pub fn dip_point(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_text_preserves_whole_surrogate_pairs_and_terminator() {
+        let mut buf = [1u16; 4];
+        copy_wide(&mut buf, "ab🙂");
+        assert_eq!(&buf[..3], &[97, 98, 0]);
+        copy_wide(&mut buf, "a🙂x");
+        assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "a🙂");
+        assert_eq!(buf[3], 0);
+    }
 
     #[test]
     fn popup_dimensions_fit_the_monitor_work_area_at_high_dpi() {

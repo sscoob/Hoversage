@@ -1,6 +1,6 @@
 # Hoversage
 
-**Ultra-lightweight Windows desktop & system tray app for viewing all your connected AI subscription usage in one place.**
+**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 16 providers.**
 
 Stop opening five different agentic AI apps just to check your quota limits. Hoversage works both as a **real Windows desktop app** searchable in **Windows Search** (stays open on screen when you click elsewhere, sits in Taskbar & Alt+Tab, pins Always on Top, resizes vertically) and as a **quiet system tray monitor** (hover for an instant summary tooltip, close to tray anytime, boots silently to tray with Windows).
 
@@ -10,7 +10,7 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 
 - **Real desktop app + system tray** — Search **"Hoversage"** in Windows Search to launch or focus it. Stays open on your screen when you click elsewhere, minimizes to taskbar, or closes cleanly back to the system tray (optional classic **Auto-hide on click away** toggle in Settings).
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
-- **Single standalone `~1.9 MB` `.exe`** — Zero runtime dependencies, embedded multi-size native Windows icon, instant startup, tiny idle RAM in tray (Direct2D target released when hidden or minimized).
+- **Single standalone executable, about 2 MiB** — Uses Windows system libraries and an embedded multi-size icon. Hiding or minimizing the window releases its Direct2D target.
 - **Zero-config multi-account auto-detection** — Reads existing local credentials from your installed AI tools automatically, including multiple accounts of the same provider configured in T3 Code (such as multiple Google Antigravity, Claude Code, or Codex profiles), each shown as its own card with its T3 Code display name.
 - **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Sort by Tightest / Soonest reset, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Global hotkey (`Ctrl+Alt+H`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, and a built-in keyboard shortcut sheet (`?`).
 - **Smooth native animations** — Cards slide in, bars and numbers tween smoothly, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
@@ -32,6 +32,16 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 | **Mistral Vibe** | Plan tier (links directly to `console.mistral.ai`) | Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
 | **OpenCode** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/opencode/opencode.db` (read-only) |
 | **Kilo** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/kilo/kilo.db` (read-only) |
+| **Cursor** | Membership and available credit or legacy request limits | Cursor’s `User/globalStorage/state.vscdb` in roaming app data (read-only) |
+| **OpenRouter** | Key tier, cap, remaining allowance and daily, weekly and monthly spend. Management keys can also show account balance. | `OPENROUTER_API_KEY` |
+| **DeepSeek** | Available, granted and topped-up balances by currency | `DEEPSEEK_API_KEY` |
+| **Roo Code** | Local tokens, active tasks and recorded spend today and over seven local calendar days | `%APPDATA%\{editor}\User\globalStorage\rooveterinaryinc.roo-cline\tasks\*\ui_messages.json` in Code, Code Insiders, Cursor, Windsurf or VSCodium |
+| **Moonshot (Kimi)** | Available balance on the international platform | `MOONSHOT_API_KEY` |
+| **SiliconFlow** | Total credits on the Asia-Pacific API | `SILICONFLOW_API_KEY` |
+
+Cursor uses its signed-in [dashboard](https://cursor.com/dashboard?tab=usage). Its individual usage routes can change with the dashboard. Roo Code reads task events locally and caches only per-day totals in memory. Its accounting follows [Roo Code’s request consolidation](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateApiRequests.ts) and [token accounting](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateTokenUsage.ts).
+
+API contracts are documented by [OpenRouter for keys](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key) and [account credits](https://openrouter.ai/docs/api/api-reference/credits/get-credits), [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/), [Kimi](https://platform.kimi.ai/docs/api/balance), and [SiliconFlow](https://github.com/siliconflow-inc/siliconflow-api/blob/main/openapi.yaml).
 
 ## Install
 

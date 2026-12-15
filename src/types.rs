@@ -1,94 +1,41 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderId {
-    Claude,
-    Codex,
-    Antigravity,
-    Copilot,
-    GeminiCli,
-    Kiro,
-    Cline,
-    MistralVibe,
-    #[serde(rename = "opencode")]
-    OpenCode,
-    Kilo,
+/// Each entry defines its stable config/cache key, display labels, and optional billing page.
+macro_rules! providers {
+    ($( $id:ident ($key:literal, $name:literal, $short:literal, $url:expr) ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum ProviderId {
+            $(#[serde(rename = $key)] $id),+
+        }
+
+        impl ProviderId {
+            pub fn all() -> &'static [Self] { &[$(Self::$id),+] }
+            pub fn as_str(self) -> &'static str { match self { $(Self::$id => $key),+ } }
+            pub fn display_name(self) -> &'static str { match self { $(Self::$id => $name),+ } }
+            pub fn short_name(self) -> &'static str { match self { $(Self::$id => $short),+ } }
+            pub fn usage_url(self) -> Option<&'static str> { match self { $(Self::$id => $url),+ } }
+        }
+    };
 }
 
-impl ProviderId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProviderId::Claude => "claude",
-            ProviderId::Codex => "codex",
-            ProviderId::Antigravity => "antigravity",
-            ProviderId::Copilot => "copilot",
-            ProviderId::GeminiCli => "gemini_cli",
-            ProviderId::Kiro => "kiro",
-            ProviderId::Cline => "cline",
-            ProviderId::MistralVibe => "mistral_vibe",
-            ProviderId::OpenCode => "opencode",
-            ProviderId::Kilo => "kilo",
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            ProviderId::Claude => "Claude Code",
-            ProviderId::Codex => "Codex",
-            ProviderId::Antigravity => "Google Antigravity",
-            ProviderId::Copilot => "GitHub Copilot",
-            ProviderId::GeminiCli => "Gemini CLI",
-            ProviderId::Kiro => "Kiro",
-            ProviderId::Cline => "Cline",
-            ProviderId::MistralVibe => "Mistral Vibe",
-            ProviderId::OpenCode => "OpenCode",
-            ProviderId::Kilo => "Kilo",
-        }
-    }
-
-    pub fn short_name(self) -> &'static str {
-        match self {
-            ProviderId::Claude => "Claude",
-            ProviderId::Codex => "Codex",
-            ProviderId::Antigravity => "Antigravity",
-            ProviderId::Copilot => "Copilot",
-            ProviderId::GeminiCli => "Gemini",
-            ProviderId::Kiro => "Kiro",
-            ProviderId::Cline => "Cline",
-            ProviderId::MistralVibe => "Vibe",
-            ProviderId::OpenCode => "OpenCode",
-            ProviderId::Kilo => "Kilo",
-        }
-    }
-
-    /// The provider's own usage or billing page, when it has a reliable one.
-    pub fn usage_url(self) -> Option<&'static str> {
-        match self {
-            ProviderId::Claude => Some("https://claude.ai/settings/usage"),
-            ProviderId::Codex => Some("https://chatgpt.com/codex/settings/usage"),
-            ProviderId::Copilot => Some("https://github.com/settings/copilot"),
-            ProviderId::Cline => Some("https://app.cline.bot"),
-            ProviderId::MistralVibe => Some("https://console.mistral.ai"),
-            _ => None,
-        }
-    }
-
-    pub fn all() -> &'static [ProviderId] {
-        &[
-            ProviderId::Claude,
-            ProviderId::Codex,
-            ProviderId::Antigravity,
-            ProviderId::Copilot,
-            ProviderId::GeminiCli,
-            ProviderId::Kiro,
-            ProviderId::Cline,
-            ProviderId::MistralVibe,
-            ProviderId::OpenCode,
-            ProviderId::Kilo,
-        ]
-    }
+providers! {
+    Claude("claude", "Claude Code", "Claude", Some("https://claude.ai/settings/usage")),
+    Codex("codex", "Codex", "Codex", Some("https://chatgpt.com/codex/settings/usage")),
+    Antigravity("antigravity", "Google Antigravity", "Antigravity", None),
+    Copilot("copilot", "GitHub Copilot", "Copilot", Some("https://github.com/settings/copilot")),
+    GeminiCli("gemini_cli", "Gemini CLI", "Gemini", None),
+    Kiro("kiro", "Kiro", "Kiro", None),
+    Cline("cline", "Cline", "Cline", Some("https://app.cline.bot")),
+    MistralVibe("mistral_vibe", "Mistral Vibe", "Vibe", Some("https://console.mistral.ai")),
+    OpenCode("opencode", "OpenCode", "OpenCode", None),
+    Kilo("kilo", "Kilo", "Kilo", None),
+    Cursor("cursor", "Cursor", "Cursor", Some("https://cursor.com/dashboard?tab=usage")),
+    OpenRouter("openrouter", "OpenRouter", "OpenRouter", Some("https://openrouter.ai/activity")),
+    DeepSeek("deepseek", "DeepSeek", "DeepSeek", Some("https://platform.deepseek.com/usage")),
+    RooCode("roo_code", "Roo Code", "Roo", None),
+    Moonshot("moonshot", "Moonshot (Kimi)", "Kimi", Some("https://platform.kimi.ai/console/account")),
+    SiliconFlow("siliconflow", "SiliconFlow", "SiliconFlow", Some("https://cloud.siliconflow.com")),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +97,9 @@ pub struct ProviderSnapshot {
     /// Optional short label for tooltips/alerts when multiple accounts exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
+    /// T3 profile keys merged into this row. Only identifiers are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_aliases: Option<Vec<String>>,
     pub name: String,
     pub status: ProviderStatus,
     /// Plan badge text, e.g. "Pro", "Edu", "AI Pro", "Free".

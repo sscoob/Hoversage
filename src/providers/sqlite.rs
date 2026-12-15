@@ -6,7 +6,7 @@ use std::{
 };
 use windows::{
     core::{s, w},
-    Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+    Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
 };
 
 type Open =
@@ -41,7 +41,7 @@ struct SqliteApi {
 fn api() -> Option<&'static SqliteApi> {
     static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+        let lib = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         macro_rules! f {
             ($name:expr, $t:ty) => {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(GetProcAddress(

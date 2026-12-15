@@ -93,89 +93,24 @@ pub(super) fn fetch_all(
     a: &Agent,
     home: &Path,
     skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<(ProviderSnapshot, bool)> {
-    let mut t3_profiles: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
-    for dir_name in ["claudeAgent", "claude"] {
-        for p in t3::discover_profiles(home, dir_name, &["claudeAgent", "claude"], "claudeAgent") {
-            if let Some(cdir) = claude_creds_dir(&p.dir) {
-                if !t3_profiles.iter().any(|(_, d)| d == &cdir) {
-                    t3_profiles.push((p, cdir));
-                }
-            }
-        }
-    }
-
-    let default_dir = home.join(".claude");
-    let default_tok = read(&default_dir.join(".credentials.json"))
-        .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned));
-
-    let mut default_label: Option<String> = None;
-    let mut seen_tokens: HashSet<String> = HashSet::new();
-    if let Some(tok) = &default_tok {
-        seen_tokens.insert(tok.clone());
-    }
-    let mut extra: Vec<(t3::T3Profile, PathBuf)> = Vec::new();
-    for (p, cdir) in t3_profiles {
-        let Some(tok) = read(&cdir.join(".credentials.json"))
-            .and_then(|v| string(&v["claudeAiOauth"]["accessToken"]).map(str::to_owned))
-        else {
-            continue;
-        };
-        if default_tok.as_deref() == Some(tok.as_str()) {
-            if default_label.is_none() {
-                default_label = p.display_name;
-            }
-            continue;
-        }
-        if seen_tokens.insert(tok) {
-            extra.push((p, cdir));
-        }
-    }
-
-    if extra.is_empty() {
-        let mut s = snapshot(ProviderId::Claude);
-        if skip_accounts.contains(&s.key()) {
-            return vec![(s, false)];
-        }
-        let res = fetch_dir(a, &default_dir, &mut s);
-        return vec![finish_probe(s, res)];
-    }
-
-    let mut targets: Vec<(ProviderSnapshot, PathBuf)> = Vec::new();
-    if default_tok.is_some() {
-        let mut s = snapshot(ProviderId::Claude);
-        if let Some(lbl) = default_label {
-            s.account_label = Some(lbl.clone());
-            s.name = lbl;
-        }
-        targets.push((s, default_dir));
-    }
-    for (idx, (p, cdir)) in extra.into_iter().enumerate() {
-        let label = p
-            .display_name
-            .unwrap_or_else(|| format!("Claude Code #{}", idx + 2));
-        targets.push((
-            snapshot_account(ProviderId::Claude, p.id, label),
-            cdir,
-        ));
-    }
-
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = targets
-            .into_iter()
-            .map(|(mut s, dir)| {
-                let skipped = skip_accounts.contains(&s.key());
-                scope.spawn(move || {
-                    if skipped {
-                        return (s, false);
-                    }
-                    let res = fetch_dir(a, &dir, &mut s);
-                    finish_probe(s, res)
-                })
-            })
-            .collect();
-        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-    })
+    let profiles = ["claudeAgent", "claude"].into_iter().flat_map(|dir| {
+        t3::discover_profiles(home, dir, &["claudeAgent", "claude"], "claudeAgent")
+    });
+    let targets = t3::account_targets(
+        ProviderId::Claude,
+        home.join(".claude"),
+        profiles,
+        skip_accounts,
+        aliases,
+        claude_creds_dir,
+        |dir| {
+            let data = read(&dir.join(".credentials.json"))?;
+            string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
+        },
+    );
+    t3::probe_targets(targets, |dir, s| fetch_dir(a, dir, s))
 }
 
 fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
@@ -361,11 +296,7 @@ mod tests {
         for (day, tokens) in &c.file.daily_tokens {
             logs::add_date(&mut summary, today, *day, *tokens);
         }
-        let sessions = c
-            .file
-            .daily_sessions
-            .get(&today)
-            .map_or(0, |s| s.len());
+        let sessions = c.file.daily_sessions.get(&today).map_or(0, |s| s.len());
         assert_eq!(
             (summary.today_tokens, summary.week_tokens, sessions),
             (10, 10, 1)
