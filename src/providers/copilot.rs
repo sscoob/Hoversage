@@ -88,6 +88,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         .into_iter()
         .filter_map(string)
         .find_map(|p| {
+            let p = p.to_ascii_lowercase();
             if p.contains("free") {
                 Some("Free")
             } else if p.contains("enterprise") {

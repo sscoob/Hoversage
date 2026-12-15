@@ -218,7 +218,7 @@ impl AnimState {
             e.from = if p >= 1.0 {
                 e.to
             } else {
-                e.from + (e.to - e.from) * ease_out_cubic(p)
+                e.from + (e.to - e.from) * ease_out_quint(p)
             };
             e.to = target;
             e.start = now;

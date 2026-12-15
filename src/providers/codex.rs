@@ -176,7 +176,11 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                     }
                 }
             }
-            Err(error)
+            Err(if error == "Account access denied" {
+                EXPIRED
+            } else {
+                error
+            })
         }
     }
 }

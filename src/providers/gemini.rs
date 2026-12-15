@@ -10,12 +10,26 @@ fn client() -> Option<(String, String)> {
             return Some(hit.clone());
         }
     }
-    let root = dirs::data_dir()?.join("npm/node_modules/@google");
-    let dirs = [
-        root.join("gemini-cli/bundle"),
-        root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/src/code_assist"),
-        root.join("gemini-cli-core/dist/src/code_assist"),
-    ];
+    let mut roots = Vec::new();
+    if let Some(data) = dirs::data_dir() {
+        roots.push(data.join("npm/node_modules/@google"));
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        roots.push(local.join("pnpm/global/5/node_modules/@google"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".bun/install/global/node_modules/@google"));
+    }
+    let dirs: Vec<_> = roots
+        .iter()
+        .flat_map(|root| {
+            [
+                root.join("gemini-cli/bundle"),
+                root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/src/code_assist"),
+                root.join("gemini-cli-core/dist/src/code_assist"),
+            ]
+        })
+        .collect();
     let found = dirs
         .iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())

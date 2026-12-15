@@ -78,6 +78,9 @@ fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let db = data_dir(home).join(app).join(format!("{app}.db"));
     if !db.is_file() {
+        if app == "kilo" && dirs::home_dir().is_some_and(|h| h == home) {
+            return roo::fetch_extension("kilocode.kilo-code", "Kilo", s);
+        }
         return Ok(());
     }
     let (today, week) = windows(Local::now()).ok_or(INVALID)?;

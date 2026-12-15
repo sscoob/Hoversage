@@ -94,23 +94,34 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
         .and_then(|a| a.split(':').nth(3))
         .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .unwrap_or("us-east-1");
-    let mut req = auth(
-        a.get(&format!("https://q.{region}.amazonaws.com/getUsageLimits")),
-        access,
-        "Hoversage",
-    )
-    .query("origin", "AI_EDITOR")
-    .query("resourceType", "AGENTIC_REQUEST");
-    if let Some(arn) = &arn {
-        req = req.query("profileArn", arn);
-    }
-    let data = response(req.call()).map_err(|e| {
-        if e == "Account access denied" {
-            EXPIRED
-        } else {
-            e
+    let call_api = |access: &str| {
+        let mut req = auth(
+            a.get(&format!("https://q.{region}.amazonaws.com/getUsageLimits")),
+            access,
+            "Hoversage",
+        )
+        .query("origin", "AI_EDITOR")
+        .query("resourceType", "AGENTIC_REQUEST");
+        if let Some(arn) = &arn {
+            req = req.query("profileArn", arn);
         }
-    })?;
+        response(req.call())
+    };
+    let data = match call_api(access) {
+        Err("Account access denied") => {
+            refresh(&dir);
+            let refreshed = token(&db).ok_or(EXPIRED)?;
+            let new_access = string(&refreshed["access_token"]).ok_or(EXPIRED)?;
+            call_api(new_access).map_err(|e| {
+                if e == "Account access denied" {
+                    EXPIRED
+                } else {
+                    e
+                }
+            })?
+        }
+        other => other?,
+    };
     parse(&data, s)
 }
 
@@ -176,6 +187,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
                 ));
             }
         }
+        let mut bonus_idx = 0usize;
         for b in item["bonuses"].as_array().into_iter().flatten() {
             if string(&b["status"]).is_some_and(|st| st != "ACTIVE") {
                 continue;
@@ -184,8 +196,15 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
                 first(b, &["currentUsageWithPrecision", "currentUsage"]),
                 first(b, &["usageLimitWithPrecision", "usageLimit"]).filter(|l| *l > 0.),
             ) {
+                bonus_idx += 1;
+                let base_label = string(&b["displayName"]).unwrap_or("Bonus");
+                let label = if bonus_idx == 1 || base_label != "Bonus" {
+                    base_label.to_owned()
+                } else {
+                    format!("Bonus {bonus_idx}")
+                };
                 s.bars.push(credit_bar(
-                    "Bonus",
+                    &label,
                     used,
                     limit,
                     epoch(&b["expiresAt"]).or_else(|| epoch(&b["expiryDate"])),
@@ -212,11 +231,12 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     }
     // Monthly plan credits first, then trial/bonus pools.
     s.bars
-        .sort_by_key(|b| matches!(b.label.as_str(), "Trial" | "Bonus"));
+        .sort_by_key(|b| b.label == "Trial" || b.label == "Bonus" || b.label.starts_with("Bonus "));
     if s.bars.is_empty() {
         s.note = Some("No active credit pools".into());
     }
-    s.status = if s.bars.iter().any(|b| b.used_percent >= 100.)
+    s.status = if !s.bars.is_empty()
+        && s.bars.iter().all(|b| b.used_percent >= 100.)
         && v["overageConfiguration"]["overageStatus"] != "ENABLED"
     {
         ProviderStatus::RateLimited
@@ -247,6 +267,29 @@ mod tests {
         assert_eq!(s.bars[1].detail.as_deref(), Some("120/500 credits"));
         assert_eq!(s.status, ProviderStatus::Connected);
         assert!(parse(&json!({}), &mut snapshot(ProviderId::Kiro)).is_err());
+
+        // An exhausted bonus pool does not rate-limit Kiro while monthly credits still remain,
+        // and multiple unnamed bonuses get distinct animation labels.
+        let mut partial = snapshot(ProviderId::Kiro);
+        parse(
+            &json!({
+                "overageConfiguration": {"overageStatus": "DISABLED"},
+                "usageBreakdownList": [{
+                    "currentUsageWithPrecision": 10.0,
+                    "usageLimitWithPrecision": 50.0,
+                    "displayNamePlural": "Credits",
+                    "bonuses": [
+                        {"status": "ACTIVE", "currentUsage": 100, "usageLimit": 100},
+                        {"status": "ACTIVE", "currentUsage": 20, "usageLimit": 100}
+                    ]
+                }]
+            }),
+            &mut partial,
+        )
+        .unwrap();
+        assert_eq!(partial.status, ProviderStatus::Connected);
+        assert_eq!(partial.bars[1].label, "Bonus");
+        assert_eq!(partial.bars[2].label, "Bonus 2");
     }
     #[test]
     fn token_expiry() {

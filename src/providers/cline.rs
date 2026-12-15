@@ -8,12 +8,21 @@ fn settings(home: &Path) -> Option<Value> {
 }
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let real_home = dirs::home_dir().is_some_and(|h| h == home);
     let Some(v) = settings(home) else {
-        return Ok(());
+        return if real_home {
+            roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)
+        } else {
+            Ok(())
+        };
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
     let Some(token) = string(&login["accessToken"]) else {
-        return Ok(());
+        return if real_home {
+            roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)
+        } else {
+            Ok(())
+        };
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
     if number(&login["expiresAt"])
@@ -54,7 +63,11 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
             e
         }
     })?;
-    parse(&data, s)
+    parse(&data, s)?;
+    if real_home {
+        let _ = roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s);
+    }
+    Ok(())
 }
 
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {

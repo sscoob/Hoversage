@@ -44,7 +44,10 @@ impl Task {
             .tokens
             .saturating_add(metrics.input.unwrap_or(0))
             .saturating_add(metrics.output.unwrap_or(0));
-        day.spend += metrics.cost.unwrap_or(0.).max(0.);
+        day.spend += metrics
+            .cost
+            .filter(|c| c.is_finite() && *c >= 0.)
+            .unwrap_or(0.);
     }
 }
 
@@ -75,8 +78,8 @@ impl<'de> Visitor<'de> for Task {
                     }
                 }
                 Some("api_req_finished") => {
+                    let end = metrics();
                     if let Some((date, start)) = pending.pop() {
-                        let end = metrics();
                         self.record(
                             date,
                             Metrics {
@@ -85,6 +88,8 @@ impl<'de> Visitor<'de> for Task {
                                 cost: end.cost.or(start.cost),
                             },
                         );
+                    } else if let Some(ts) = event.ts.and_then(DateTime::from_timestamp_millis) {
+                        self.record(logs::local_date(ts), end);
                     }
                 }
                 Some("condense_context") => {
@@ -122,6 +127,15 @@ struct CachedTask {
 }
 
 pub(super) fn fetch(s: &mut ProviderSnapshot) -> Result<()> {
+    fetch_extension("rooveterinaryinc.roo-cline", "Roo Code", s)
+}
+
+/// Scan Cline/Roo/Kilo-compatible VS Code extension `tasks/*/ui_messages.json` across editors.
+pub(super) fn fetch_extension(
+    ext_id: &str,
+    name: &'static str,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTask>>> = OnceLock::new();
     let Some(root) = dirs::config_dir() else {
         return Ok(());
@@ -130,11 +144,13 @@ pub(super) fn fetch(s: &mut ProviderSnapshot) -> Result<()> {
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    scan(&root, Local::now().date_naive(), &mut cache, s)
+    scan(&root, ext_id, name, Local::now().date_naive(), &mut cache, s)
 }
 
 fn scan(
     root: &Path,
+    ext_id: &str,
+    name: &'static str,
     today: NaiveDate,
     cache: &mut HashMap<PathBuf, CachedTask>,
     s: &mut ProviderSnapshot,
@@ -147,14 +163,24 @@ fn scan(
     // An editor migration can leave two copies of a task. Use the newest copy.
     let mut files = HashMap::new();
     let mut unreadable = 0u32;
+    let mut ext_roots = Vec::new();
     for host in ["Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium"] {
         let dir = root
             .join(host)
-            .join("User/globalStorage/rooveterinaryinc.roo-cline/tasks");
+            .join("User/globalStorage")
+            .join(ext_id)
+            .join("tasks");
+        ext_roots.push(dir.clone());
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("Cannot read Roo Code tasks"),
+            Err(_) => {
+                return Err(match name {
+                    "Roo Code" => "Cannot read Roo Code tasks",
+                    "Cline" => "Cannot read Cline tasks",
+                    _ => "Cannot read extension tasks",
+                });
+            }
         };
         detected = true;
         for entry in entries.flatten() {
@@ -214,23 +240,33 @@ fn scan(
         week_sessions += u64::from(this_week);
         active.insert(path);
     }
-    cache.retain(|p, _| active.contains(p));
+    cache.retain(|p, _| !ext_roots.iter().any(|r| p.starts_with(r)) || active.contains(p));
     if detected {
         if unreadable > 0 && active.is_empty() {
-            return Err("Roo Code task data unavailable");
+            return Err(match name {
+                "Roo Code" => "Roo Code task data unavailable",
+                "Cline" => "Cline task data unavailable",
+                _ => "Extension task data unavailable",
+            });
         }
         let partial = if unreadable > 0 {
             format!(" · {unreadable} unreadable")
         } else {
             String::new()
         };
-        s.note = Some(format!(
-            "Tasks {} today / {week_sessions} in 7d · ${today_spend:.2} today{partial}",
-            summary.today_sessions
-        ));
+        if s.note.is_none() {
+            s.note = Some(format!(
+                "Tasks {} today / {week_sessions} in 7d · ${today_spend:.2} today{partial}",
+                summary.today_sessions
+            ));
+        }
         s.local_tokens = Some(summary);
-        s.badge = Some(format!("${spend:.2} this week"));
-        s.status = ProviderStatus::Connected;
+        if s.badge.is_none() {
+            s.badge = Some(format!("${spend:.2} this week"));
+        }
+        if s.status == ProviderStatus::NotDetected {
+            s.status = ProviderStatus::Connected;
+        }
     }
     Ok(())
 }
@@ -250,7 +286,15 @@ mod tests {
         let today = logs::local_date(ts);
         let mut cache = HashMap::new();
         let mut s = snapshot(ProviderId::RooCode);
-        scan(&root, today, &mut cache, &mut s).unwrap();
+        scan(
+            &root,
+            "rooveterinaryinc.roo-cline",
+            "Roo Code",
+            today,
+            &mut cache,
+            &mut s,
+        )
+        .unwrap();
         assert_eq!(s.status, ProviderStatus::NotDetected);
         for editor in ["Code", "Cursor"] {
             let dir = root
@@ -260,10 +304,28 @@ mod tests {
             let data = json!([{"ts":ts.timestamp_millis(),"say":"api_req_started","text":json!({"tokensIn":4,"cost":0.25}).to_string()}]);
             fs::write(dir.join("ui_messages.json"), data.to_string()).unwrap();
         }
-        scan(&root, today, &mut cache, &mut s).unwrap();
+        scan(
+            &root,
+            "rooveterinaryinc.roo-cline",
+            "Roo Code",
+            today,
+            &mut cache,
+            &mut s,
+        )
+        .unwrap();
         assert_eq!(cache.len(), 1);
         assert_eq!(s.local_tokens.as_ref().unwrap().today_sessions, 1);
-        scan(&root, today.succ_opt().unwrap(), &mut cache, &mut s).unwrap();
+        s.badge = None;
+        s.note = None;
+        scan(
+            &root,
+            "rooveterinaryinc.roo-cline",
+            "Roo Code",
+            today.succ_opt().unwrap(),
+            &mut cache,
+            &mut s,
+        )
+        .unwrap();
         let totals = s.local_tokens.unwrap();
         assert_eq!((totals.today_tokens, totals.week_tokens), (0, 4));
         assert_eq!(s.badge.as_deref(), Some("$0.25 this week"));

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+
+- **Three new providers (19 total):**
+  - **Z.ai (GLM Coding Plan):** Tracks plan tier, 5h & weekly token quotas, MCP/tool limits, and reset timers via `ZAI_API_KEY` / `ZHIPU_API_KEY` (`api.z.ai` with `open.bigmodel.cn` fallback).
+  - **Synthetic:** Tracks subscription request quota, usage count, and renewal timer via `SYNTHETIC_API_KEY` (`/v2/quotas`).
+  - **Novita AI:** Tracks available USD balance plus cash/credit breakdown via `NOVITA_API_KEY` (`/openapi/v1/billing/balance/detail`).
+- **Expanded editor coverage for existing providers:**
+  - **Cline** now also reads local VS Code / Insiders / Cursor / Windsurf / VSCodium task telemetry (`saoudrizwan.claude-dev/tasks/`) alongside or in place of Cline CLI balance.
+  - **Kilo** now falls back to Kilo Code VS Code/Cursor extension tasks (`kilocode.kilo-code/tasks/`) when `kilo.db` is absent.
+  - **Moonshot (Kimi)** and **SiliconFlow** automatically fall back to their `.cn` regional endpoints on auth rejection, and **Gemini CLI** also detects pnpm and bun global installs for OAuth renewal.
+
+### Fixed
+
+- **Kiro:** Prevented exhausted Trial/Bonus pools from marking Kiro `RateLimited` while main monthly credits remain, disambiguated multiple active bonus bar labels so animations never collide, and added a 401 refresh retry via `kiro-cli whoami`.
+- **Codex:** Mapped `401`/`403` expired ChatGPT tokens to `EXPIRED` so stale cached bars remain visible until reset and prompt cleanly to reopen Codex.
+- **Cursor & Copilot:** Added `User-Agent` and token trimming to Cursor, prettified Cursor plan badges (`Pro+`, `Free Trial`, etc.), displayed `"Unlimited plan"` when `isUnlimited` has no bars, and made Copilot plan matching case-insensitive.
+- **OpenRouter, DeepSeek & Roo Code:** Normalized `-0.00` and clamped negative `limit_remaining` on OpenRouter, accepted any 3-letter ISO currency code on DeepSeek, guarded `cost` finiteness and standalone `api_req_finished` events in Roo Code, and scoped extension task caches per extension ID.
+- **UI & Config hardening:** Fixed `AnimState::bar` mid-tween retargeting curve (`ease_out_cubic` -> `ease_out_quint`) for continuous transitions and clamped `refresh_interval_secs` (`30..=3600`) on config load.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added

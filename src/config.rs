@@ -251,6 +251,11 @@ impl AppConfig {
             return Self::default();
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.refresh_interval_secs = if cfg.refresh_interval_secs == 0 {
+            120
+        } else {
+            cfg.refresh_interval_secs.clamp(30, 3600)
+        };
         cfg.window_opacity = normalize_opacity(cfg.window_opacity);
         cfg.custom_height_dip = cfg
             .custom_height_dip

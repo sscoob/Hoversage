@@ -1,6 +1,6 @@
 # Hoversage
 
-**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 16 providers.**
+**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 19 providers.**
 
 Stop opening five different agentic AI apps just to check your quota limits. Hoversage works both as a **real Windows desktop app** searchable in **Windows Search** (stays open on screen when you click elsewhere, sits in Taskbar & Alt+Tab, pins Always on Top, resizes vertically) and as a **quiet system tray monitor** (hover for an instant summary tooltip, close to tray anytime, boots silently to tray with Windows).
 
@@ -28,16 +28,19 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 | **GitHub Copilot** | Plan tier, Chat / Completions / Premium quota snapshots, monthly reset date | `GITHUB_TOKEN`, Copilot `apps.json`/`hosts.json`, or `gh auth token` |
 | **Gemini CLI** | Cloud Code Assist quota pools when Gemini CLI uses "Login with Google" | `~/.gemini/oauth_creds.json` + `~/.gemini/settings.json` |
 | **Kiro** | Plan tier, monthly credits used of your allowance (plus trial/bonus credits), reset date | Kiro CLI login (`%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, read-only) |
-| **Cline** | Pay-as-you-go credit balance in dollars, same as the Cline app | `~/.cline/data/settings/providers.json` |
+| **Cline** | Pay-as-you-go credit balance in dollars plus local VS Code/Cursor/Windsurf task tokens & spend | `~/.cline/data/settings/providers.json` + `%APPDATA%\{editor}\User\globalStorage\saoudrizwan.claude-dev\tasks\` |
 | **Mistral Vibe** | Plan tier (links directly to `console.mistral.ai`) | Windows Credential Manager (`ai.mistral.vibe`) or `MISTRAL_API_KEY` |
 | **OpenCode** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/opencode/opencode.db` (read-only) |
-| **Kilo** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/kilo/kilo.db` (read-only) |
+| **Kilo** | Today & 7d tokens, today's sessions, and spend this week | `~/.local/share/kilo/kilo.db` (read-only) or Kilo Code VS Code/Cursor extension tasks |
 | **Cursor** | Membership and available credit or legacy request limits | Cursor’s `User/globalStorage/state.vscdb` in roaming app data (read-only) |
 | **OpenRouter** | Key tier, cap, remaining allowance and daily, weekly and monthly spend. Management keys can also show account balance. | `OPENROUTER_API_KEY` |
 | **DeepSeek** | Available, granted and topped-up balances by currency | `DEEPSEEK_API_KEY` |
 | **Roo Code** | Local tokens, active tasks and recorded spend today and over seven local calendar days | `%APPDATA%\{editor}\User\globalStorage\rooveterinaryinc.roo-cline\tasks\*\ui_messages.json` in Code, Code Insiders, Cursor, Windsurf or VSCodium |
-| **Moonshot (Kimi)** | Available balance on the international platform | `MOONSHOT_API_KEY` |
-| **SiliconFlow** | Total credits on the Asia-Pacific API | `SILICONFLOW_API_KEY` |
+| **Moonshot (Kimi)** | Available balance (international `.ai` with `.cn` regional fallback) | `MOONSHOT_API_KEY` |
+| **SiliconFlow** | Total credits (Asia-Pacific `.com` with `.cn` regional fallback) | `SILICONFLOW_API_KEY` |
+| **Z.ai (GLM)** | Coding plan tier, 5h/weekly token quotas, MCP/tool limits, and reset timers (`.ai` with `open.bigmodel.cn` fallback) | `ZAI_API_KEY` or `ZHIPU_API_KEY` |
+| **Synthetic** | Subscription request quota bar, request count, and renewal timer | `SYNTHETIC_API_KEY` |
+| **Novita AI** | Available USD balance with cash & credit breakdown | `NOVITA_API_KEY` |
 
 Cursor uses its signed-in [dashboard](https://cursor.com/dashboard?tab=usage). Its individual usage routes can change with the dashboard. Roo Code reads task events locally and caches only per-day totals in memory. Its accounting follows [Roo Code’s request consolidation](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateApiRequests.ts) and [token accounting](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateTokenUsage.ts).
 

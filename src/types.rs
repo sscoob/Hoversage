@@ -36,6 +36,9 @@ providers! {
     RooCode("roo_code", "Roo Code", "Roo", None),
     Moonshot("moonshot", "Moonshot (Kimi)", "Kimi", Some("https://platform.kimi.ai/console/account")),
     SiliconFlow("siliconflow", "SiliconFlow", "SiliconFlow", Some("https://cloud.siliconflow.com")),
+    Zai("zai", "Z.ai (GLM)", "Z.ai", Some("https://z.ai/manage-apikey/subscription")),
+    Synthetic("synthetic", "Synthetic", "Synthetic", Some("https://synthetic.new/billing")),
+    Novita("novita", "Novita AI", "Novita", Some("https://novita.ai/billing")),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

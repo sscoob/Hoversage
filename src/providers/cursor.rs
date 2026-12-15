@@ -32,14 +32,19 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
         "SELECT coalesce((SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'), '')",
     )
     .ok_or("Cursor usage database unavailable")?;
+    let token = token.trim();
     if token.is_empty() {
         return Ok(());
     }
-    let id = user_id(&token).ok_or("Invalid Cursor session")?;
+    let id = user_id(token).ok_or("Invalid Cursor session")?;
     let cookie = format!("WorkosCursorSessionToken={id}%3A%3A{token}");
     let get = |req: ureq::Request| {
         response(
             req.set("Cookie", &cookie)
+                .set(
+                    "User-Agent",
+                    concat!("Hoversage/", env!("CARGO_PKG_VERSION")),
+                )
                 .set("Accept", "application/json")
                 .call(),
         )
@@ -61,6 +66,19 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     Ok(())
 }
 
+fn format_plan(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "free" => "Free".into(),
+        "free_trial" => "Free Trial".into(),
+        "pro" => "Pro".into(),
+        "pro_plus" => "Pro+".into(),
+        "ultra" => "Ultra".into(),
+        "business" => "Business".into(),
+        "enterprise" => "Enterprise".into(),
+        _ => raw.replace('_', " "),
+    }
+}
+
 fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
     s.plan = string(&v["membershipType"])
         .filter(|p| {
@@ -68,7 +86,7 @@ fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
                 && p.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b" -_+".contains(&b))
         })
-        .map(str::to_owned);
+        .map(format_plan);
     let reset = date(&v["billingCycleEnd"]);
     for (field, label) in [
         ("plan", "Included credits"),
@@ -88,6 +106,9 @@ fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
                 amount.map(|(used, limit)| format!("${:.2} / ${:.2}", used / 100., limit / 100.));
             s.bars.push(b);
         }
+    }
+    if s.bars.is_empty() && v["isUnlimited"] == true {
+        s.note = Some("Unlimited plan".into());
     }
 }
 
@@ -114,6 +135,7 @@ mod tests {
             &mut s,
             &json!({"membershipType":"pro","individualUsage":{"plan":{"used":500,"limit":2000},"onDemand":{"enabled":false,"limit":100,"used":0}}}),
         );
+        assert_eq!(s.plan.as_deref(), Some("Pro"));
         assert_eq!(s.bars.len(), 1);
         assert_eq!(s.bars[0].used_percent, 25.);
         assert_eq!(s.bars[0].detail.as_deref(), Some("$5.00 / $20.00"));
@@ -123,6 +145,14 @@ mod tests {
             None,
         );
         assert_eq!(s.bars[1].used_percent, 10.);
+
+        let mut unlimited = snapshot(ProviderId::Cursor);
+        parse_summary(
+            &mut unlimited,
+            &json!({"membershipType":"pro_plus","isUnlimited":true}),
+        );
+        assert_eq!(unlimited.plan.as_deref(), Some("Pro+"));
+        assert_eq!(unlimited.note.as_deref(), Some("Unlimited plan"));
     }
 
     #[test]

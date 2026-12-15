@@ -165,7 +165,10 @@ fn probe(
                 ProviderId::OpenRouter
                 | ProviderId::DeepSeek
                 | ProviderId::Moonshot
-                | ProviderId::SiliconFlow => balance::fetch(a, &mut s),
+                | ProviderId::SiliconFlow
+                | ProviderId::Zai
+                | ProviderId::Synthetic
+                | ProviderId::Novita => balance::fetch(a, &mut s),
                 ProviderId::Cline => cline::fetch(a, home, &mut s),
                 ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
                 ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),
