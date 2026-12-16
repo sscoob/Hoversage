@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-16
+
+### Added
+
+- **Antigravity, Cline CLI & Gemini CLI Token Counting:**
+  - **Google Antigravity:** Scans per-profile `antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (plus standalone `~/.gemini/antigravity/brain/`) with mtime/size caching so every Antigravity account's Today / 7d / 30d tokens appear on its card and count toward **Total Tokens**.
+  - **Cline CLI:** Scans `~/.cline/data/sessions/*/*.json` (`aggregateUsage` / `usage`) and merges with VS Code/Cursor Cline extension tasks for full Today / 7d / 30d token counts.
+  - **Gemini CLI:** Scans `~/.gemini/tmp/*/chats/*.json` for Today / 7d / 30d local token counts.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added

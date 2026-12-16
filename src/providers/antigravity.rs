@@ -1,15 +1,132 @@
 use super::*;
+use chrono::{Local, NaiveDate};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::SystemTime,
 };
 use std::{os::windows::process::CommandExt, process::Command};
+
+#[derive(Default, Clone)]
+struct TranscriptCounts {
+    daily_tokens: HashMap<NaiveDate, u64>,
+    active_days: HashSet<NaiveDate>,
+}
+
+struct CachedTranscript {
+    len: u64,
+    modified: SystemTime,
+    counts: TranscriptCounts,
+}
+
+static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscript>>> = OnceLock::new();
+
+fn parse_transcript(path: &Path) -> TranscriptCounts {
+    let mut counts = TranscriptCounts::default();
+    logs::scan(path, "\"input_tokens\"", |row| {
+        let Some(ts) = date(&row["created_at"]) else {
+            return;
+        };
+        let total = [
+            "input_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            "output_tokens",
+            "thinking_tokens",
+        ]
+        .iter()
+        .filter_map(|k| row[k].as_u64())
+        .fold(0u64, u64::saturating_add);
+        if total == 0 {
+            return;
+        }
+        let day = logs::local_date(ts);
+        let entry = counts.daily_tokens.entry(day).or_default();
+        *entry = entry.saturating_add(total);
+        counts.active_days.insert(day);
+    });
+    counts
+}
+
+fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
+    let cache_lock = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut seen_paths = HashSet::new();
+    let mut stamps = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for stamp in logs::recent(root, 4) {
+            if stamp
+                .path
+                .file_name()
+                .is_some_and(|n| n == "transcript.jsonl")
+                && seen_paths.insert(stamp.path.clone())
+            {
+                stamps.push(stamp);
+            }
+        }
+    }
+    if stamps.is_empty() {
+        return TokenSummary::default();
+    }
+
+    let mut to_parse = Vec::new();
+    let mut all_counts = Vec::with_capacity(stamps.len());
+    {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for stamp in stamps {
+            if let Some(hit) = cache
+                .get(&stamp.path)
+                .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
+            {
+                all_counts.push(hit.counts.clone());
+            } else {
+                to_parse.push(stamp);
+            }
+        }
+    }
+
+    let mut newly_parsed = Vec::with_capacity(to_parse.len());
+    for stamp in to_parse {
+        let counts = parse_transcript(&stamp.path);
+        all_counts.push(counts.clone());
+        newly_parsed.push((stamp, counts));
+    }
+
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (stamp, counts) in newly_parsed {
+            cache.insert(
+                stamp.path,
+                CachedTranscript {
+                    len: stamp.len,
+                    modified: stamp.modified,
+                    counts,
+                },
+            );
+        }
+        cache.retain(|path, _| !roots.iter().any(|r| path.starts_with(r)) || seen_paths.contains(path));
+    }
+
+    let mut summary = TokenSummary::default();
+    for tc in all_counts {
+        for (day, tokens) in tc.daily_tokens {
+            logs::add_date(&mut summary, today, day, tokens);
+        }
+        if tc.active_days.contains(&today) {
+            summary.today_sessions = summary.today_sessions.saturating_add(1);
+        }
+    }
+    summary
+}
 
 #[derive(Deserialize, PartialEq, Eq, Hash, Clone)]
 struct Config {
@@ -222,6 +339,14 @@ fn fetch_t3_profile(
     profile: &t3::T3Profile,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
+    let mut brain_roots = vec![profile.dir.join("antigravity-acp/brain")];
+    if profile.is_primary {
+        brain_roots.push(home.join(".gemini/antigravity/brain"));
+    }
+    let tok = scan_antigravity_logs(&brain_roots, Local::now().date_naive());
+    if tok.has_any() {
+        s.local_tokens = Some(tok);
+    }
     let key = s.key();
     if headless_profile_quota(a, home, &profile.dir, &key, s).is_some() {
         return Ok(());
@@ -244,6 +369,13 @@ fn fetch_t3_profile(
 }
 
 fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let tok = scan_antigravity_logs(
+        &[home.join(".gemini/antigravity/brain")],
+        Local::now().date_naive(),
+    );
+    if tok.has_any() {
+        s.local_tokens = Some(tok);
+    }
     if desktop_quota(a, home, None, s).is_some() || headless_standalone_quota(a, home, s).is_some() {
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {

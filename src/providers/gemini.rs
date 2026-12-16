@@ -1,4 +1,97 @@
 use super::*;
+use chrono::{Local, NaiveDate};
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+struct CachedChat {
+    len: u64,
+    modified: SystemTime,
+    daily_tokens: HashMap<NaiveDate, u64>,
+    active_days: HashSet<NaiveDate>,
+}
+
+static CHAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedChat>>> = OnceLock::new();
+
+fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
+    let tmp_dir = gemini_dir.join("tmp");
+    let Ok(projects) = std::fs::read_dir(&tmp_dir) else {
+        return TokenSummary::default();
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(31 * 86400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let cache_lock = CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut active = HashSet::new();
+    let mut summary = TokenSummary::default();
+    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for proj in projects.flatten() {
+        let chats_dir = proj.path().join("chats");
+        let Ok(files) = std::fs::read_dir(&chats_dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            if modified < cutoff {
+                continue;
+            }
+            let len = meta.len();
+            active.insert(path.clone());
+            if !cache
+                .get(&path)
+                .is_some_and(|c| c.len == len && c.modified == modified)
+            {
+                let Some(v) = read(&path) else { continue };
+                let mut daily_tokens: HashMap<NaiveDate, u64> = HashMap::new();
+                let mut active_days = HashSet::new();
+                for msg in v["messages"].as_array().into_iter().flatten() {
+                    let Some(ts) = date(&msg["timestamp"]) else {
+                        continue;
+                    };
+                    let tok = &msg["tokens"];
+                    if !tok.is_object() {
+                        continue;
+                    }
+                    let total = tok["total"].as_u64().unwrap_or_else(|| {
+                        ["input", "output", "cached", "thoughts", "tool"]
+                            .iter()
+                            .filter_map(|k| tok[k].as_u64())
+                            .fold(0u64, u64::saturating_add)
+                    });
+                    if total > 0 {
+                        let day = logs::local_date(ts);
+                        let entry = daily_tokens.entry(day).or_default();
+                        *entry = entry.saturating_add(total);
+                        active_days.insert(day);
+                    }
+                }
+                cache.insert(
+                    path.clone(),
+                    CachedChat {
+                        len,
+                        modified,
+                        daily_tokens,
+                        active_days,
+                    },
+                );
+            }
+            if let Some(hit) = cache.get(&path) {
+                for (&day, &tokens) in &hit.daily_tokens {
+                    logs::add_date(&mut summary, today, day, tokens);
+                }
+                if hit.active_days.contains(&today) {
+                    summary.today_sessions = summary.today_sessions.saturating_add(1);
+                }
+            }
+        }
+    }
+    cache.retain(|p, _| !p.starts_with(&tmp_dir) || active.contains(p));
+    summary
+}
 
 /// Gemini CLI's own OAuth client, read from its installed code (needed to renew its login).
 /// Only caches a found client so installing Gemini CLI after Hoversage starts still works.
@@ -105,6 +198,10 @@ fn renew(a: &Agent, refresh: &str, now: i64) -> Result<String> {
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let dir = home.join(".gemini");
+    let tok = scan_gemini_chats(&dir, Local::now().date_naive());
+    if tok.has_any() {
+        s.local_tokens = Some(tok);
+    }
     if !google_login(&read(&dir.join("settings.json")).unwrap_or_default()) {
         return Ok(());
     }
