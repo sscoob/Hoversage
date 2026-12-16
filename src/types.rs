@@ -76,7 +76,15 @@ impl UsageBar {
 pub struct TokenSummary {
     pub today_tokens: u64,
     pub week_tokens: u64,
+    #[serde(default)]
+    pub month_tokens: u64,
     pub today_sessions: u32,
+}
+
+impl TokenSummary {
+    pub fn has_any(&self) -> bool {
+        self.today_tokens > 0 || self.week_tokens > 0 || self.month_tokens > 0
+    }
 }
 
 /// Compact stable hash of `ProviderSnapshot::key()` for `Copy` UI actions & animation keys.

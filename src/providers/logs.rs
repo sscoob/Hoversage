@@ -18,7 +18,7 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
     let mut files = Vec::new();
     let mut dirs = vec![(root.to_path_buf(), depth)];
     let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(8 * 86400))
+        .checked_sub(Duration::from_secs(31 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     while let Some((dir, levels)) = dirs.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -73,6 +73,9 @@ pub(super) fn add_date(
     tokens: u64,
 ) -> bool {
     let days = (today - date).num_days();
+    if (0..30).contains(&days) {
+        summary.month_tokens = summary.month_tokens.saturating_add(tokens);
+    }
     if (0..7).contains(&days) {
         summary.week_tokens = summary.week_tokens.saturating_add(tokens);
     }
@@ -106,7 +109,7 @@ mod tests {
         )
         .unwrap();
         let file = File::create(&old).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(9 * 86400))
+        file.set_modified(SystemTime::now() - Duration::from_secs(35 * 86400))
             .unwrap();
         drop(file);
         let files = recent(&root, 1);

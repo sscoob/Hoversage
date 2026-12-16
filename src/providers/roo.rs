@@ -192,7 +192,7 @@ fn scan(
             let modified = meta.modified().map_err(|_| INVALID)?;
             if modified
                 .elapsed()
-                .is_ok_and(|age| age > Duration::from_secs(8 * 86400))
+                .is_ok_and(|age| age > Duration::from_secs(31 * 86400))
             {
                 continue;
             }

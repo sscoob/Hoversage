@@ -183,11 +183,12 @@ pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
         out.push_str(&format!("  {note}\n"));
     }
     if let Some(t) = &p.local_tokens {
-        if t.week_tokens > 0 {
+        if t.has_any() {
             out.push_str(&format!(
-                "  Tokens: {} today, {} in 7 days\n",
+                "  Tokens: {} today, {} in 7d, {} in 30d\n",
                 format_tokens(t.today_tokens),
-                format_tokens(t.week_tokens)
+                format_tokens(t.week_tokens),
+                format_tokens(t.month_tokens),
             ));
         }
     }

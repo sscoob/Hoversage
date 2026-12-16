@@ -94,6 +94,33 @@ impl SortOrder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenPeriod {
+    #[default]
+    Today,
+    Week,
+    Month,
+}
+
+impl TokenPeriod {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Today => Self::Week,
+            Self::Week => Self::Month,
+            Self::Month => Self::Today,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Week => "7d",
+            Self::Month => "30d",
+        }
+    }
+}
+
 fn deserialize_provider_set<'de, D>(deserializer: D) -> Result<HashSet<ProviderId>, D::Error>
 where
     D: Deserializer<'de>,
@@ -160,6 +187,12 @@ pub struct AppConfig {
     /// Optional user-resized window height in DIPs (double-click header to reset).
     #[serde(default)]
     pub custom_height_dip: Option<f32>,
+    /// Show aggregated Total Tokens summary card at top of dashboard.
+    #[serde(default = "yes")]
+    pub show_total_tokens: bool,
+    /// Active token time window (Today / 7d / 30d) for total & per-provider readouts.
+    #[serde(default)]
+    pub token_period: TokenPeriod,
 }
 
 fn yes() -> bool {
@@ -188,6 +221,8 @@ impl Default for AppConfig {
             hidden_profile_aliases: HashMap::new(),
             collapsed_providers: HashSet::new(),
             custom_height_dip: None,
+            show_total_tokens: true,
+            token_period: TokenPeriod::Today,
         }
     }
 }

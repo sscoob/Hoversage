@@ -12,7 +12,7 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
 - **Single standalone executable, about 2 MiB** — Uses Windows system libraries and an embedded multi-size icon. Hiding or minimizing the window releases its Direct2D target.
 - **Zero-config multi-account auto-detection** — Reads existing local credentials from your installed AI tools automatically, including multiple accounts of the same provider configured in T3 Code (such as multiple Google Antigravity, Claude Code, or Codex profiles), each shown as its own card with its T3 Code display name.
-- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Sort by Tightest / Soonest reset, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Global hotkey (`Ctrl+Alt+H`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, and a built-in keyboard shortcut sheet (`?`).
+- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Total Tokens summary (`Today` / `7d` / `30d` toggleable across all providers), Sort by Tightest / Soonest reset, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Global hotkey (`Ctrl+Alt+H`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, and a built-in keyboard shortcut sheet (`?`).
 - **Smooth native animations** — Cards slide in, bars and numbers tween smoothly, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
 - **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (toggle in Settings or tray menu).
 - **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, caches unchanged local JSONL logs in memory, and never fetches hidden providers.
@@ -88,6 +88,7 @@ cargo test
 | `O` | Cycle sort order (Default / Tightest / Soonest reset) |
 | `T` | Switch Dark / Light theme |
 | `P` | Switch `% Used` / `% Remaining` |
+| `K` | Switch token window (`Today` / `7d` / `30d`) |
 | `[` / `]` | Decrease / increase window opacity |
 | `/` or `Ctrl+F` | Filter providers by name |
 | `Ctrl+C` | Copy full usage summary |

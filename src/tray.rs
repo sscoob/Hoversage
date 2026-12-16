@@ -1203,6 +1203,24 @@ impl AppState {
                 self.add_or_update_tray(false);
                 self.request_repaint();
             }
+            UiAction::SetTokenPeriod(period) => {
+                if self.config.token_period != period {
+                    self.config.token_period = period;
+                    self.config.save();
+                    self.show_flash(format!("Tokens: {}", period.label()));
+                }
+            }
+            UiAction::CycleTokenPeriod => {
+                self.config.token_period = self.config.token_period.cycle();
+                self.config.save();
+                self.show_flash(format!("Tokens: {}", self.config.token_period.label()));
+            }
+            UiAction::ToggleShowTotalTokens => {
+                self.config.show_total_tokens = !self.config.show_total_tokens;
+                self.config.save();
+                self.position_and_resize(Place::Keep, false);
+                self.request_repaint();
+            }
             UiAction::CycleSortOrder => {
                 self.config.sort_order = self.config.sort_order.cycle();
                 self.config.save();
@@ -2002,6 +2020,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 k if k == u16::from(b'P') && !ctrl && first => {
                     state.handle_action(UiAction::TogglePercentDisplay);
+                }
+                k if k == u16::from(b'K') && !ctrl && first => {
+                    state.handle_action(UiAction::CycleTokenPeriod);
                 }
                 k if k == VK_OEM_4.0 && !ctrl && first => {
                     state.config.step_opacity(false);

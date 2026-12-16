@@ -1,4 +1,4 @@
-use crate::config::{AccentColor, AppConfig, PercentDisplay, SortOrder, ThemeMode};
+use crate::config::{AccentColor, AppConfig, PercentDisplay, SortOrder, ThemeMode, TokenPeriod};
 use crate::report_text;
 use crate::types::{
     format_percent, format_reset_at, format_reset_countdown, format_tokens, AccountKey, ProviderId,
@@ -53,9 +53,10 @@ const PAD_X: f32 = 16.0;
 const CARD_GAP: f32 = 10.0;
 const COMPACT_CARD_GAP: f32 = 7.0;
 const FILTER_BAR_H: f32 = 36.0;
+const TOTAL_TOKENS_CARD_H: f32 = 54.0;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
-const DISPLAY_PREFS_COUNT: usize = 7;
+const DISPLAY_PREFS_COUNT: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -78,6 +79,9 @@ pub enum UiAction {
     MinimizeWindow,
     ClosePopup,
     TogglePercentDisplay,
+    SetTokenPeriod(TokenPeriod),
+    CycleTokenPeriod,
+    ToggleShowTotalTokens,
     CycleSortOrder,
     CycleRefreshInterval,
     ToggleAutostart,
@@ -354,6 +358,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("O", "Cycle card sort order"),
     ("T", "Switch Dark / Light theme"),
     ("P", "Switch % Used / % Remaining"),
+    ("K", "Switch token window (Today / 7d / 30d)"),
     ("[  /  ]", "Adjust window opacity"),
     ("/  or  Ctrl + F", "Filter providers"),
     ("Ctrl + C", "Copy full usage summary"),
@@ -644,6 +649,9 @@ impl D2dRenderer {
             CARD_GAP
         };
         let mut h = 10.0 + filter_h;
+        if config.show_total_tokens && total_tokens_summary(visible).is_some() {
+            h += TOTAL_TOKENS_CARD_H + gap;
+        }
         for (idx, p) in visible.iter().enumerate() {
             if idx > 0 {
                 h += gap;
@@ -1426,6 +1434,153 @@ impl D2dRenderer {
         let gap = if compact { COMPACT_CARD_GAP } else { CARD_GAP };
         let mut reveal_busy = false;
 
+        if state.config.show_total_tokens {
+            if let Some((today_tok, week_tok, month_tok, count)) = total_tokens_summary(visible) {
+                let card_rect = D2D_RECT_F {
+                    left: PAD_X,
+                    top: y,
+                    right: w - PAD_X,
+                    bottom: y + TOTAL_TOKENS_CARD_H,
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: card_rect,
+                    radiusX: 11.0,
+                    radiusY: 11.0,
+                };
+                rt.FillRoundedRectangle(&rr, &b.card);
+                rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+
+                let active_period = state.config.token_period;
+                let active_total = match active_period {
+                    TokenPeriod::Today => today_tok,
+                    TokenPeriod::Week => week_tok,
+                    TokenPeriod::Month => month_tok,
+                };
+
+                // Segmented Today / 7d / 30d toggle on the right
+                let seg_h = 24.0;
+                let seg_top = card_rect.top + (TOTAL_TOKENS_CARD_H - seg_h) * 0.5;
+                let seg_widths: [(TokenPeriod, f32); 3] = [
+                    (TokenPeriod::Today, 44.0),
+                    (TokenPeriod::Week, 32.0),
+                    (TokenPeriod::Month, 36.0),
+                ];
+                let seg_gap = 2.0;
+                let seg_pad = 3.0;
+                let group_w =
+                    seg_widths.iter().map(|(_, sw)| *sw).sum::<f32>() + seg_gap * 2.0 + seg_pad * 2.0;
+                let group_rect = D2D_RECT_F {
+                    left: card_rect.right - 12.0 - group_w,
+                    top: seg_top - seg_pad,
+                    right: card_rect.right - 12.0,
+                    bottom: seg_top + seg_h + seg_pad,
+                };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: group_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &b.track,
+                );
+
+                let mut sx = group_rect.left + seg_pad;
+                for (period, sw) in seg_widths {
+                    let sr = D2D_RECT_F {
+                        left: sx,
+                        top: seg_top,
+                        right: sx + sw,
+                        bottom: seg_top + seg_h,
+                    };
+                    let action = UiAction::SetTokenPeriod(period);
+                    let selected = active_period == period;
+                    let hovered = is_hovered(body_hover, sr);
+                    let focused = state.focused_action == Some(action);
+                    let srr = D2D1_ROUNDED_RECT {
+                        rect: sr,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    if selected {
+                        rt.FillRoundedRectangle(&srr, &b.accent_bg);
+                        rt.DrawRoundedRectangle(&srr, &b.accent, 1.0, None);
+                    } else if hovered || focused {
+                        rt.FillRoundedRectangle(&srr, &b.pill_bg);
+                        if focused {
+                            rt.DrawRoundedRectangle(&srr, &b.accent, 1.0, None);
+                        }
+                    }
+                    draw_text(
+                        rt,
+                        period.label(),
+                        &self.fmt_pill,
+                        sr,
+                        if selected {
+                            &b.accent_text
+                        } else if hovered {
+                            &b.text_pri
+                        } else {
+                            &b.text_muted
+                        },
+                    );
+                    hit_zones.push(HitZone { rect: sr, action });
+                    sx += sw + seg_gap;
+                }
+
+                // Left side: label + total count + contributing provider count
+                let left_r = group_rect.left - 8.0;
+                draw_text(
+                    rt,
+                    "TOTAL TOKENS",
+                    &self.fmt_section,
+                    D2D_RECT_F {
+                        left: card_rect.left + 13.0,
+                        top: card_rect.top + 8.0,
+                        right: left_r,
+                        bottom: card_rect.top + 22.0,
+                    },
+                    &b.text_muted,
+                );
+                let total_label = format!("{} tok", format_tokens(active_total));
+                let total_w =
+                    measure_text_width(&self.dwrite_factory, &total_label, &self.fmt_card_title);
+                draw_text(
+                    rt,
+                    &total_label,
+                    &self.fmt_card_title,
+                    D2D_RECT_F {
+                        left: card_rect.left + 13.0,
+                        top: card_rect.top + 24.0,
+                        right: (card_rect.left + 13.0 + total_w + 4.0).min(left_r),
+                        bottom: card_rect.top + 46.0,
+                    },
+                    &b.text_pri,
+                );
+                let sub_left = card_rect.left + 13.0 + total_w + 6.0;
+                if sub_left + 36.0 < left_r {
+                    let sub = format!(
+                        "· {} {}",
+                        count,
+                        if count == 1 { "tool" } else { "tools" }
+                    );
+                    draw_text(
+                        rt,
+                        &sub,
+                        &self.fmt_small,
+                        D2D_RECT_F {
+                            left: sub_left,
+                            top: card_rect.top + 27.0,
+                            right: left_r,
+                            bottom: card_rect.top + 44.0,
+                        },
+                        &b.text_muted,
+                    );
+                }
+
+                y += TOTAL_TOKENS_CARD_H + gap;
+            }
+        }
+
         for (idx, provider) in visible.iter().enumerate() {
             if idx > 0 {
                 y += gap;
@@ -1438,7 +1593,7 @@ impl D2dRenderer {
                 20.0,
                 state.reduced_motion,
             );
-            let expanded_h = expanded_card_height(provider, compact);
+            let expanded_h = expanded_card_height(provider, compact, state.config.token_period);
             let ch = expanded_h + (38.0 - expanded_h) * collapse_t;
             let shown = reveal(state.intro_t, idx, state.reduced_motion);
             if shown < 1.0 {
@@ -1996,10 +2151,11 @@ impl D2dRenderer {
                 }
 
                 // Footer lines (suppressed in compact mode when bars are already present)
-                for (line, foot_text) in card_footer_lines(provider, compact)
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
+                for (line, foot_text) in
+                    card_footer_lines(provider, compact, state.config.token_period)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
                 {
                     let ftop = row_y + 1.0 + line as f32 * 16.0;
                     let foot_r = D2D_RECT_F {
@@ -2141,6 +2297,20 @@ impl D2dRenderer {
                     swatch: false,
                 },
                 UiAction::TogglePercentDisplay,
+            ),
+            (
+                "Total Tokens Summary",
+                PrefControl::Toggle(state.config.show_total_tokens),
+                UiAction::ToggleShowTotalTokens,
+            ),
+            (
+                "Token Window",
+                PrefControl::Pill {
+                    text: state.config.token_period.label().to_string(),
+                    accent: state.config.token_period != TokenPeriod::Today,
+                    swatch: false,
+                },
+                UiAction::CycleTokenPeriod,
             ),
             (
                 "Card Order",
@@ -2950,17 +3120,50 @@ unsafe fn veil_section(
     }
 }
 
-fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<String>; 2] {
+fn total_tokens_summary(visible: &[&ProviderSnapshot]) -> Option<(u64, u64, u64, usize)> {
+    let mut today = 0u64;
+    let mut week = 0u64;
+    let mut month = 0u64;
+    let mut count = 0usize;
+    for p in visible {
+        if let Some(tok) = &p.local_tokens {
+            today = today.saturating_add(tok.today_tokens);
+            week = week.saturating_add(tok.week_tokens);
+            month = month.saturating_add(tok.month_tokens);
+            count += 1;
+        }
+    }
+    (count > 0).then_some((today, week, month, count))
+}
+
+fn card_footer_lines(
+    p: &ProviderSnapshot,
+    compact: bool,
+    period: TokenPeriod,
+) -> [Option<String>; 2] {
     if compact && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
         return [None, None];
     }
     let tokens = p.local_tokens.as_ref().and_then(|tok| {
-        (tok.today_tokens > 0 || tok.week_tokens > 0).then(|| {
-            format!(
-                "Today {} tok · 7d {} tok",
+        tok.has_any().then(|| match period {
+            TokenPeriod::Today => format!(
+                "Today {} tok · 7d {} · 30d {}",
                 format_tokens(tok.today_tokens),
-                format_tokens(tok.week_tokens)
-            )
+                format_tokens(tok.week_tokens),
+                format_tokens(tok.month_tokens),
+            ),
+            TokenPeriod::Week => format!(
+                "7d {} tok · Today {} · 30d {}",
+                format_tokens(tok.week_tokens),
+                format_tokens(tok.today_tokens),
+                format_tokens(tok.month_tokens),
+            ),
+            TokenPeriod::Month => format!(
+                "30d {} tok · 7d {} · Today {}",
+                format_tokens(tok.month_tokens),
+                format_tokens(tok.week_tokens),
+                format_tokens(tok.today_tokens),
+            ),
         })
     });
     match p.status {
@@ -2971,11 +3174,15 @@ fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<String>; 2]
     }
 }
 
-fn expanded_card_height(p: &ProviderSnapshot, compact: bool) -> f32 {
+fn expanded_card_height(p: &ProviderSnapshot, compact: bool, period: TokenPeriod) -> f32 {
     let header_h = if compact { 28.0 } else { 34.0 };
     let bar_row_h = if compact { 27.0 } else { 35.0 };
     let bars_h = (p.bars.len() as f32) * bar_row_h;
-    let foot_h = match card_footer_lines(p, compact).iter().flatten().count() {
+    let foot_h = match card_footer_lines(p, compact, period)
+        .iter()
+        .flatten()
+        .count()
+    {
         0 => 0.0,
         1 => 20.0,
         _ => 36.0,
@@ -2994,7 +3201,7 @@ fn card_height(p: &ProviderSnapshot, config: &AppConfig) -> f32 {
     if config.is_snapshot_collapsed(p) {
         return 38.0;
     }
-    expanded_card_height(p, config.compact_mode)
+    expanded_card_height(p, config.compact_mode, config.token_period)
 }
 
 fn is_hovered(pt: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {

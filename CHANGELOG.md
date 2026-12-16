@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Added
+
+- **Total Tokens Summary & Toggleable Windows (`Today` / `7d` / `30d`):**
+  - Added 30-day (`month_tokens`) local token tracking across all local-telemetry providers (Claude Code, Codex, OpenCode, Kilo, Roo Code, and Cline VS Code/Cursor extensions).
+  - Added a **Total Tokens** summary card at the top of the dashboard aggregating token consumption across all visible providers, with one-click **`Today` | `7d` | `30d`** segmented toggle buttons.
+  - Switching the window updates both the Total Tokens summary and every provider card's token line simultaneously; also toggleable via keyboard shortcut **`K`** and in **Settings -> Display & Sync** (`Total Tokens Summary` switch and `Token Window` selector).
+  - Included 30-day totals in copied provider summaries (`Ctrl+C` / per-card Copy).
+
 ## [0.11.0] - 2026-12-16
 
 ### Added
