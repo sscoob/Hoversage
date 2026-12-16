@@ -179,6 +179,10 @@ fn build_hicon(size: i32, pixels: &[u8], mask_bits: &[u8]) -> Option<HICON> {
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
         let mask_bmp: HBITMAP = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        if mask_bmp.is_invalid() {
+            let _ = DeleteObject(color_bmp);
+            return None;
+        }
 
         let icon_info = ICONINFO {
             fIcon: true.into(),

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+### Added
+
+- **Three new providers (22 total):**
+  - **Venice AI:** Tracks API tier, USD balance, DIEM, bundled credits, and access state via `VENICE_API_KEY` (`/api/v1/api_keys/rate_limits`).
+  - **NanoGPT:** Tracks USD and Nano (XNO) balances via `NANOGPT_API_KEY` (`POST /api/check-balance`).
+  - **Chutes AI:** Tracks account balance and plan tier via `CHUTES_API_KEY` (`/users/me`).
+
+### Changed
+
+- **Provider helper consolidation:** Hoisted shared `epoch()` (seconds/ms/ISO-8601 timestamp parsing) and `title_case()` helpers into `providers/mod.rs` and removed duplicated implementations across `kiro.rs`, `vibe.rs`, and `balance.rs`.
+
+### Fixed
+
+- **Win32 & Shell hardening:** Validated `https://` scheme in `open_url()` before calling `ShellExecuteW` and guarded `CreateBitmap` failure in `icon::build_hicon()` so `color_bmp` is never leaked.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added

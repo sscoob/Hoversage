@@ -18,17 +18,6 @@ fn clean_zero(n: f64) -> f64 {
     }
 }
 
-fn format_plan_word(raw: &str) -> String {
-    let mut chars = raw.trim().chars();
-    match chars.next() {
-        Some(first) => first
-            .to_uppercase()
-            .chain(chars.flat_map(char::to_lowercase))
-            .collect(),
-        None => String::new(),
-    }
-}
-
 pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     let (vars, urls): (&[&str], &[&str]) = match s.id {
         ProviderId::OpenRouter => (
@@ -68,16 +57,41 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
             &["NOVITA_API_KEY"],
             &["https://api.novita.ai/openapi/v1/billing/balance/detail"],
         ),
+        ProviderId::Venice => (
+            &["VENICE_API_KEY"],
+            &["https://api.venice.ai/api/v1/api_keys/rate_limits"],
+        ),
+        ProviderId::NanoGpt => (
+            &["NANOGPT_API_KEY"],
+            &["https://api.nano-gpt.com/api/check-balance"],
+        ),
+        ProviderId::Chutes => (
+            &["CHUTES_API_KEY"],
+            &["https://api.chutes.ai/users/me"],
+        ),
         _ => return Err(INVALID),
     };
     let Some(key) = env_key(vars) else {
         return Ok(());
     };
-    let get = |url: &str| response(auth(a.get(url), &key, "Hoversage").call());
+    let id = s.id;
+    let call_url = |url: &str| {
+        if id == ProviderId::NanoGpt {
+            response(
+                a.post(url)
+                    .set("x-api-key", &key)
+                    .set("User-Agent", "Hoversage")
+                    .set("Accept", "application/json")
+                    .call(),
+            )
+        } else {
+            response(auth(a.get(url), &key, "Hoversage").call())
+        }
+    };
     let mut last_err = "Usage service unavailable";
     let mut payload = None;
     for (idx, url) in urls.iter().enumerate() {
-        match get(url) {
+        match call_url(url) {
             Ok(v) => {
                 payload = Some(v);
                 break;
@@ -94,7 +108,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     let v = payload.ok_or(last_err)?;
     parse(s, &v)?;
     if s.id == ProviderId::OpenRouter && v["data"]["is_management_key"] == true {
-        if let Ok(credits) = get("https://openrouter.ai/api/v1/credits") {
+        if let Ok(credits) = call_url("https://openrouter.ai/api/v1/credits") {
             let data = &credits["data"];
             if let (Some(total), Some(spent)) =
                 (number(&data["total_credits"]), number(&data["total_usage"]))
@@ -105,19 +119,6 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn epoch_ms(v: &Value) -> Option<DateTime<Utc>> {
-    number(v)
-        .and_then(|n| {
-            let secs = if n > 1e12 {
-                (n / 1000.0) as i64
-            } else {
-                n as i64
-            };
-            DateTime::from_timestamp(secs, 0)
-        })
-        .or_else(|| date(v))
 }
 
 fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
@@ -193,7 +194,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             let limits = d["limits"].as_array().ok_or(INVALID)?;
             s.plan = string(&d["level"])
                 .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-'))
-                .map(format_plan_word);
+                .map(title_case);
             for item in limits {
                 let Some(pct) = number(&item["percentage"]) else {
                     continue;
@@ -214,7 +215,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                 if s.bars.iter().any(|b| b.label == label_str) {
                     label_str = format!("{label} #{}", s.bars.len() + 1);
                 }
-                s.bars.push(bar(&label_str, pct, epoch_ms(&item["nextResetTime"])));
+                s.bars.push(bar(&label_str, pct, epoch(&item["nextResetTime"])));
             }
             if s.bars.is_empty() && s.plan.is_none() {
                 return Err(INVALID);
@@ -252,6 +253,54 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                     s.note = Some(format!("Cash balance ${cash_usd:.2}"));
                 }
             }
+        }
+        ProviderId::Venice => {
+            let balances = &d["balances"];
+            let usd = number(&balances["USD"]);
+            let diem = number(&balances["DIEM"]);
+            let bundled = number(&balances["BUNDLED_CREDITS"]);
+            if usd.is_none() && diem.is_none() && bundled.is_none() {
+                return Err(INVALID);
+            }
+            s.plan = string(&d["apiTier"]["id"])
+                .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'_'))
+                .map(|p| title_case(&p.replace('_', " ")));
+            if let Some(u) = usd {
+                s.badge = Some(format!("${:.2} USD", clean_zero(u)));
+            } else if let Some(dm) = diem {
+                s.badge = Some(format!("{:.2} DIEM", clean_zero(dm)));
+            } else if let Some(bc) = bundled {
+                s.badge = Some(format!("${:.2} credits", clean_zero(bc)));
+            }
+            let mut extras = Vec::new();
+            if usd.is_some() {
+                if let Some(dm) = diem.filter(|v| *v > 0.0) {
+                    extras.push(format!("{:.2} DIEM", clean_zero(dm)));
+                }
+                if let Some(bc) = bundled.filter(|v| *v > 0.0) {
+                    extras.push(format!("${:.2} bundled", clean_zero(bc)));
+                }
+            }
+            if !extras.is_empty() {
+                s.note = Some(extras.join(" · "));
+            }
+            if d["accessPermitted"] == false {
+                rate_limited = true;
+            }
+        }
+        ProviderId::NanoGpt => {
+            let usd = number(&v["usd_balance"]).ok_or(INVALID)?;
+            s.badge = Some(format!("${:.2} USD", clean_zero(usd)));
+            if let Some(nano) = number(&v["nano_balance"]).filter(|n| *n > 0.0) {
+                s.note = Some(format!("{nano:.2} XNO"));
+            }
+        }
+        ProviderId::Chutes => {
+            let bal = number(&v["balance"]).ok_or(INVALID)?;
+            s.badge = Some(format!("${:.2} balance", clean_zero(bal)));
+            s.plan = string(&v["tier"])
+                .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-'))
+                .map(title_case);
         }
         _ => return Err(INVALID),
     }
@@ -321,6 +370,21 @@ mod tests {
                 ProviderId::Novita,
                 json!({"availableBalance":"250000","cashBalance":"200000","creditLimit":"50000"}),
                 "$25.00 available",
+            ),
+            (
+                ProviderId::Venice,
+                json!({"data":{"accessPermitted":true,"apiTier":{"id":"paid"},"balances":{"USD":50.23,"DIEM":10.5,"BUNDLED_CREDITS":25}}}),
+                "$50.23 USD",
+            ),
+            (
+                ProviderId::NanoGpt,
+                json!({"usd_balance":"12.345","nano_balance":"4.5"}),
+                "$12.35 USD",
+            ),
+            (
+                ProviderId::Chutes,
+                json!({"balance":15.5,"tier":"paid"}),
+                "$15.50 balance",
             ),
         ] {
             let mut s = snapshot(id);

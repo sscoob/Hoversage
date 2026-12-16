@@ -39,6 +39,9 @@ providers! {
     Zai("zai", "Z.ai (GLM)", "Z.ai", Some("https://z.ai/manage-apikey/subscription")),
     Synthetic("synthetic", "Synthetic", "Synthetic", Some("https://synthetic.new/billing")),
     Novita("novita", "Novita AI", "Novita", Some("https://novita.ai/billing")),
+    Venice("venice", "Venice AI", "Venice", Some("https://venice.ai/settings/api")),
+    NanoGpt("nanogpt", "NanoGPT", "NanoGPT", Some("https://nano-gpt.com/balance")),
+    Chutes("chutes", "Chutes AI", "Chutes", Some("https://chutes.ai/app")),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

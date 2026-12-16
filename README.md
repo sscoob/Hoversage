@@ -1,6 +1,6 @@
 # Hoversage
 
-**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 19 providers.**
+**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 22 providers.**
 
 Stop opening five different agentic AI apps just to check your quota limits. Hoversage works both as a **real Windows desktop app** searchable in **Windows Search** (stays open on screen when you click elsewhere, sits in Taskbar & Alt+Tab, pins Always on Top, resizes vertically) and as a **quiet system tray monitor** (hover for an instant summary tooltip, close to tray anytime, boots silently to tray with Windows).
 
@@ -41,6 +41,9 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 | **Z.ai (GLM)** | Coding plan tier, 5h/weekly token quotas, MCP/tool limits, and reset timers (`.ai` with `open.bigmodel.cn` fallback) | `ZAI_API_KEY` or `ZHIPU_API_KEY` |
 | **Synthetic** | Subscription request quota bar, request count, and renewal timer | `SYNTHETIC_API_KEY` |
 | **Novita AI** | Available USD balance with cash & credit breakdown | `NOVITA_API_KEY` |
+| **Venice AI** | API tier, USD balance, DIEM, and bundled credits | `VENICE_API_KEY` |
+| **NanoGPT** | USD and Nano (XNO) account balance | `NANOGPT_API_KEY` |
+| **Chutes AI** | Account balance and plan tier | `CHUTES_API_KEY` |
 
 Cursor uses its signed-in [dashboard](https://cursor.com/dashboard?tab=usage). Its individual usage routes can change with the dashboard. Roo Code reads task events locally and caches only per-day totals in memory. Its accounting follows [Roo Code’s request consolidation](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateApiRequests.ts) and [token accounting](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateTokenUsage.ts).
 

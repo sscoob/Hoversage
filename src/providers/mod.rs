@@ -72,6 +72,32 @@ fn number(v: &Value) -> Option<f64> {
 fn date(v: &Value) -> Option<DateTime<Utc>> {
     v.as_str()?.parse().ok()
 }
+fn epoch(v: &Value) -> Option<DateTime<Utc>> {
+    number(v)
+        .and_then(|n| {
+            let secs = if n > 1e12 {
+                (n / 1000.0) as i64
+            } else {
+                n as i64
+            };
+            DateTime::from_timestamp(secs, 0)
+        })
+        .or_else(|| date(v))
+}
+fn title_case(raw: &str) -> String {
+    let mut out = String::new();
+    for (i, w) in raw.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut c = w.chars();
+        if let Some(f) = c.next() {
+            out.extend(f.to_uppercase());
+            out.extend(c.flat_map(char::to_lowercase));
+        }
+    }
+    out
+}
 fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
     UsageBar {
         label: label.into(),
@@ -168,7 +194,10 @@ fn probe(
                 | ProviderId::SiliconFlow
                 | ProviderId::Zai
                 | ProviderId::Synthetic
-                | ProviderId::Novita => balance::fetch(a, &mut s),
+                | ProviderId::Novita
+                | ProviderId::Venice
+                | ProviderId::NanoGpt
+                | ProviderId::Chutes => balance::fetch(a, &mut s),
                 ProviderId::Cline => cline::fetch(a, home, &mut s),
                 ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
                 ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),

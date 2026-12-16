@@ -64,12 +64,7 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
 
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     let plan = string(&v["plan_name"]).ok_or(INVALID)?;
-    let mut c = plan.chars();
-    s.plan = c.next().map(|f| {
-        f.to_uppercase()
-            .chain(c.flat_map(char::to_lowercase))
-            .collect()
-    });
+    s.plan = Some(title_case(plan));
     // Mistral only reports Vibe usage in the signed-in web console, not to API keys.
     s.note = Some("Usage: console.mistral.ai".into());
     s.status = ProviderStatus::Connected;

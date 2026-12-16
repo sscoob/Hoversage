@@ -65,6 +65,9 @@ pub fn query_reduced_motion(force: bool) -> bool {
 }
 
 pub fn open_url(hwnd: HWND, url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
     let url = windows::core::HSTRING::from(url);
     let result = unsafe { ShellExecuteW(hwnd, w!("open"), &url, None, None, SW_SHOW) };
     if result.0 as usize <= 32 {

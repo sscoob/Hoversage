@@ -132,18 +132,6 @@ fn credits(n: f64) -> String {
         format!("{n:.2}")
     }
 }
-fn epoch(v: &Value) -> Option<DateTime<Utc>> {
-    number(v)
-        .and_then(|n| {
-            let secs = if n > 1e12 {
-                (n / 1000.0) as i64
-            } else {
-                n as i64
-            };
-            DateTime::from_timestamp(secs, 0)
-        })
-        .or_else(|| date(v))
-}
 fn first(v: &Value, keys: &[&str]) -> Option<f64> {
     keys.iter().find_map(|k| number(&v[*k]))
 }
@@ -157,19 +145,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     let list = v["usageBreakdownList"].as_array().ok_or(INVALID)?;
     s.plan = string(&v["subscriptionInfo"]["subscriptionTitle"]).map(|t| {
         let t = t.trim();
-        let t = t.strip_prefix("KIRO ").unwrap_or(t);
-        let mut out = String::new();
-        for (i, w) in t.split_whitespace().enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            let mut c = w.chars();
-            if let Some(f) = c.next() {
-                out.extend(f.to_uppercase());
-                out.extend(c.flat_map(char::to_lowercase));
-            }
-        }
-        out
+        title_case(t.strip_prefix("KIRO ").unwrap_or(t))
     });
     for item in list {
         let reset = epoch(&item["nextDateReset"]).or_else(|| epoch(&v["nextDateReset"]));
