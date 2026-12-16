@@ -182,7 +182,7 @@ struct AppState {
     content_height: f32,
     viewport_height: f32,
     hover_point: Option<(f32, f32)>,
-    last_hover_sig: Option<(Option<usize>, i32, bool, bool)>,
+    last_hover_sig: Option<(Option<usize>, i32, i32, bool, bool)>,
     pressed_action: Option<UiAction>,
     focused_action: Option<UiAction>,
     filter_active: bool,
@@ -1427,7 +1427,11 @@ impl AppState {
                     .map(|(text, at)| (text.as_str(), at.elapsed().as_secs_f32())),
             };
 
-            if let Ok(outcome) = self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state) {
+            if let Ok(outcome) = self
+                .renderer
+                .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
+                .or_else(|_| self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
+            {
                 self.hit_zones = outcome.hit_zones;
                 self.content_height = outcome.content_height;
                 self.viewport_height = outcome.viewport_height;
@@ -1437,10 +1441,8 @@ impl AppState {
                     IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool();
                 let ms = if !visible {
                     0
-                } else if outcome.animating {
-                    16
-                } else if outcome.ambient {
-                    40
+                } else if outcome.animating || outcome.ambient {
+                    10
                 } else if outcome.caret_blink {
                     500
                 } else {
@@ -2093,10 +2095,11 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let h_dip = (rc.bottom - rc.top) as f32 * 96.0 / state.dpi();
             let hit_idx = state.hit_test_action(pt.0, pt.1).map(|(i, _)| i);
-            let band = (pt.1 / 14.0) as i32;
+            let band_x = (pt.0 / 8.0) as i32;
+            let band_y = (pt.1 / 14.0) as i32;
             let near_bottom = pt.1 >= h_dip - RESIZE_BORDER_DIP - 2.0;
             let near_edge = pt.0 >= POPUP_WIDTH_DIP - 18.0;
-            let sig = Some((hit_idx, band, near_bottom, near_edge));
+            let sig = Some((hit_idx, band_x, band_y, near_bottom, near_edge));
             if sig != state.last_hover_sig {
                 state.last_hover_sig = sig;
                 state.request_repaint();

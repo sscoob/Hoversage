@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ARC_SEGMENT,
+    ID2D1RenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
@@ -66,7 +66,7 @@ impl IconGeometries {
 
     pub unsafe fn draw_refresh(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         cx: f32,
         cy: f32,
         angle_deg: f32,
@@ -85,7 +85,7 @@ impl IconGeometries {
 
 /// Pushpin icon: smoothly rotates between 35° (unpinned) and 0° (pinned) using `pin_t` in [0, 1].
 pub unsafe fn draw_pin_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     pin_t: f32,
@@ -163,7 +163,7 @@ pub unsafe fn draw_pin_icon(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_gauge_logo(
     factory: &ID2D1Factory,
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     fill_frac: f32,
@@ -242,7 +242,7 @@ pub unsafe fn draw_gauge_logo(
 }
 
 pub unsafe fn draw_sliders_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
@@ -277,7 +277,7 @@ pub unsafe fn draw_sliders_icon(
 }
 
 pub unsafe fn draw_minimize_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
@@ -298,7 +298,7 @@ pub unsafe fn draw_minimize_icon(
 }
 
 pub unsafe fn draw_close_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
@@ -334,7 +334,7 @@ pub unsafe fn draw_close_icon(
 
 /// Minimal two-sheet copy icon (10x11) shown on hovered provider cards.
 pub unsafe fn draw_copy_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
@@ -382,7 +382,7 @@ pub unsafe fn draw_copy_icon(
 /// Tiny collapse/expand chevron smoothly rotating from 0° (expanded/down) to -90° (collapsed/right)
 /// driven by `collapse_t` in [0.0, 1.0].
 pub unsafe fn draw_chevron_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     collapse_t: f32,
@@ -425,7 +425,7 @@ pub unsafe fn draw_chevron_icon(
 
 /// Small magnifier icon for the live dashboard filter bar.
 pub unsafe fn draw_search_icon(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,

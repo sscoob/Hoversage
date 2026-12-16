@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-16
+
+### Changed
+
+- **GPU-Accelerated Direct2D Pipeline & Smooth Frame Pacing (Future-Proof Performance Pass):**
+  - Switched live window presentation from CPU software `ID2D1DCRenderTarget` + `BitBlt` to hardware-accelerated **`ID2D1HwndRenderTarget`** (with automatic fallback to DC rendering and zero target/brush teardown during vertical resize drags via `Resize()`).
+  - Upgraded animation and ambient frame pacing from choppy 25 FPS (`40ms`) / 32 FPS (`16ms`) Win32 timers to crisp **60+ FPS** (`10ms` timer tick -> full monitor frame pacing).
+  - Added a bounded DirectWrite **text-width cache** (`measure_text_width`) eliminating ~40+ per-frame `CreateTextLayout` COM allocations.
+  - Added **viewport culling** in `draw_dashboard` so off-screen provider cards are skipped entirely — keeping scrolling and rendering O(visible) as Hoversage scales past 22+ providers.
+  - Added horizontal 8px cursor tracking in `WM_MOUSEMOVE` so hover spotlights glide smoothly across cards.
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

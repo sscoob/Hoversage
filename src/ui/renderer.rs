@@ -16,16 +16,18 @@ use crate::ui::theme::Palette;
 use chrono::Utc;
 use std::cell::RefCell;
 use std::time::Instant;
-use windows::core::w;
-use windows::Win32::Foundation::RECT;
+use windows::core::{w, Interface};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -176,7 +178,7 @@ struct BrushSet {
 
 impl BrushSet {
     unsafe fn new(
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         mode: ThemeMode,
         accent: AccentColor,
         pal: &Palette,
@@ -214,6 +216,7 @@ pub struct D2dRenderer {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     icons: IconGeometries,
+    hwnd_target: Option<(HWND, ID2D1HwndRenderTarget)>,
     target: Option<ID2D1DCRenderTarget>,
     brushes: Option<BrushSet>,
     surface: Option<OffscreenSurface>,
@@ -512,6 +515,7 @@ impl D2dRenderer {
                 d2d_factory,
                 dwrite_factory,
                 icons,
+                hwnd_target: None,
                 target: None,
                 brushes: None,
                 surface: None,
@@ -532,6 +536,7 @@ impl D2dRenderer {
 
     pub fn discard_target(&mut self) {
         self.brushes = None;
+        self.hwnd_target = None;
         self.target = None;
         self.surface = None;
     }
@@ -546,9 +551,66 @@ impl D2dRenderer {
         self.anim.get_mut().snap_scroll(y);
     }
 
+    fn ensure_hwnd_target(
+        &mut self,
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+    ) -> windows::core::Result<ID2D1HwndRenderTarget> {
+        let needs_create = self
+            .hwnd_target
+            .as_ref()
+            .is_none_or(|(h, _)| *h != hwnd);
+        if needs_create {
+            self.brushes = None;
+            self.target = None;
+            self.surface = None;
+            unsafe {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    ..Default::default()
+                };
+                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd,
+                    pixelSize: D2D_SIZE_U {
+                        width: phys_w.max(1),
+                        height: phys_h.max(1),
+                    },
+                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                };
+                let rt = self
+                    .d2d_factory
+                    .CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                self.hwnd_target = Some((hwnd, rt));
+            }
+        }
+        let rt = self.hwnd_target.as_ref().unwrap().1.clone();
+        unsafe {
+            let cur = rt.GetPixelSize();
+            if cur.width != phys_w.max(1) || cur.height != phys_h.max(1) {
+                rt.Resize(&D2D_SIZE_U {
+                    width: phys_w.max(1),
+                    height: phys_h.max(1),
+                })?;
+            }
+            rt.SetDpi(dpi, dpi);
+        }
+        Ok(rt)
+    }
+
     fn ensure_target(&mut self, dpi: f32) -> windows::core::Result<ID2D1DCRenderTarget> {
         if self.target.is_none() {
             self.brushes = None;
+            self.hwnd_target = None;
             unsafe {
                 let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -575,7 +637,7 @@ impl D2dRenderer {
 
     fn ensure_brushes(
         &mut self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         mode: ThemeMode,
         accent: AccentColor,
         pal: &Palette,
@@ -687,9 +749,82 @@ impl D2dRenderer {
         (HEADER_H + body_h + FOOTER_H).clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP)
     }
 
+    /// Hardware-accelerated Direct2D presentation directly to `hwnd` (zero GDI BitBlt,
+    /// zero brush/target teardown during window resizes).
+    pub fn render_hwnd(
+        &mut self,
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+        state: &UiState<'_>,
+    ) -> windows::core::Result<RenderOutcome> {
+        let rt = self.ensure_hwnd_target(hwnd, phys_w, phys_h, dpi)?;
+        let res = self.draw_frame(&rt, phys_w, phys_h, dpi, state);
+        if res.is_err() {
+            self.brushes = None;
+            self.hwnd_target = None;
+        }
+        res
+    }
+
+    /// Offscreen DC render path (used by native Direct2D unit tests & fallback).
     pub fn render(
         &mut self,
         target_hdc: HDC,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+        state: &UiState<'_>,
+    ) -> windows::core::Result<RenderOutcome> {
+        unsafe {
+            if self
+                .surface
+                .as_ref()
+                .is_none_or(|s| s.size != (phys_w, phys_h))
+            {
+                self.brushes = None;
+                self.target = None;
+                self.surface = Some(OffscreenSurface::new(target_hdc, phys_w, phys_h)?);
+            }
+            let rt = self.ensure_target(dpi)?;
+            let surface = self.surface.as_ref().unwrap();
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: phys_w as i32,
+                bottom: phys_h as i32,
+            };
+            rt.BindDC(surface.mem_dc, &bind_rect)?;
+            let outcome = self.draw_frame(&rt, phys_w, phys_h, dpi, state);
+            match outcome {
+                Ok(out) => {
+                    let surface = self.surface.as_ref().unwrap();
+                    BitBlt(
+                        target_hdc,
+                        0,
+                        0,
+                        phys_w as i32,
+                        phys_h as i32,
+                        surface.mem_dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    )?;
+                    Ok(out)
+                }
+                Err(err) => {
+                    self.brushes = None;
+                    self.target = None;
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn draw_frame(
+        &mut self,
+        rt: &ID2D1RenderTarget,
         phys_w: u32,
         phys_h: u32,
         dpi: f32,
@@ -731,26 +866,8 @@ impl D2dRenderer {
         let reveal_busy: bool;
 
         unsafe {
-            if self
-                .surface
-                .as_ref()
-                .is_none_or(|s| s.size != (phys_w, phys_h))
-            {
-                self.brushes = None;
-                self.target = None;
-                self.surface = Some(OffscreenSurface::new(target_hdc, phys_w, phys_h)?);
-            }
-            let rt = self.ensure_target(dpi)?;
-            self.ensure_brushes(&rt, state.config.theme, state.config.accent, &pal)?;
-            let surface = self.surface.as_ref().unwrap();
+            self.ensure_brushes(rt, state.config.theme, state.config.accent, &pal)?;
             let brushes = self.brushes.as_ref().unwrap();
-            let bind_rect = RECT {
-                left: 0,
-                top: 0,
-                right: phys_w as i32,
-                bottom: phys_h as i32,
-            };
-            rt.BindDC(surface.mem_dc, &bind_rect)?;
 
             rt.BeginDraw();
             rt.Clear(Some(&pal.bg));
@@ -769,7 +886,7 @@ impl D2dRenderer {
                 rt.DrawRoundedRectangle(&frame_rect, &brushes.border, 1.0, None);
 
                 // Header
-                self.draw_header(&rt, brushes, &pal, w, state, &mut hit_zones);
+                self.draw_header(rt, brushes, &pal, w, state, &mut hit_zones);
 
                 // Header divider
                 rt.DrawLine(
@@ -796,10 +913,11 @@ impl D2dRenderer {
                 let body_zones_from = hit_zones.len();
                 let (ch, busy) = match state.view {
                     ViewMode::Dashboard => self.draw_dashboard(
-                        &rt,
+                        rt,
                         brushes,
                         &pal,
                         w,
+                        h,
                         state,
                         &visible,
                         show_filter,
@@ -807,9 +925,9 @@ impl D2dRenderer {
                         &mut hit_zones,
                     ),
                     ViewMode::Settings => {
-                        self.draw_settings(&rt, brushes, &pal, w, state, body_hover, &mut hit_zones)
+                        self.draw_settings(rt, brushes, &pal, w, state, body_hover, &mut hit_zones)
                     }
-                    ViewMode::Shortcuts => self.draw_shortcuts(&rt, brushes, &pal, w, state),
+                    ViewMode::Shortcuts => self.draw_shortcuts(rt, brushes, &pal, w, state),
                 };
                 content_height = ch;
                 reveal_busy = busy;
@@ -878,7 +996,7 @@ impl D2dRenderer {
                 );
 
                 // Footer
-                self.draw_footer(&rt, brushes, &pal, w, h, state, &mut hit_zones);
+                self.draw_footer(rt, brushes, &pal, w, h, state, &mut hit_zones);
 
                 // Subtle bottom resize grip pill when cursor nears the bottom edge
                 if state
@@ -944,24 +1062,7 @@ impl D2dRenderer {
                     }
                 }
 
-            let end_res = rt.EndDraw(None, None);
-            if end_res.is_ok() {
-                BitBlt(
-                    target_hdc,
-                    0,
-                    0,
-                    phys_w as i32,
-                    phys_h as i32,
-                    surface.mem_dc,
-                    0,
-                    0,
-                    SRCCOPY,
-                )?;
-            } else {
-                self.brushes = None;
-                self.target = None;
-            }
-            end_res?;
+            rt.EndDraw(None, None)?;
         }
 
         let sync_pulse_active = state.sync_pulse_t.is_some_and(|t| t < 0.72);
@@ -994,7 +1095,7 @@ impl D2dRenderer {
 
     unsafe fn draw_header(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
@@ -1247,10 +1348,11 @@ impl D2dRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_dashboard(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
+        h: f32,
         state: &UiState<'_>,
         visible: &[&ProviderSnapshot],
         show_filter: bool,
@@ -1704,6 +1806,11 @@ impl D2dRenderer {
                 right: w - PAD_X,
                 bottom: top + ch,
             };
+            // Viewport culling: skip off-screen cards so scrolling stays O(visible) even with 22+ providers.
+            if card_rect.bottom < HEADER_H - 6.0 || card_rect.top > h - FOOTER_H + 6.0 {
+                y += ch;
+                continue;
+            }
 
             let rr = D2D1_ROUNDED_RECT {
                 rect: card_rect,
@@ -2381,7 +2488,7 @@ impl D2dRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_settings(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
@@ -2686,7 +2793,7 @@ impl D2dRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_pref_section(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
@@ -2889,7 +2996,7 @@ impl D2dRenderer {
 
     unsafe fn draw_shortcuts(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
@@ -2976,7 +3083,7 @@ impl D2dRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_footer(
         &self,
-        rt: &ID2D1DCRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
         w: f32,
@@ -3180,7 +3287,7 @@ enum PrefControl {
 }
 
 unsafe fn draw_animated_toggle(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     b: &BrushSet,
     pal: &Palette,
     right: f32,
@@ -3270,7 +3377,7 @@ fn collapsed_pill<'a>(
 }
 
 unsafe fn veil_section(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     b: &BrushSet,
     pal: &Palette,
     w: f32,
@@ -3384,18 +3491,41 @@ fn is_hovered(pt: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
 }
 
 unsafe fn measure_text_width(dw: &IDWriteFactory, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+    use std::collections::HashMap;
+    thread_local! {
+        static WIDTH_CACHE: RefCell<HashMap<(usize, String), f32>> = RefCell::new(HashMap::with_capacity(128));
+    }
+    let fmt_key = fmt.as_raw() as usize;
+    if let Some(hit) = WIDTH_CACHE.with(|c| {
+        c.borrow()
+            .get(&(fmt_key, text.to_owned()))
+            .copied()
+    }) {
+        return hit;
+    }
     let wide: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(layout) = dw.CreateTextLayout(&wide, fmt, 1000.0, 40.0) {
+    let width = if let Ok(layout) = dw.CreateTextLayout(&wide, fmt, 1000.0, 40.0) {
         let mut metrics = Default::default();
         if layout.GetMetrics(&mut metrics).is_ok() {
-            return metrics.widthIncludingTrailingWhitespace;
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            text.len() as f32 * 7.2
         }
-    }
-    text.len() as f32 * 7.2
+    } else {
+        text.len() as f32 * 7.2
+    };
+    WIDTH_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert((fmt_key, text.to_owned()), width);
+    });
+    width
 }
 
 unsafe fn draw_text(
-    rt: &ID2D1DCRenderTarget,
+    rt: &ID2D1RenderTarget,
     text: &str,
     fmt: &IDWriteTextFormat,
     rect: D2D_RECT_F,
