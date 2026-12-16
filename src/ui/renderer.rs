@@ -56,7 +56,7 @@ const FILTER_BAR_H: f32 = 36.0;
 const TOTAL_TOKENS_CARD_H: f32 = 54.0;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
-const DISPLAY_PREFS_COUNT: usize = 9;
+const DISPLAY_PREFS_COUNT: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -82,6 +82,7 @@ pub enum UiAction {
     SetTokenPeriod(TokenPeriod),
     CycleTokenPeriod,
     ToggleShowTotalTokens,
+    ToggleAmbientMotion,
     CycleSortOrder,
     CycleRefreshInterval,
     ToggleAutostart,
@@ -973,11 +974,13 @@ impl D2dRenderer {
                 || flash_active);
         let ambient = !state.reduced_motion
             && (state.is_refreshing
-                || (state.open_t < 2.4
-                    && state.view == ViewMode::Dashboard
-                    && visible
-                        .iter()
-                        .any(|p| p.status == ProviderStatus::Connected)));
+                || (state.view == ViewMode::Dashboard
+                    && !visible.is_empty()
+                    && (state.config.ambient_motion
+                        || (state.open_t < 2.4
+                            && visible
+                                .iter()
+                                .any(|p| p.status == ProviderStatus::Connected)))));
         let caret_blink = !state.reduced_motion && state.filter_active;
         Ok(RenderOutcome {
             hit_zones,
@@ -1032,6 +1035,19 @@ impl D2dRenderer {
         let gauge_arc_color = peak_used
             .map(|p| pal.bar_color(p))
             .unwrap_or(pal.accent);
+        if !state.reduced_motion && (state.config.ambient_motion || state.is_refreshing) {
+            let breath = 0.5 + 0.5 * (state.time * 2.1).sin();
+            let aura_r = 10.5 + 2.2 * breath;
+            let aura_b = b.set_scratch(with_alpha(gauge_arc_color, 0.10 + 0.14 * breath));
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: logo_cx, y: cy },
+                    radiusX: aura_r,
+                    radiusY: aura_r,
+                },
+                aura_b,
+            );
+        }
         let gauge_arc_brush = b.set_scratch(gauge_arc_color);
         draw_gauge_logo(
             &self.d2d_factory,
@@ -1447,8 +1463,36 @@ impl D2dRenderer {
                     radiusX: 11.0,
                     radiusY: 11.0,
                 };
+                let tok_hovered = is_hovered(body_hover, card_rect);
+                let tok_hv = self.anim.borrow_mut().hover(
+                    HoverKey::TotalTokensCard,
+                    tok_hovered,
+                    state.reduced_motion,
+                );
                 rt.FillRoundedRectangle(&rr, &b.card);
-                rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+                if tok_hv > 0.01 {
+                    let edge = b.set_scratch(mix(pal.border, with_alpha(pal.accent, 0.62), tok_hv));
+                    rt.DrawRoundedRectangle(&rr, edge, 1.0, None);
+                    if let Some((hx, _)) = body_hover {
+                        let cx = hx.clamp(card_rect.left + 32.0, card_rect.right - 32.0);
+                        let spot = b.set_scratch(with_alpha(pal.accent, 0.45 * tok_hv));
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: (cx - 42.0).max(card_rect.left + 10.0),
+                                y: card_rect.top + 1.0,
+                            },
+                            D2D_POINT_2F {
+                                x: (cx + 42.0).min(card_rect.right - 10.0),
+                                y: card_rect.top + 1.0,
+                            },
+                            spot,
+                            1.5,
+                            None,
+                        );
+                    }
+                } else {
+                    rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+                }
 
                 let active_period = state.config.token_period;
                 let active_total = match active_period {
@@ -1456,8 +1500,21 @@ impl D2dRenderer {
                     TokenPeriod::Week => week_tok,
                     TokenPeriod::Month => month_tok,
                 };
+                let displayed_total = self.anim.borrow_mut().scalar(
+                    ScalarKey::TotalTokensVal,
+                    active_total as f32,
+                    14.0,
+                    state.reduced_motion,
+                );
+                let rolling = (displayed_total - active_total as f32).abs()
+                    > (active_total as f32 * 0.005).max(1.0);
+                let shown_total = if rolling {
+                    displayed_total.max(0.0).round() as u64
+                } else {
+                    active_total
+                };
 
-                // Segmented Today / 7d / 30d toggle on the right
+                // Segmented Today / 7d / 30d toggle on the right with spring-sliding active pill
                 let seg_h = 24.0;
                 let seg_top = card_rect.top + (TOTAL_TOKENS_CARD_H - seg_h) * 0.5;
                 let seg_widths: [(TokenPeriod, f32); 3] = [
@@ -1484,6 +1541,45 @@ impl D2dRenderer {
                     &b.track,
                 );
 
+                // Compute target sliding pill rect for active segment
+                let mut target_x = group_rect.left + seg_pad;
+                let mut target_w = seg_widths[0].1;
+                {
+                    let mut x = group_rect.left + seg_pad;
+                    for (period, sw) in seg_widths {
+                        if period == active_period {
+                            target_x = x;
+                            target_w = sw;
+                            break;
+                        }
+                        x += sw + seg_gap;
+                    }
+                }
+                let pill_x = self.anim.borrow_mut().scalar(
+                    ScalarKey::TokenSegX,
+                    target_x,
+                    22.0,
+                    state.reduced_motion,
+                );
+                let pill_w = self.anim.borrow_mut().scalar(
+                    ScalarKey::TokenSegW,
+                    target_w,
+                    22.0,
+                    state.reduced_motion,
+                );
+                let sliding_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill_x,
+                        top: seg_top,
+                        right: pill_x + pill_w,
+                        bottom: seg_top + seg_h,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                rt.FillRoundedRectangle(&sliding_rr, &b.accent_bg);
+                rt.DrawRoundedRectangle(&sliding_rr, &b.accent, 1.0, None);
+
                 let mut sx = group_rect.left + seg_pad;
                 for (period, sw) in seg_widths {
                     let sr = D2D_RECT_F {
@@ -1496,15 +1592,12 @@ impl D2dRenderer {
                     let selected = active_period == period;
                     let hovered = is_hovered(body_hover, sr);
                     let focused = state.focused_action == Some(action);
-                    let srr = D2D1_ROUNDED_RECT {
-                        rect: sr,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    if selected {
-                        rt.FillRoundedRectangle(&srr, &b.accent_bg);
-                        rt.DrawRoundedRectangle(&srr, &b.accent, 1.0, None);
-                    } else if hovered || focused {
+                    if !selected && (hovered || focused) {
+                        let srr = D2D1_ROUNDED_RECT {
+                            rect: sr,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
                         rt.FillRoundedRectangle(&srr, &b.pill_bg);
                         if focused {
                             rt.DrawRoundedRectangle(&srr, &b.accent, 1.0, None);
@@ -1527,7 +1620,7 @@ impl D2dRenderer {
                     sx += sw + seg_gap;
                 }
 
-                // Left side: label + total count + contributing provider count
+                // Left side: label + rolling total count + contributing provider count
                 let left_r = group_rect.left - 8.0;
                 draw_text(
                     rt,
@@ -1541,9 +1634,14 @@ impl D2dRenderer {
                     },
                     &b.text_muted,
                 );
-                let total_label = format!("{} tok", format_tokens(active_total));
+                let total_label = format!("{} tok", format_tokens(shown_total));
                 let total_w =
                     measure_text_width(&self.dwrite_factory, &total_label, &self.fmt_card_title);
+                let val_brush = if rolling {
+                    b.set_scratch(mix(pal.text_primary, pal.accent_text, 0.55))
+                } else {
+                    &b.text_pri
+                };
                 draw_text(
                     rt,
                     &total_label,
@@ -1554,7 +1652,7 @@ impl D2dRenderer {
                         right: (card_rect.left + 13.0 + total_w + 4.0).min(left_r),
                         bottom: card_rect.top + 46.0,
                     },
-                    &b.text_pri,
+                    val_brush,
                 );
                 let sub_left = card_rect.left + 13.0 + total_w + 6.0;
                 if sub_left + 36.0 < left_r {
@@ -1620,13 +1718,13 @@ impl D2dRenderer {
             );
             rt.FillRoundedRectangle(&rr, &b.card);
             if hv > 0.0 {
-                // Subtle top specular hairline on card hover
+                // Subtle top specular hairline + cursor-tracking spotlight on card hover
                 let sheen = b.set_scratch(with_alpha(
                     pal.text_primary,
                     if state.config.theme == ThemeMode::Dark {
-                        0.07 * hv
+                        0.08 * hv
                     } else {
-                        0.04 * hv
+                        0.05 * hv
                     },
                 ));
                 rt.DrawLine(
@@ -1642,7 +1740,24 @@ impl D2dRenderer {
                     1.0,
                     None,
                 );
-                let edge = b.set_scratch(mix(pal.border, with_alpha(pal.accent, 0.58), hv));
+                if let Some((hx, _)) = body_hover {
+                    let cx = hx.clamp(card_rect.left + 28.0, card_rect.right - 28.0);
+                    let spot = b.set_scratch(with_alpha(pal.accent, 0.48 * hv));
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: (cx - 46.0).max(card_rect.left + 10.0),
+                            y: card_rect.top + 1.0,
+                        },
+                        D2D_POINT_2F {
+                            x: (cx + 46.0).min(card_rect.right - 10.0),
+                            y: card_rect.top + 1.0,
+                        },
+                        spot,
+                        1.5,
+                        None,
+                    );
+                }
+                let edge = b.set_scratch(mix(pal.border, with_alpha(pal.accent, 0.60), hv));
                 rt.DrawRoundedRectangle(&rr, edge, 1.0, None);
             } else {
                 rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
@@ -1686,15 +1801,29 @@ impl D2dRenderer {
                 x: inner_l + 16.5,
                 y: hdr_mid,
             };
-            if provider.status == ProviderStatus::Connected {
-                let pulse_active = !state.reduced_motion && (state.is_refreshing || state.open_t < 2.4);
+            if matches!(
+                provider.status,
+                ProviderStatus::Connected | ProviderStatus::RateLimited
+            ) {
+                let pulse_active = !state.reduced_motion
+                    && (state.config.ambient_motion || state.is_refreshing || state.open_t < 2.4);
+                let halo_color = if provider.status == ProviderStatus::RateLimited {
+                    pal.danger
+                } else {
+                    pal.accent
+                };
                 let (halo_alpha, r) = if pulse_active {
-                    let phase = ((state.time + idx as f32 * 0.6) / 2.4).fract();
-                    (0.5 * (1.0 - phase), 3.2 + 5.2 * ease_out_cubic(phase))
+                    let period = if provider.status == ProviderStatus::RateLimited {
+                        1.8
+                    } else {
+                        2.6
+                    };
+                    let phase = ((state.time + idx as f32 * 0.55) / period).fract();
+                    (0.55 * (1.0 - phase), 3.2 + 5.6 * ease_out_cubic(phase))
                 } else {
                     (0.24, 5.2)
                 };
-                let halo = b.set_scratch(with_alpha(pal.accent, halo_alpha));
+                let halo = b.set_scratch(with_alpha(halo_color, halo_alpha));
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: dot_center,
@@ -2100,38 +2229,76 @@ impl D2dRenderer {
                                 0.38 + 0.18 * row_hv,
                             );
                             let tip_b = b.set_scratch(tip_col);
+                            let tip_center = D2D_POINT_2F {
+                                x: fill_rect.right - rad,
+                                y: (bar_top + bar_bot) * 0.5,
+                            };
+                            if !state.reduced_motion
+                                && (state.config.ambient_motion || row_hv > 0.05)
+                                && (bar.used_percent >= 80.0 || row_hv > 0.05)
+                            {
+                                let pulse = 0.5 + 0.5 * (state.time * 3.2 + bar_idx as f32).sin();
+                                let glow_a = (0.18 + 0.22 * pulse).max(0.32 * row_hv);
+                                let glow_r = rad * (1.55 + 0.45 * pulse + 0.35 * row_hv);
+                                let glow_b = b.set_scratch(with_alpha(fill_col, glow_a));
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: tip_center,
+                                        radiusX: glow_r,
+                                        radiusY: glow_r,
+                                    },
+                                    glow_b,
+                                );
+                            }
                             rt.FillEllipse(
                                 &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F {
-                                        x: fill_rect.right - rad,
-                                        y: (bar_top + bar_bot) * 0.5,
-                                    },
+                                    point: tip_center,
                                     radiusX: rad * 0.72,
                                     radiusY: rad * 0.72,
                                 },
                                 tip_b,
                             );
                         }
-                        // Live shimmer while refreshing, OR single silky completion sweep right after sync
-                        let sweep_pos = if state.is_refreshing && !state.reduced_motion {
-                            Some(
-                                ((state.time * 0.8 + bar_idx as f32 * 0.15).fract() * 1.4 - 0.2)
-                                    * full_w,
+                        // Live shimmer while refreshing, completion sweep after sync, OR periodic ambient glass sheen
+                        let (sweep_pos, sweep_alpha) = if state.is_refreshing
+                            && !state.reduced_motion
+                        {
+                            (
+                                Some(
+                                    ((state.time * 0.8 + bar_idx as f32 * 0.15).fract() * 1.4
+                                        - 0.2)
+                                        * full_w,
+                                ),
+                                0.35,
                             )
                         } else if let Some(st) =
                             state.sync_pulse_t.filter(|_| !state.reduced_motion)
                         {
                             let p = (st - bar_idx as f32 * 0.05) / 0.52;
-                            (0.0..=1.0).contains(&p).then_some((p * 1.3 - 0.15) * full_w)
+                            (
+                                (0.0..=1.0).contains(&p).then_some((p * 1.3 - 0.15) * full_w),
+                                0.28,
+                            )
+                        } else if state.config.ambient_motion && !state.reduced_motion {
+                            let cycle = 5.4;
+                            let phase = ((state.time + idx as f32 * 0.45 + bar_idx as f32 * 0.22)
+                                % cycle)
+                                / 0.95;
+                            (
+                                (0.0..=1.0)
+                                    .contains(&phase)
+                                    .then_some((phase * 1.35 - 0.2) * full_w),
+                                0.18 + 0.10 * row_hv,
+                            )
                         } else {
-                            None
+                            (None, 0.0)
                         };
                         if let Some(sweep) = sweep_pos {
                             let shine = b.set_scratch(D2D1_COLOR_F {
                                 r: 1.0,
                                 g: 1.0,
                                 b: 1.0,
-                                a: if state.is_refreshing { 0.35 } else { 0.28 },
+                                a: sweep_alpha,
                             });
                             rt.PushAxisAlignedClip(&fill_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                             rt.FillRectangle(
@@ -2339,6 +2506,11 @@ impl D2dRenderer {
                 "Limit Alerts",
                 PrefControl::Toggle(state.config.limit_alerts),
                 UiAction::ToggleLimitAlerts,
+            ),
+            (
+                "Ambient Motion",
+                PrefControl::Toggle(state.config.ambient_motion),
+                UiAction::ToggleAmbientMotion,
             ),
         ];
 
@@ -3302,7 +3474,10 @@ mod tests {
             ],
             updated_at: now,
         };
-        let config = AppConfig::default();
+        let config = AppConfig {
+            ambient_motion: false,
+            ..Default::default()
+        };
         assert_eq!(report.live_count(&config.hidden_providers, &config.hidden_accounts), 2);
         // Settings expands by 1 extra row for the 2nd account, and all hit_zones stay unique.
         let rows = provider_setting_rows(&report, &config);
@@ -3348,7 +3523,10 @@ mod tests {
     fn settings_drawn_height_matches_expected_height() {
         let mut renderer = D2dRenderer::new().unwrap();
         let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 600) }.unwrap();
-        let config = AppConfig::default();
+        let config = AppConfig {
+            ambient_motion: false,
+            ..Default::default()
+        };
         let report = UsageReport::empty();
         let state = UiState {
             report: &report,
@@ -3583,7 +3761,10 @@ mod tests {
             }],
             updated_at: now,
         };
-        let config = AppConfig::default();
+        let config = AppConfig {
+            ambient_motion: false,
+            ..Default::default()
+        };
 
         // First render at open_t = 0.0 -> animating/ambient active
         let state = UiState {

@@ -193,6 +193,9 @@ pub struct AppConfig {
     /// Active token time window (Today / 7d / 30d) for total & per-provider readouts.
     #[serde(default)]
     pub token_period: TokenPeriod,
+    /// Subtle living animations (breathing dots, gauge aura, periodic bar sheen) while open.
+    #[serde(default = "yes")]
+    pub ambient_motion: bool,
 }
 
 fn yes() -> bool {
@@ -223,6 +226,7 @@ impl Default for AppConfig {
             custom_height_dip: None,
             show_total_tokens: true,
             token_period: TokenPeriod::Today,
+            ambient_motion: true,
         }
     }
 }

@@ -1221,6 +1221,15 @@ impl AppState {
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
+            UiAction::ToggleAmbientMotion => {
+                self.config.ambient_motion = !self.config.ambient_motion;
+                self.config.save();
+                self.show_flash(if self.config.ambient_motion {
+                    "Ambient motion: On"
+                } else {
+                    "Ambient motion: Off"
+                });
+            }
             UiAction::CycleSortOrder => {
                 self.config.sort_order = self.config.sort_order.cycle();
                 self.config.save();

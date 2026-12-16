@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
+### Added
+
+- **Living Eye-Candy & Kinetic Polish Pass:**
+  - **Animated Total Tokens Card:** The `Today` | `7d` | `30d` segmented pill now glides smoothly with spring damping, the Total Tokens counter smoothly rolls to the new count with a subtle accent bloom, and the card responds to hover with a cursor-tracking top specular spotlight.
+  - **Ambient Motion (Toggleable in Settings, Default On):** Added gentle staggered breathing halos on connected/rate-limited status dots, a soft breathing aura behind the live header gauge arc, periodic silky light sheen waves gliding across active usage bars, and a pulsing caution glow on hot (`>=80%`) bar tips — all stopping completely when hidden/minimized or under Windows Reduced Motion.
+  - **Cursor-Tracking Card Spotlights:** Hovering any provider card glides a subtle specular highlight along its top edge following your cursor.
+
 ## [0.12.1] - 2026-12-16
 
 ### Added

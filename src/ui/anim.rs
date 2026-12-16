@@ -89,6 +89,7 @@ pub enum HoverKey {
     Action(UiAction),
     Card(AccountKey),
     BarRow(AccountKey, usize),
+    TotalTokensCard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +99,9 @@ pub enum ScalarKey {
     Press(UiAction),
     HeaderGauge,
     ScrollbarVis,
+    TokenSegX,
+    TokenSegW,
+    TotalTokensVal,
 }
 
 struct BarAnim {
