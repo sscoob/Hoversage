@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -12,6 +13,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const APP_USER_MODEL_ID: windows::core::PCWSTR = w!("Hoversage.DesktopApp");
+
+/// RAII guard for apartment-threaded COM initialization on the current thread.
+pub struct ComGuard;
+
+impl ComGuard {
+    pub fn init_apartment() -> windows::core::Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
 
 /// Identify this process to the Windows taskbar and Start Menu so pinning & grouping work cleanly.
 pub fn set_app_user_model_id() {
@@ -156,10 +177,10 @@ pub fn set_window_opacity(hwnd: HWND, percent: u8) {
 }
 
 pub fn fit_popup(work: RECT, width: i32, height: i32, margin: i32) -> (i32, i32) {
-    (
-        width.min((work.right - work.left - 2 * margin).max(1)),
-        height.min((work.bottom - work.top - 2 * margin).max(1)),
-    )
+    let pad = margin.max(0).saturating_mul(2);
+    let max_w = (work.right.saturating_sub(work.left)).saturating_sub(pad).max(1);
+    let max_h = (work.bottom.saturating_sub(work.top)).saturating_sub(pad).max(1);
+    (width.max(1).min(max_w), height.max(1).min(max_h))
 }
 
 pub fn work_area(mon: HMONITOR) -> RECT {
@@ -209,6 +230,16 @@ mod tests {
         copy_wide(&mut buf, "a🙂x");
         assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "a🙂");
         assert_eq!(buf[3], 0);
+
+        let mut tiny = [99u16; 1];
+        copy_wide(&mut tiny, "hello");
+        assert_eq!(tiny, [0]);
+
+        let mut nul_mid = [99u16; 6];
+        copy_wide(&mut nul_mid, "hi\0there");
+        assert_eq!(&nul_mid[..3], &[b'h' as u16, b'i' as u16, 0]);
+
+        copy_wide(&mut [0u16; 0], "ignored");
     }
 
     #[test]
@@ -221,5 +252,6 @@ mod tests {
         };
         assert_eq!(fit_popup(work, 594, 1002, 18), (594, 404));
         assert_eq!(fit_popup(work, 900, 1002, 0), (800, 440));
+        assert_eq!(fit_popup(work, 0, -5, 10_000), (1, 1));
     }
 }

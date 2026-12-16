@@ -10,6 +10,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 
+fn sanitize_range(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 /// Device-independent vector geometries built once at startup (eliminates per-frame COM churn).
 pub struct IconGeometries {
     refresh_ring: ID2D1PathGeometry,
@@ -72,8 +80,11 @@ impl IconGeometries {
         angle_deg: f32,
         brush: &ID2D1SolidColorBrush,
     ) {
+        if !cx.is_finite() || !cy.is_finite() {
+            return;
+        }
         let mut transform = Matrix3x2::translation(cx, cy);
-        if angle_deg != 0.0 {
+        if angle_deg.is_finite() && angle_deg != 0.0 {
             transform = Matrix3x2::rotation(angle_deg, 0.0, 0.0) * transform;
         }
         rt.SetTransform(&transform);
@@ -91,7 +102,8 @@ pub unsafe fn draw_pin_icon(
     pin_t: f32,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let angle = 35.0 * (1.0 - pin_t.clamp(0.0, 1.0));
+    let pin_t = sanitize_range(pin_t, 0.0, 1.0, 0.0);
+    let angle = 35.0 * (1.0 - pin_t);
     if angle.abs() > 0.05 {
         rt.SetTransform(&Matrix3x2::rotation(angle, cx, cy));
     }
@@ -172,6 +184,9 @@ pub unsafe fn draw_gauge_logo(
     arc_brush: &ID2D1SolidColorBrush,
     dot_brush: &ID2D1SolidColorBrush,
 ) {
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
     let r = 7.5f32;
     rt.DrawEllipse(
         &D2D1_ELLIPSE {
@@ -184,7 +199,8 @@ pub unsafe fn draw_gauge_logo(
         None,
     );
 
-    let frac = fill_frac.clamp(0.08, 1.0);
+    let frac = sanitize_range(fill_frac, 0.08, 1.0, 0.72);
+    let spin_deg = if spin_deg.is_finite() { spin_deg } else { 0.0 };
     if frac >= 0.995 {
         rt.DrawEllipse(
             &D2D1_ELLIPSE {
@@ -388,7 +404,7 @@ pub unsafe fn draw_chevron_icon(
     collapse_t: f32,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let angle = -90.0 * collapse_t.clamp(0.0, 1.0);
+    let angle = -90.0 * sanitize_range(collapse_t, 0.0, 1.0, 0.0);
     if angle.abs() > 0.05 {
         rt.SetTransform(&Matrix3x2::rotation(angle, cx, cy));
     }

@@ -216,4 +216,21 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn text_secondary_and_bar_color_thresholds_are_safe() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let pal = Palette::for_mode(mode, AccentColor::Sage);
+            for (fill, base) in [(pal.pill_bg, pal.card), (pal.btn_hover, pal.card)] {
+                let ratio = contrast(pal.text_secondary, fill, base);
+                assert!(ratio >= 4.5, "{mode:?} secondary contrast: {ratio}");
+            }
+            assert_eq!(pal.bar_color(-1.0).r.to_bits(), pal.accent.r.to_bits());
+            assert_eq!(pal.bar_color(79.9).r.to_bits(), pal.accent.r.to_bits());
+            assert_eq!(pal.bar_color(80.0).r.to_bits(), pal.warn.r.to_bits());
+            assert_eq!(pal.bar_color(94.9).r.to_bits(), pal.warn.r.to_bits());
+            assert_eq!(pal.bar_color(95.0).r.to_bits(), pal.danger.r.to_bits());
+            assert_eq!(pal.bar_color(f64::NAN).r.to_bits(), pal.accent.r.to_bits());
+        }
+    }
 }

@@ -6,7 +6,10 @@ use std::{
 };
 use windows::{
     core::{s, w},
-    Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
 };
 
 type Open =
@@ -24,6 +27,7 @@ type Bytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 type Timeout = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
 
+const SQLITE_OK: c_int = 0;
 const SQLITE_OPEN_READONLY: c_int = 1;
 const SQLITE_ROW: c_int = 100;
 
@@ -38,10 +42,51 @@ struct SqliteApi {
     close: Close,
 }
 
+struct LibGuard(HMODULE);
+
+impl Drop for LibGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
+    }
+}
+
+struct DbGuard {
+    api: &'static SqliteApi,
+    conn: *mut c_void,
+}
+
+impl Drop for DbGuard {
+    fn drop(&mut self) {
+        if !self.conn.is_null() {
+            unsafe {
+                let _ = (self.api.close)(self.conn);
+            }
+        }
+    }
+}
+
+struct StmtGuard {
+    api: &'static SqliteApi,
+    stmt: *mut c_void,
+}
+
+impl Drop for StmtGuard {
+    fn drop(&mut self) {
+        if !self.stmt.is_null() {
+            unsafe {
+                let _ = (self.api.finalize)(self.stmt);
+            }
+        }
+    }
+}
+
 fn api() -> Option<&'static SqliteApi> {
     static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
         let lib = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let guard = LibGuard(lib);
         macro_rules! f {
             ($name:expr, $t:ty) => {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(GetProcAddress(
@@ -49,7 +94,7 @@ fn api() -> Option<&'static SqliteApi> {
                 )?)
             };
         }
-        Some(SqliteApi {
+        let loaded = SqliteApi {
             open: f!(s!("sqlite3_open_v2"), Open),
             prepare: f!(s!("sqlite3_prepare_v2"), Prepare),
             step: f!(s!("sqlite3_step"), Step),
@@ -58,7 +103,10 @@ fn api() -> Option<&'static SqliteApi> {
             timeout: f!(s!("sqlite3_busy_timeout"), Timeout),
             finalize: f!(s!("sqlite3_finalize"), Close),
             close: f!(s!("sqlite3_close"), Close),
-        })
+        };
+        // Keep the system DLL loaded for the lifetime of the static function pointers.
+        std::mem::forget(guard);
+        Some(loaded)
     })
     .as_ref()
 }
@@ -76,28 +124,33 @@ pub fn query_one(db: &Path, sql: &str) -> Option<String> {
             SQLITE_OPEN_READONLY,
             std::ptr::null(),
         );
-        if rc != 0 {
-            if !conn.is_null() {
-                (api.close)(conn);
-            }
+        // sqlite3_open_v2 may allocate `conn` even on error; DbGuard guarantees close.
+        let _db = DbGuard { api, conn };
+        if rc != SQLITE_OK || conn.is_null() {
             return None;
         }
         (api.timeout)(conn, 2000);
         let mut stmt = std::ptr::null_mut();
-        let mut out = None;
-        if (api.prepare)(conn, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 {
-            if (api.step)(stmt) == SQLITE_ROW {
-                let p = (api.text)(stmt, 0);
-                let n = (api.bytes)(stmt, 0);
-                if !p.is_null() && n >= 0 {
-                    let v = std::slice::from_raw_parts(p, n as usize);
-                    out = String::from_utf8(v.to_vec()).ok();
-                }
-            }
-            (api.finalize)(stmt);
+        let rc = (api.prepare)(conn, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        // Declared after `_db` so `sqlite3_finalize` runs before `sqlite3_close`.
+        let _stmt = StmtGuard { api, stmt };
+        if rc != SQLITE_OK || stmt.is_null() {
+            return None;
         }
-        (api.close)(conn);
-        out
+        if (api.step)(stmt) != SQLITE_ROW {
+            return None;
+        }
+        // Call `column_text` before `column_bytes` per SQLite's conversion/lifetime rules.
+        let p = (api.text)(stmt, 0);
+        let n = (api.bytes)(stmt, 0);
+        if p.is_null() || n < 0 {
+            return None;
+        }
+        if n == 0 {
+            return Some(String::new());
+        }
+        let v = std::slice::from_raw_parts(p, n as usize);
+        String::from_utf8(v.to_vec()).ok()
     }
 }
 
@@ -115,5 +168,19 @@ mod tests {
             Some("ok")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn handles_nulls_empty_strings_invalid_sql_and_non_utf8() {
+        let mem = Path::new(":memory:");
+        assert_eq!(query_one(mem, "select ''").as_deref(), Some(""));
+        assert_eq!(query_one(mem, "select 42").as_deref(), Some("42"));
+        assert!(query_one(mem, "select null").is_none());
+        assert!(query_one(mem, "").is_none());
+        assert!(query_one(mem, "-- comment only").is_none());
+        assert!(query_one(mem, "select * from no_such_table").is_none());
+        assert!(query_one(mem, "select X'ff'").is_none());
+        assert!(query_one(mem, "select 'a\0b'").is_none());
+        assert!(query_one(Path::new("bad\0path"), "select 1").is_none());
     }
 }

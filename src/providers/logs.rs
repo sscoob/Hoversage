@@ -1,17 +1,114 @@
 use super::*;
 use chrono::{Local, NaiveDate};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, ErrorKind, Read},
     path::PathBuf,
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
+
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct FileStamp {
     pub path: PathBuf,
     pub len: u64,
     pub modified: SystemTime,
+}
+
+struct CachedEntry<T> {
+    len: u64,
+    modified: SystemTime,
+    data: T,
+}
+
+/// Thread-safe per-file `(len, modified)` cache shared across JSONL-based providers.
+pub(super) struct LogCache<T>(OnceLock<Mutex<HashMap<PathBuf, CachedEntry<T>>>>);
+
+impl<T: Clone> LogCache<T> {
+    pub(super) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(super) fn collect(
+        &self,
+        roots: &[PathBuf],
+        depth: usize,
+        filter: impl Fn(&Path) -> bool,
+        mut parse: impl FnMut(&Path) -> Option<T>,
+    ) -> Vec<T> {
+        let cache_lock = self.0.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut seen_paths = HashSet::new();
+        let mut stamps = Vec::new();
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            for stamp in recent(root, depth) {
+                if filter(&stamp.path) && seen_paths.insert(stamp.path.clone()) {
+                    stamps.push(stamp);
+                }
+            }
+        }
+        if stamps.is_empty() {
+            let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|path, _| !roots.iter().any(|r| path.starts_with(r)));
+            return Vec::new();
+        }
+
+        let mut to_parse = Vec::new();
+        let mut results = Vec::with_capacity(stamps.len());
+        {
+            let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for stamp in stamps {
+                if let Some(hit) = cache
+                    .get(&stamp.path)
+                    .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
+                {
+                    results.push(hit.data.clone());
+                } else {
+                    to_parse.push(stamp);
+                }
+            }
+        }
+
+        let mut newly_parsed = Vec::with_capacity(to_parse.len());
+        for stamp in to_parse {
+            if let Some(data) = parse(&stamp.path) {
+                results.push(data.clone());
+                newly_parsed.push((stamp, data));
+            }
+        }
+
+        {
+            let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (stamp, data) in newly_parsed {
+                cache.insert(
+                    stamp.path,
+                    CachedEntry {
+                        len: stamp.len,
+                        modified: stamp.modified,
+                        data,
+                    },
+                );
+            }
+            cache.retain(|path, _| {
+                !roots.iter().any(|r| path.starts_with(r)) || seen_paths.contains(path)
+            });
+        }
+
+        results
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.0
+            .get()
+            .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains_key(path))
+    }
 }
 
 pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
@@ -50,20 +147,87 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
     files
 }
 
-pub(super) fn scan(path: &Path, needle: &str, mut accept: impl FnMut(Value)) {
-    let Ok(file) = File::open(path) else { return };
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    loop {
+        let remaining = limit.saturating_add(1).saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        match reader.take(remaining as u64).read_until(b'\n', buf) {
+            Ok(0) => {
+                return Ok(if buf.is_empty() { None } else { Some(true) });
+            }
+            Ok(_) => {
+                if buf.ends_with(b"\n") || buf.len() <= limit {
+                    return Ok(Some(true));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => return Ok(Some(false)),
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(Some(false));
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+fn scan_with_limit(
+    path: &Path,
+    needle: &str,
+    limit: usize,
+    mut accept: impl FnMut(Value),
+) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    while {
-        line.clear();
-        matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0)
-    } {
-        if std::str::from_utf8(&line).is_ok_and(|s| s.contains(needle)) {
-            if let Ok(row) = serde_json::from_slice(&line) {
+    let mut first = true;
+    loop {
+        let within_limit = match read_bounded_line(&mut reader, &mut line, limit) {
+            Ok(Some(ok)) => ok,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        if !within_limit {
+            first = false;
+            continue;
+        }
+        let slice = if first {
+            first = false;
+            line.strip_prefix(UTF8_BOM).unwrap_or(&line)
+        } else {
+            &line
+        };
+        if std::str::from_utf8(slice).is_ok_and(|s| s.contains(needle)) {
+            if let Ok(row) = serde_json::from_slice(slice) {
                 accept(row)
             }
         }
     }
+}
+
+/// Stream a JSONL file, calling `accept` for each valid JSON line containing `needle`.
+/// Returns `false` if the file could not be opened or hit a read error.
+pub(super) fn scan(path: &Path, needle: &str, accept: impl FnMut(Value)) -> bool {
+    scan_with_limit(path, needle, MAX_LINE_BYTES, accept)
 }
 
 pub(super) fn add_date(
@@ -119,8 +283,107 @@ mod tests {
         }
         fs::remove_file(new).unwrap();
         fs::remove_file(old).unwrap();
-        fs::remove_dir(root).unwrap();
+        fs::remove_dir(&root).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(values, [Some(2), Some(3)]);
+        assert!(!scan(&root.join("missing.jsonl"), "usage", |_| {}));
+    }
+
+    #[test]
+    fn bounded_scan_handles_bom_and_skips_oversized_lines() {
+        let root = std::env::temp_dir().join(format!(
+            "hoversage-bounded-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("mixed.jsonl");
+        let mut bytes = b"\xEF\xBB\xBF{\"usage\":1}\r\n".to_vec();
+        bytes.extend_from_slice(b"{\"usage\":\"");
+        bytes.extend_from_slice(&[b'a'; 128]);
+        bytes.extend_from_slice(b"\"}\n");
+        bytes.extend_from_slice(b"\xFF\xFEusage\n");
+        bytes.extend_from_slice(b"{\"usage\":9}\n");
+        fs::write(&file, bytes).unwrap();
+
+        let mut values = Vec::new();
+        assert!(scan_with_limit(&file, "usage", 64, |v| {
+            values.push(v["usage"].as_u64());
+        }));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(values, [Some(1), Some(9)]);
+    }
+
+    #[test]
+    fn log_cache_invalidates_on_change_skips_failed_reads_and_evicts_deleted() {
+        let root = std::env::temp_dir().join(format!(
+            "hoversage-logcache-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("session.jsonl");
+        fs::write(&path, b"{\"n\":1}\n").unwrap();
+
+        let cache: LogCache<u64> = LogCache::new();
+        let roots = [root.clone()];
+
+        // Transient failure (`None`) must not poison the cache.
+        let r0 = cache.collect(&roots, 1, |_| true, |_| None);
+        assert!(r0.is_empty());
+        assert!(!cache.contains(&path));
+
+        let mut parses = 0usize;
+        let r1 = cache.collect(&roots, 1, |_| true, |p| {
+            parses += 1;
+            let mut sum = 0u64;
+            scan(p, "n", |v| sum += v["n"].as_u64().unwrap_or(0)).then_some(sum)
+        });
+        assert_eq!(r1, [1]);
+        assert_eq!(parses, 1);
+
+        // Cache hit without re-parsing.
+        let r2 = cache.collect(&roots, 1, |_| true, |_| {
+            parses += 1;
+            Some(999)
+        });
+        assert_eq!(r2, [1]);
+        assert_eq!(parses, 1);
+
+        // Appending changes length, invalidating cache.
+        fs::write(&path, b"{\"n\":1}\n{\"n\":4}\n").unwrap();
+        let r3 = cache.collect(&roots, 1, |_| true, |p| {
+            parses += 1;
+            let mut sum = 0u64;
+            scan(p, "n", |v| sum += v["n"].as_u64().unwrap_or(0)).then_some(sum)
+        });
+        assert_eq!(r3, [5]);
+        assert_eq!(parses, 2);
+
+        // Deleting the file evicts it cleanly.
+        fs::remove_file(&path).unwrap();
+        let r4 = cache.collect(&roots, 1, |_| true, |_| Some(0));
+        assert!(r4.is_empty());
+        assert!(!cache.contains(&path));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_date_enforces_calendar_windows_and_saturates() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let mut s = TokenSummary::default();
+        assert!(add_date(&mut s, today, today, 10));
+        assert!(!add_date(&mut s, today, today - chrono::Duration::days(6), 20));
+        assert!(!add_date(&mut s, today, today - chrono::Duration::days(7), 30));
+        assert!(!add_date(&mut s, today, today - chrono::Duration::days(29), 40));
+        assert!(!add_date(&mut s, today, today - chrono::Duration::days(30), 50));
+        assert!(!add_date(&mut s, today, today + chrono::Duration::days(1), 60));
+        assert_eq!((s.today_tokens, s.week_tokens, s.month_tokens), (10, 30, 100));
+
+        add_date(&mut s, today, today, u64::MAX);
+        assert_eq!(s.today_tokens, u64::MAX);
+        assert_eq!(s.week_tokens, u64::MAX);
+        assert_eq!(s.month_tokens, u64::MAX);
     }
 }

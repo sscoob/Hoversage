@@ -3,7 +3,9 @@ use chrono::{Local, NaiveDate};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
+
+const MAX_HTTP_BODY: u64 = 2 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 struct FileCounts {
@@ -11,60 +13,17 @@ struct FileCounts {
     daily_sessions: HashMap<NaiveDate, HashSet<String>>,
 }
 
-struct CachedFile {
-    len: u64,
-    modified: SystemTime,
-    counts: FileCounts,
+static FILE_CACHE: logs::LogCache<FileCounts> = logs::LogCache::new();
+
+fn parse_claude_log(path: &Path) -> Option<FileCounts> {
+    let mut counts = Counts::default();
+    let session = path.to_string_lossy().into_owned();
+    let ok = logs::scan(path, "\"usage\"", |v| counts.record(&v, &session));
+    ok.then_some(counts.file)
 }
 
-static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
-
 fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
-    let stamps = logs::recent(root, 3);
-    let cache_lock = FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(stamps.len());
-    let mut to_parse = Vec::new();
-    let mut all_counts = Vec::with_capacity(stamps.len());
-
-    {
-        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for stamp in stamps {
-            active_paths.insert(stamp.path.clone());
-            if let Some(hit) = cache
-                .get(&stamp.path)
-                .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
-            {
-                all_counts.push(hit.counts.clone());
-            } else {
-                to_parse.push(stamp);
-            }
-        }
-    }
-
-    let mut newly_parsed = Vec::with_capacity(to_parse.len());
-    for stamp in to_parse {
-        let mut counts = Counts::default();
-        let session = stamp.path.to_string_lossy().into_owned();
-        logs::scan(&stamp.path, "\"usage\"", |v| counts.record(&v, &session));
-        all_counts.push(counts.file.clone());
-        newly_parsed.push((stamp, counts.file));
-    }
-
-    {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for (stamp, counts) in newly_parsed {
-            cache.insert(
-                stamp.path,
-                CachedFile {
-                    len: stamp.len,
-                    modified: stamp.modified,
-                    counts,
-                },
-            );
-        }
-        cache.retain(|path, _| !path.starts_with(root) || active_paths.contains(path));
-    }
-
+    let all_counts = FILE_CACHE.collect(&[root.to_path_buf()], 3, |_| true, parse_claude_log);
     let mut summary = TokenSummary::default();
     let mut today_sessions = HashSet::new();
     for fc in all_counts {
@@ -75,7 +34,7 @@ fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
             today_sessions.extend(sessions.iter().cloned());
         }
     }
-    summary.today_sessions = today_sessions.len() as u32;
+    summary.today_sessions = u32::try_from(today_sessions.len()).unwrap_or(u32::MAX);
     summary
 }
 
@@ -113,12 +72,57 @@ pub(super) fn fetch_all(
     t3::probe_targets(targets, |dir, s| fetch_dir(a, dir, s))
 }
 
+fn parse_retry_after_at(raw: &str, now: DateTime<Utc>) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then_some(secs);
+    }
+    let dt = DateTime::parse_from_rfc2822(trimmed).ok()?.with_timezone(&Utc);
+    let secs = (dt - now).num_seconds();
+    u64::try_from(secs).ok().filter(|&s| s > 0)
+}
+
+fn claude_response(
+    r: std::result::Result<ureq::Response, ureq::Error>,
+    now: DateTime<Utc>,
+) -> std::result::Result<Value, (&'static str, Option<u64>)> {
+    use std::io::Read;
+    let r = r.map_err(|err| match err {
+        ureq::Error::Status(401 | 403, _) => ("Account access denied", None),
+        ureq::Error::Status(429, resp) => (
+            "Too many requests",
+            resp.header("retry-after")
+                .and_then(|v| parse_retry_after_at(v, now)),
+        ),
+        _ => ("Usage service unavailable", None),
+    })?;
+    if !(200..300).contains(&r.status()) {
+        return Err(("Usage service unavailable", None));
+    }
+    let mut body = Vec::new();
+    r.into_reader()
+        .take(MAX_HTTP_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| (INVALID, None))?;
+    if body.len() as u64 > MAX_HTTP_BODY {
+        return Err((INVALID, None));
+    }
+    serde_json::from_slice(&body).map_err(|_| (INVALID, None))
+}
+
+fn is_token_expired(oauth: &Value, now: DateTime<Utc>) -> bool {
+    epoch(&oauth["expiresAt"]).is_some_and(|exp| exp <= now)
+}
+
 fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let creds = read(&claude_dir.join(".credentials.json")).unwrap_or_default();
     let oauth = &creds["claudeAiOauth"];
     let Some(token) = string(&oauth["accessToken"]) else {
         return Ok(());
     };
+    if token.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(EXPIRED);
+    }
     s.plan = string(&oauth["subscriptionType"]).and_then(|raw| {
         let lower = raw.to_ascii_lowercase();
         let label = if lower == "pro" {
@@ -138,10 +142,11 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
     s.local_tokens = Some(scan_claude_logs(&claude_dir.join("projects"), today));
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
-    if number(&oauth["expiresAt"]).is_some_and(|ms| ms <= Utc::now().timestamp_millis() as f64) {
+    let now = Utc::now();
+    if is_token_expired(oauth, now) {
         return Err(EXPIRED);
     }
-    // Back off per account after a rate limit: 5, 10, 20, then 30 minutes.
+    // Back off per account after a rate limit: 5, 10, 20, then 30 minutes (or Retry-After).
     let key = s.key();
     let backoff_lock = BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -154,7 +159,7 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
             return Err("Too many requests");
         }
     }
-    let data = response(
+    let data = claude_response(
         auth(
             a.get("https://api.anthropic.com/api/oauth/usage"),
             token,
@@ -162,17 +167,19 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
         )
         .set("anthropic-beta", "oauth-2025-04-20")
         .call(),
+        now,
     );
     {
         let mut backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
         match &data {
-            Err("Too many requests") => {
+            Err(("Too many requests", retry_after)) => {
                 let strikes = backoff.get(&key).map_or(0, |(_, n)| *n);
-                let mins = (5u64 << strikes.min(3)).min(30);
+                let exp_secs = (300u64 << strikes.min(3)).min(1800);
+                let wait_secs = retry_after.map_or(exp_secs, |r| r.max(exp_secs).min(3600));
                 backoff.insert(
                     key,
                     (
-                        Some(Instant::now() + std::time::Duration::from_secs(mins * 60)),
+                        Some(Instant::now() + std::time::Duration::from_secs(wait_secs)),
                         strikes + 1,
                     ),
                 );
@@ -183,7 +190,7 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
         }
     }
     parse(
-        &data.map_err(|e| {
+        &data.map_err(|(e, _)| {
             if e == "Account access denied" {
                 EXPIRED
             } else {
@@ -219,6 +226,9 @@ impl Counts {
         .iter()
         .filter_map(|k| usage[k].as_u64())
         .fold(0, u64::saturating_add);
+        if total == 0 {
+            return;
+        }
         let mut delta = total;
         if let Some(id) = string(&row["message"]["id"]) {
             let max = self.seen.entry(id.to_owned()).or_default();
@@ -251,7 +261,7 @@ fn parse(data: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         let precise = number(&item["utilization_precise"]);
         if let Some(p) = number(&item["utilization"]).or_else(|| precise.map(f64::round)) {
             limited |= matches!(key, "five_hour" | "seven_day") && precise.unwrap_or(p) >= 99.5;
-            s.bars.push(bar(label, p, date(&item["resets_at"])));
+            s.bars.push(bar(label, p, epoch(&item["resets_at"])));
         }
     }
     if s.bars.is_empty() && !limited {
@@ -332,14 +342,59 @@ mod tests {
         assert_eq!(sa.today_tokens, 12);
         assert_eq!(sb.today_tokens, 12);
 
-        let cache = FILE_CACHE
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        assert!(cache.contains_key(&fa));
-        assert!(cache.contains_key(&fb));
-        drop(cache);
+        assert!(FILE_CACHE.contains(&fa));
+        assert!(FILE_CACHE.contains(&fb));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_after_and_expiry_parse_all_formats() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(parse_retry_after_at("120", now), Some(120));
+        assert_eq!(parse_retry_after_at("0", now), None);
+        assert_eq!(
+            parse_retry_after_at("Tue, 14 Nov 2023 22:15:20 +0000", now),
+            Some(120)
+        );
+        assert_eq!(
+            parse_retry_after_at("Tue, 14 Nov 2023 22:10:00 +0000", now),
+            None
+        );
+
+        assert!(is_token_expired(&json!({"expiresAt": 1_700_000_000i64}), now));
+        assert!(!is_token_expired(&json!({"expiresAt": 1_700_000_060i64}), now));
+        assert!(is_token_expired(
+            &json!({"expiresAt": 1_699_999_999_000i64}),
+            now
+        ));
+        assert!(!is_token_expired(
+            &json!({"expiresAt": "2023-11-14T22:14:00Z"}),
+            now
+        ));
+    }
+
+    #[test]
+    fn zero_usage_rows_do_not_count_as_sessions_and_oversized_response_is_rejected() {
+        let now = Utc::now();
+        let mut c = Counts::default();
+        c.record(
+            &json!({"timestamp": now, "sessionId": "s0", "message": {"id": "m0", "usage": {"input_tokens": 0}}}),
+            "f",
+        );
+        assert!(c.file.daily_sessions.is_empty());
+        c.record(
+            &json!({"timestamp": now, "sessionId": "s0", "message": {"id": "m0", "usage": {"input_tokens": 4}}}),
+            "f",
+        );
+        assert_eq!(c.file.daily_tokens[&logs::local_date(now)], 4);
+
+        let limited = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        assert_eq!(
+            claude_response(Err(ureq::Error::Status(429, limited)), now),
+            Err(("Too many requests", None))
+        );
+        let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
+        let huge = ureq::Response::new(200, "OK", &big).unwrap();
+        assert_eq!(claude_response(Ok(huge), now), Err((INVALID, None)));
     }
 }

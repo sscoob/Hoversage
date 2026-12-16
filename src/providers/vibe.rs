@@ -4,31 +4,47 @@ use windows::{
     Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC},
 };
 
+struct CredGuard(*mut CREDENTIALW);
+
+impl Drop for CredGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CredFree(self.0 as *const _);
+            }
+        }
+    }
+}
+
+fn clean_token(s: &str) -> Option<String> {
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_graphic()))
+        .then(|| trimmed.to_owned())
+}
+
 fn decode_blob(blob: &[u8]) -> Option<String> {
     if blob.is_empty() {
         return None;
     }
-    let utf16: Vec<u16> = blob
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect();
-    let k = blob
-        .len()
-        .is_multiple_of(2)
-        .then(|| String::from_utf16(&utf16).ok())
-        .flatten()
-        .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_graphic()))
-        .or_else(|| String::from_utf8(blob.to_vec()).ok());
-    k.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
+    if blob.len().is_multiple_of(2) {
+        let utf16: Vec<u16> = blob
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        if let Some(decoded) = String::from_utf16(&utf16).ok().and_then(|s| clean_token(&s)) {
+            return Some(decoded);
+        }
+    }
+    std::str::from_utf8(blob).ok().and_then(clean_token)
 }
 
 /// Vibe stores its API key in Windows Credential Manager (target "ai.mistral.vibe").
 fn key() -> Option<String> {
     if let Ok(k) = std::env::var("MISTRAL_API_KEY") {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_owned());
+        if let Some(cleaned) = clean_token(&k) {
+            return Some(cleaned);
         }
     }
     unsafe {
@@ -37,15 +53,13 @@ fn key() -> Option<String> {
         if p.is_null() {
             return None;
         }
+        let _guard = CredGuard(p);
         let c = &*p;
-        let out = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
-            None
-        } else {
-            let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-            decode_blob(blob)
-        };
-        CredFree(p as *const _);
-        out
+        if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            return None;
+        }
+        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+        decode_blob(blob)
     }
 }
 
@@ -63,7 +77,9 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
 }
 
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
-    let plan = string(&v["plan_name"]).ok_or(INVALID)?;
+    let plan = string(&v["plan_name"])
+        .filter(|p| p.len() <= 48 && p.chars().all(|c| !c.is_control()))
+        .ok_or(INVALID)?;
     s.plan = Some(title_case(plan));
     // Mistral only reports Vibe usage in the signed-in web console, not to API keys.
     s.note = Some("Usage: console.mistral.ai".into());
@@ -81,6 +97,11 @@ mod tests {
         parse(&json!({"plan_type":"CHAT","plan_name":"FREE"}), &mut s).unwrap();
         assert_eq!(s.plan.as_deref(), Some("Free"));
         assert!(parse(&json!({}), &mut snapshot(ProviderId::MistralVibe)).is_err());
+        assert!(parse(
+            &json!({"plan_name": "BAD\nPLAN"}),
+            &mut snapshot(ProviderId::MistralVibe)
+        )
+        .is_err());
     }
 
     #[test]
@@ -88,6 +109,14 @@ mod tests {
         assert_eq!(decode_blob(&[]), None);
         let utf16: Vec<u8> = "abc123".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode_blob(&utf16).as_deref(), Some("abc123"));
+        let utf16_nul: Vec<u8> = "abc123\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_blob(&utf16_nul).as_deref(), Some("abc123"));
         assert_eq!(decode_blob(b"odd-key").as_deref(), Some("odd-key"));
+        assert_eq!(decode_blob(b"bad\0key"), None);
+        assert_eq!(decode_blob(b"bad\nkey"), None);
+        assert_eq!(decode_blob(b"   "), None);
     }
 }

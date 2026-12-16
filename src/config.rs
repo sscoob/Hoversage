@@ -234,8 +234,9 @@ impl Default for AppConfig {
 /// Write `bytes` to a sibling temp file then rename over `path`, retrying briefly on transient
 /// Windows Defender / indexer locks so concurrent readers never observe a truncated JSON file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let name = path
@@ -244,17 +245,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or("hoversage");
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..4 {
         match fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = Some(err);
-                if attempt < 2 {
+                if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
                 }
             }
@@ -289,18 +296,50 @@ impl AppConfig {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
-        cfg.refresh_interval_secs = if cfg.refresh_interval_secs == 0 {
+        Self::from_json_str(&raw)
+    }
+
+    pub(crate) fn from_json_str(raw: &str) -> Self {
+        let mut cfg = match serde_json::from_str::<Self>(raw) {
+            Ok(cfg) => cfg,
+            Err(_) => Self::recover_partial_json(raw).unwrap_or_default(),
+        };
+        cfg.sanitize();
+        cfg
+    }
+
+    /// When one field in a saved JSON object is invalid (e.g. an unknown future enum variant),
+    /// keep every valid field instead of resetting the entire config to defaults.
+    fn recover_partial_json(raw: &str) -> Option<Self> {
+        let serde_json::Value::Object(mut map) = serde_json::from_str::<serde_json::Value>(raw).ok()?
+        else {
+            return None;
+        };
+        map.retain(|k, v| {
+            let mut single = serde_json::Map::new();
+            single.insert(k.clone(), v.clone());
+            serde_json::from_value::<Self>(serde_json::Value::Object(single)).is_ok()
+        });
+        serde_json::from_value(serde_json::Value::Object(map)).ok()
+    }
+
+    fn sanitize(&mut self) {
+        self.refresh_interval_secs = if self.refresh_interval_secs == 0 {
             120
         } else {
-            cfg.refresh_interval_secs.clamp(30, 3600)
+            self.refresh_interval_secs.clamp(30, 3600)
         };
-        cfg.window_opacity = normalize_opacity(cfg.window_opacity);
-        cfg.custom_height_dip = cfg
+        self.window_opacity = normalize_opacity(self.window_opacity);
+        self.custom_height_dip = self
             .custom_height_dip
             .filter(|h| h.is_finite())
             .map(|h| h.clamp(240.0, 720.0));
-        cfg
+        self.hidden_accounts.retain(|k| !k.trim().is_empty());
+        self.collapsed_providers.retain(|k| !k.trim().is_empty());
+        self.hidden_profile_aliases.retain(|k, aliases| {
+            aliases.retain(|a| !a.trim().is_empty());
+            !k.trim().is_empty()
+        });
     }
 
     pub fn save(&self) {
@@ -460,5 +499,33 @@ mod tests {
         write_atomic(&file, br#"{"a":2}"#).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"a":2}"#);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_or_out_of_range_fields_recover_and_clamp() {
+        let raw = r#"{
+            "theme": "light",
+            "sort_order": "future_sort_v9",
+            "refresh_interval_secs": 99999,
+            "window_opacity": 12,
+            "custom_height_dip": 9999.0,
+            "hidden_accounts": ["", "  ", "claude:work"],
+            "hidden_profile_aliases": {"claude": ["", "claude:copy"], "": ["bad"], "codex": []}
+        }"#;
+        let cfg = AppConfig::from_json_str(raw);
+        assert_eq!(cfg.theme, ThemeMode::Light);
+        assert_eq!(cfg.sort_order, SortOrder::Default);
+        assert_eq!(cfg.refresh_interval_secs, 3600);
+        assert_eq!(cfg.window_opacity, 75);
+        assert_eq!(cfg.custom_height_dip, Some(720.0));
+        assert_eq!(cfg.hidden_accounts, HashSet::from(["claude:work".into()]));
+        assert_eq!(cfg.hidden_profile_aliases["claude"], ["claude:copy"]);
+        // Empty alias list is preserved because t3::account_targets uses contains_key.
+        assert!(cfg.hidden_profile_aliases.contains_key("codex"));
+        assert!(!cfg.hidden_profile_aliases.contains_key(""));
+
+        let garbage = AppConfig::from_json_str("{not valid json");
+        assert!(garbage.theme_follows_system);
+        assert_eq!(garbage.refresh_interval_secs, 120);
     }
 }

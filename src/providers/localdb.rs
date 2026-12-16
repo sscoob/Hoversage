@@ -2,14 +2,17 @@
 use super::*;
 use chrono::{Local, TimeZone};
 
-fn data_dir(home: &Path) -> std::path::PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
+fn data_dir(home: &Path, real_home: bool) -> std::path::PathBuf {
+    if real_home {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(xdg);
+        }
+    }
+    home.join(".local/share")
 }
 
-/// Local midnight today, 6 days before (7d), and 29 days before (30d), in Unix milliseconds.
-fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64)> {
+/// Local midnight today, 6 days before (7d), 29 days before (30d), and tomorrow, in Unix ms.
+fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64, i64)> {
     let midnight = |d: chrono::NaiveDate| {
         Local
             .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
@@ -21,25 +24,40 @@ fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64)> {
         midnight(today)?,
         midnight(today - chrono::Duration::days(6))?,
         midnight(today - chrono::Duration::days(29))?,
+        midnight(today + chrono::Duration::days(1))?,
     ))
 }
 
-fn sql(table: &str, today: i64, week: i64, month: i64) -> String {
-    let n = |p: &str| format!("coalesce(json_extract(data,'$.{p}'),0)");
+fn sql(table: &str, today: i64, week: i64, month: i64, tomorrow: i64) -> String {
+    let tok_field = |p: &str| format!("max(0,cast(coalesce(json_extract(data,'$.{p}'),0) as integer))");
+    let cost_field = "max(0.0,cast(coalesce(json_extract(data,'$.cost'),0) as real))";
+    let ts_ms = "case when time_created>=1000000000000000 then time_created/1000 \
+                 when time_created<1000000000000 then time_created*1000 \
+                 else time_created end";
     format!(
         "select coalesce(sum(case when t>={today} then tok end),0)||'|'||\
          coalesce(sum(case when t>={week} then tok end),0)||'|'||coalesce(sum(tok),0)||'|'||\
          count(distinct case when t>={today} then sid end)||'|'||\
          coalesce(sum(case when t>={week} then cost end),0) from \
-         (select time_created t,session_id sid,{}+{}+{}+{}+{} tok,{} cost from {table} \
-         where time_created>={month} and json_valid(data) and json_type(data,'$.tokens')='object')",
-        n("tokens.input"),
-        n("tokens.output"),
-        n("tokens.reasoning"),
-        n("tokens.cache.read"),
-        n("tokens.cache.write"),
-        n("cost"),
+         (select ({ts_ms}) t,session_id sid,{}+{}+{}+{}+{} tok,{cost_field} cost from {table} \
+         where typeof(time_created) in ('integer','real') \
+         and ({ts_ms})>={month} and ({ts_ms})<{tomorrow} \
+         and json_valid(data) and json_type(data,'$.tokens')='object')",
+        tok_field("tokens.input"),
+        tok_field("tokens.output"),
+        tok_field("tokens.reasoning"),
+        tok_field("tokens.cache.read"),
+        tok_field("tokens.cache.write"),
     )
+}
+
+fn parse_u64(v: &str) -> Option<u64> {
+    v.parse::<u64>().ok().or_else(|| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .map(|n| n as u64)
+    })
 }
 
 fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
@@ -47,23 +65,18 @@ fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let [today, week, month, sessions, cost] = f[..] else {
         return Err(INVALID);
     };
-    let int = |v: &str| {
-        v.parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0.)
-            .map(|n| n as u64)
-    };
     let tokens = TokenSummary {
-        today_tokens: int(today).ok_or(INVALID)?,
-        week_tokens: int(week).ok_or(INVALID)?,
-        month_tokens: int(month).ok_or(INVALID)?,
-        today_sessions: int(sessions).ok_or(INVALID)? as u32,
+        today_tokens: parse_u64(today).ok_or(INVALID)?,
+        week_tokens: parse_u64(week).ok_or(INVALID)?,
+        month_tokens: parse_u64(month).ok_or(INVALID)?,
+        today_sessions: u32::try_from(parse_u64(sessions).ok_or(INVALID)?).unwrap_or(u32::MAX),
     };
-    let cost: f64 = cost
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= 0.)
-        .ok_or(INVALID)?;
+    let cost = roo::clean_usd(
+        cost.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or(INVALID)?,
+    );
     if cost >= 0.005 {
         s.badge = Some(format!("${cost:.2} this week"));
     }
@@ -80,19 +93,36 @@ fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
 }
 
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
-    let db = data_dir(home).join(app).join(format!("{app}.db"));
+    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let db = data_dir(home, real_home).join(app).join(format!("{app}.db"));
     if !db.is_file() {
-        if app == "kilo" && dirs::home_dir().is_some_and(|h| h == home) {
+        if app == "kilo" && real_home {
             return roo::fetch_extension("kilocode.kilo-code", "Kilo", s);
         }
         return Ok(());
     }
-    let (today, week, month) = windows(Local::now()).ok_or(INVALID)?;
+    let (today, week, month, tomorrow) = windows(Local::now()).ok_or(INVALID)?;
     let row = ["session_message", "message"]
         .iter()
-        .find_map(|t| sqlite::query_one(&db, &sql(t, today, week, month)))
+        .find_map(|t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))
         .ok_or("Usage database unavailable")?;
-    parse(&row, s)
+    parse(&row, s)?;
+    if app == "kilo" && real_home {
+        let mut ext = snapshot(ProviderId::Kilo);
+        if roo::fetch_extension("kilocode.kilo-code", "Kilo", &mut ext).is_ok()
+            && ext.status == ProviderStatus::Connected
+        {
+            let db_empty = s.local_tokens.as_ref().is_none_or(|t| !t.has_any());
+            if let Some(ext_tokens) = ext.local_tokens.take() {
+                roo::merge_tokens(&mut s.local_tokens, ext_tokens);
+            }
+            if db_empty {
+                s.badge = ext.badge;
+                s.note = ext.note;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -105,8 +135,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // winsqlite3 is opened read-only by the app, so build the fixture with a writable
         // in-memory query and only check the SQL shape and JSON support here.
-        let (today, week, month) = windows(Local::now()).unwrap();
-        assert!(today > week && week > month);
+        let (today, week, month, tomorrow) = windows(Local::now()).unwrap();
+        assert!(tomorrow > today && today > week && week > month);
         let now = Utc::now().timestamp_millis();
         let rows = format!(
             "with message(time_created,session_id,data) as (values \
@@ -121,7 +151,7 @@ mod tests {
         );
         let row = sqlite::query_one(
             std::path::Path::new(":memory:"),
-            &(rows + &sql("message", today, week, month)),
+            &(rows + &sql("message", today, week, month, tomorrow)),
         )
         .unwrap();
         let mut s = snapshot(ProviderId::OpenCode);
@@ -146,5 +176,41 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn normalizes_units_and_guards_corrupt_values() {
+        let (today, week, month, tomorrow) = windows(Local::now()).unwrap();
+        let now_s = Utc::now().timestamp();
+        let now_us = Utc::now().timestamp_micros();
+        let future_ms = tomorrow + 60_000;
+        let rows = format!(
+            "with message(time_created,session_id,data) as (values \
+             ({now_s},'s1','{{\"tokens\":{{\"input\":10}},\"cost\":-5}}'),\
+             ({now_us},'s2','{{\"tokens\":{{\"input\":20,\"output\":-99}},\"cost\":0.5}}'),\
+             ({future_ms},'s3','{{\"tokens\":{{\"input\":999}},\"cost\":99}}'),\
+             ('not-a-timestamp','s4','{{\"tokens\":{{\"input\":999}},\"cost\":99}}')) "
+        );
+        let row = sqlite::query_one(
+            Path::new(":memory:"),
+            &(rows + &sql("message", today, week, month, tomorrow)),
+        )
+        .unwrap();
+        let mut s = snapshot(ProviderId::OpenCode);
+        parse(&row, &mut s).unwrap();
+        let t = s.local_tokens.unwrap();
+        assert_eq!(
+            (t.today_tokens, t.week_tokens, t.month_tokens, t.today_sessions),
+            (30, 30, 30, 2)
+        );
+        assert_eq!(s.badge.as_deref(), Some("$0.50 this week"));
+
+        let mut big = snapshot(ProviderId::Kilo);
+        parse("9007199254740993|9007199254740993|9007199254740993|5000000000|-0.001", &mut big)
+            .unwrap();
+        let bt = big.local_tokens.unwrap();
+        assert_eq!(bt.today_tokens, 9_007_199_254_740_993);
+        assert_eq!(bt.today_sessions, u32::MAX);
+        assert_eq!(big.badge, None);
     }
 }

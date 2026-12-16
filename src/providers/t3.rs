@@ -114,16 +114,26 @@ pub(super) fn probe_targets(
         let jobs: Vec<_> = targets
             .into_iter()
             .map(|(mut row, path)| {
-                scope.spawn(move || {
+                let fallback = row.clone();
+                let handle = scope.spawn(move || {
                     let Some(path) = path else {
                         return (row, false);
                     };
                     let result = fetch(&path, &mut row);
                     finish_probe(row, result)
-                })
+                });
+                (fallback, handle)
             })
             .collect();
-        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+        jobs.into_iter()
+            .map(|(mut fallback, job)| {
+                job.join().unwrap_or_else(|_| {
+                    fallback.status = ProviderStatus::Error;
+                    fallback.note = Some("Provider check failed".into());
+                    (fallback, false)
+                })
+            })
+            .collect()
     })
 }
 
@@ -152,7 +162,7 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let bit_len = (data.len() as u64) * 8;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
     while msg.len() % 64 != 56 {
@@ -217,6 +227,9 @@ fn load_instance_meta(home: &Path, driver_names: &[&str]) -> HashMap<String, Ins
         return by_hash;
     };
     for (key, val) in instances {
+        if key.trim().is_empty() {
+            continue;
+        }
         let Some(driver) = string(&val["driver"]) else {
             continue;
         };
@@ -254,7 +267,10 @@ pub(super) fn discover_profiles(
     let mut profiles = Vec::new();
 
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|k| k.is_dir()) {
+        let is_dir = entry
+            .file_type()
+            .is_ok_and(|k| k.is_dir() || (k.is_symlink() && entry.path().is_dir()));
+        if !is_dir {
             continue;
         }
         let hash = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -269,7 +285,7 @@ pub(super) fn discover_profiles(
                 dir,
                 is_primary: m.key == primary_key,
             });
-        } else {
+        } else if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             profiles.push(T3Profile {
                 id: hash,
                 display_name: None,
@@ -296,6 +312,8 @@ pub(super) fn discover_profiles(
             })
             .then_with(|| a.id.cmp(&b.id))
     });
+    let mut seen_ids = HashSet::with_capacity(profiles.len());
+    profiles.retain(|p| seen_ids.insert(p.id.clone()));
     profiles
 }
 
@@ -418,5 +436,43 @@ mod tests {
         );
         assert_eq!(found[1].id, "antigravity_work");
         assert_eq!(found[1].display_name.as_deref(), Some("Antigravity Work"));
+    }
+
+    #[test]
+    fn discover_profiles_handles_missing_dirs_malformed_json_and_stray_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-t3-edge-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        assert!(discover_profiles(&root, "codex", &["codex"], "codex").is_empty());
+
+        let t3 = root.join(".t3/userdata");
+        let p_root = t3.join("providers/codex");
+        let h_valid = sha256_hex(b"codex_work");
+        fs::create_dir_all(p_root.join(&h_valid)).unwrap();
+        fs::create_dir_all(p_root.join("not-a-hash-tmp")).unwrap();
+        fs::write(p_root.join("stray-file.txt"), "x").unwrap();
+        fs::write(t3.join("settings.json"), "{malformed json").unwrap();
+
+        let found = discover_profiles(&root, "codex", &["codex"], "codex");
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, h_valid);
+        assert!(found[0].display_name.is_none());
+    }
+
+    #[test]
+    fn probe_targets_turns_worker_panic_into_error_snapshot() {
+        let targets = vec![(
+            snapshot_account(ProviderId::Claude, "work".into(), "Work".into()),
+            Some(PathBuf::from("dummy")),
+        )];
+        let res = probe_targets(targets, |_, _| panic!("boom"));
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0.status, ProviderStatus::Error);
+        assert_eq!(res[0].0.note.as_deref(), Some("Provider check failed"));
+        assert!(!res[0].1);
     }
 }

@@ -2,23 +2,50 @@ use super::*;
 use chrono::NaiveDate;
 use std::{
     env,
+    io::Read,
     path::PathBuf,
     process::{Command, Stdio},
     time::Instant,
 };
 
+const MAX_CLI_STDOUT: u64 = 4096;
+
 fn stored_token(v: &Value) -> Option<&str> {
     v.as_object()?
         .iter()
-        .filter(|(host, _)| host.split(':').next() == Some("github.com"))
-        .find_map(|(_, entry)| string(&entry["oauth_token"]))
+        .filter(|(host, _)| {
+            host.split(':')
+                .next()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        })
+        .find_map(|(_, entry)| string(&entry["oauth_token"]).and_then(balance::clean_token))
 }
+
+#[cfg(windows)]
+fn find_gh_exe() -> Option<PathBuf> {
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("gh.exe"))
+        .find(|p| p.is_file())
+        .or_else(|| {
+            env::var_os("ProgramFiles")
+                .map(|p| PathBuf::from(p).join("GitHub CLI").join("gh.exe"))
+                .filter(|p| p.is_file())
+        })
+}
+
+#[cfg(not(windows))]
+fn find_gh_exe() -> Option<PathBuf> {
+    Some(PathBuf::from("gh"))
+}
+
 fn token(home: &Path) -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            if let Some(clean) = balance::clean_token(&value) {
+                return Some(clean.to_owned());
             }
         }
     }
@@ -34,7 +61,8 @@ fn token(home: &Path) -> Option<String> {
             }
         }
     }
-    let mut cmd = Command::new("gh");
+    let gh = find_gh_exe()?;
+    let mut cmd = Command::new(gh);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -48,32 +76,46 @@ fn token(home: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(256);
+        let _ = stdout.take(MAX_CLI_STDOUT + 1).read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    };
+    if !status.success() {
+        let _ = reader.join();
         return None;
     }
-    let value = std::str::from_utf8(&output.stdout).ok()?.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    let buf = reader.join().ok()?;
+    if buf.len() as u64 > MAX_CLI_STDOUT {
+        return None;
+    }
+    std::str::from_utf8(&buf)
+        .ok()
+        .and_then(balance::clean_token)
+        .map(str::to_owned)
 }
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let Some(token) = token(home) else {
         return Ok(());
     };
-    let data = response(
+    let data = balance::bounded_response(
         auth(
             a.get("https://api.github.com/copilot_internal/user"),
             &token,
@@ -83,21 +125,35 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     )?;
     parse(&data, s)
 }
+
+fn format_quota_num(n: f64) -> String {
+    let n = balance::clean_zero(n.max(0.0));
+    if (n - n.round()).abs() < 0.005 && n <= 9e15 {
+        format!("{:.0}", n.round())
+    } else {
+        format!("{n:.2}")
+    }
+}
+
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     s.plan = [&v["access_type_sku"], &v["copilot_plan"]]
         .into_iter()
         .filter_map(string)
         .find_map(|p| {
-            let p = p.to_ascii_lowercase();
+            let p = p.trim().to_ascii_lowercase();
             if p.contains("free") {
                 Some("Free")
             } else if p.contains("enterprise") {
                 Some("Enterprise")
             } else if p.contains("business") {
                 Some("Business")
-            } else if p.contains("pro_plus") {
+            } else if p.contains("pro_plus") || p.contains("pro-plus") || p.contains("pro+") {
                 Some("Pro+")
-            } else if p.contains("individual") || p == "pro" {
+            } else if p.contains("individual")
+                || p == "pro"
+                || p.ends_with("_pro")
+                || p.starts_with("pro_")
+            {
                 Some("Pro")
             } else {
                 None
@@ -109,7 +165,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         .find_map(|v| {
             date(v).or_else(|| {
                 Some(
-                    NaiveDate::parse_from_str(v.as_str()?, "%Y-%m-%d")
+                    NaiveDate::parse_from_str(v.as_str()?.trim(), "%Y-%m-%d")
                         .ok()?
                         .and_hms_opt(0, 0, 0)?
                         .and_utc(),
@@ -123,22 +179,30 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         ("completions", "Completions"),
     ] {
         let Some(q) = quotas.get(key) else { continue };
-        if q["has_quota"] != true || q["unlimited"] == true {
+        if q["has_quota"] == false || q["unlimited"] == true {
             continue;
         }
-        let Some(entitlement) = q["entitlement"].as_u64().filter(|n| *n > 0) else {
+        let Some(entitlement) = number(&q["entitlement"]).filter(|n| *n > 0.0) else {
             continue;
         };
-        let Some(p) = number(&q["percent_remaining"]) else {
+        let remaining = number(&q["remaining"]).map(|r| r.max(0.0));
+        let Some(p) = number(&q["percent_remaining"])
+            .or_else(|| remaining.map(|r| r / entitlement * 100.0))
+        else {
             continue;
         };
         let mut b = bar(label, 100. - p, reset);
-        b.detail = q["remaining"]
-            .as_u64()
-            .map(|r| format!("{r}/{entitlement} left"));
+        b.detail = remaining.map(|r| {
+            format!(
+                "{}/{} left",
+                format_quota_num(r),
+                format_quota_num(entitlement)
+            )
+        });
         s.bars.push(b);
     }
-    if s.bars.is_empty() && !quotas.is_empty() && quotas.values().any(|q| q["unlimited"] == true) {
+    let has_unlimited = quotas.values().any(|q| q["unlimited"] == true);
+    if s.bars.is_empty() && has_unlimited {
         let mut b = bar("Copilot", 0., reset);
         b.detail = Some("Unlimited".into());
         s.bars.push(b);
@@ -148,7 +212,15 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         }
         s.note = Some("No active quota limits".into());
     }
-    s.status = ProviderStatus::Connected;
+    s.status = if !s.bars.is_empty()
+        && !has_unlimited
+        && s.bars.iter().all(|b| b.used_percent >= 100.0)
+        && v["overage_permitted"] != true
+    {
+        ProviderStatus::RateLimited
+    } else {
+        ProviderStatus::Connected
+    };
     Ok(())
 }
 #[cfg(test)]
@@ -181,5 +253,55 @@ mod tests {
             Some("fixture")
         );
         assert!(stored_token(&json!({})).is_none());
+    }
+
+    #[test]
+    fn trims_tokens_and_handles_fractional_omitted_quota_and_rate_limit() {
+        assert_eq!(
+            stored_token(&json!({"GitHub.com:app":{"oauth_token":"  ghu_123 \n"}})),
+            Some("ghu_123")
+        );
+        assert_eq!(
+            stored_token(&json!({"github.com":{"oauth_token":"ghu\r\nbad"}})),
+            None
+        );
+
+        let mut s = snapshot(ProviderId::Copilot);
+        parse(
+            &json!({
+                "copilot_plan": "copilot_pro_plus",
+                "overage_permitted": false,
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "entitlement": 50.0,
+                        "remaining": 0.0,
+                        "percent_remaining": 0.0
+                    }
+                }
+            }),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.plan.as_deref(), Some("Pro+"));
+        assert_eq!(s.status, ProviderStatus::RateLimited);
+        assert_eq!(s.bars[0].detail.as_deref(), Some("0/50 left"));
+
+        let mut frac = snapshot(ProviderId::Copilot);
+        parse(
+            &json!({
+                "copilot_plan": "copilot_pro",
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "entitlement": 300,
+                        "remaining": 19.5
+                    }
+                }
+            }),
+            &mut frac,
+        )
+        .unwrap();
+        assert_eq!(frac.plan.as_deref(), Some("Pro"));
+        assert_eq!(frac.bars[0].detail.as_deref(), Some("19.50/300 left"));
+        assert!((frac.bars[0].used_percent - 93.5).abs() < 1e-9);
     }
 }

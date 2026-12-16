@@ -1,21 +1,113 @@
 //! Read-only account balance & coding-plan quota endpoints.
 //! Only numeric fields and known labels reach the cache; API keys stay strictly in memory.
 use super::*;
+use std::io::Read;
+
+const MAX_HTTP_BODY: u64 = 1024 * 1024;
+
+/// Trim whitespace/newlines and reject ASCII control characters to prevent header injection.
+pub(super) fn clean_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)).then_some(trimmed)
+}
+
+pub(super) fn read_json_body(r: ureq::Response) -> Result<Value> {
+    let mut buf = Vec::new();
+    r.into_reader()
+        .take(MAX_HTTP_BODY + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| INVALID)?;
+    if buf.len() as u64 > MAX_HTTP_BODY {
+        return Err(INVALID);
+    }
+    serde_json::from_slice(&buf).map_err(|_| INVALID)
+}
+
+pub(super) fn bounded_response(
+    r: std::result::Result<ureq::Response, ureq::Error>,
+) -> Result<Value> {
+    let r = r.map_err(|err| match err {
+        ureq::Error::Status(401 | 403, _) => "Account access denied",
+        ureq::Error::Status(429, _) => "Too many requests",
+        _ => "Usage service unavailable",
+    })?;
+    if !(200..300).contains(&r.status()) {
+        return Err("Usage service unavailable");
+    }
+    read_json_body(r)
+}
 
 fn env_key(vars: &[&str]) -> Option<String> {
     vars.iter().find_map(|name| {
         let val = std::env::var(name).ok()?;
-        let trimmed = val.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        clean_token(&val).map(str::to_owned)
     })
 }
 
-fn clean_zero(n: f64) -> f64 {
-    if n.abs() < 0.005 {
+pub(super) fn clean_zero(n: f64) -> f64 {
+    if !n.is_finite() || n.abs() < 0.005 {
         0.0
     } else {
         n
     }
+}
+
+fn non_negative(v: &Value) -> Option<f64> {
+    number(v).map(|n| clean_zero(n.max(0.0)))
+}
+
+fn clean_plan(v: &Value) -> Option<String> {
+    string(v)
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty()
+                && p.len() <= 24
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'_')
+        })
+        .map(|p| title_case(&p.replace('_', " ")))
+}
+
+fn is_json_auth_error(v: &Value) -> bool {
+    v["status"] == false
+        || v["success"] == false
+        || matches!(v["code"].as_i64(), Some(401 | 403 | 1001))
+        || v["error"].is_object()
+        || string(&v["error"]).is_some()
+}
+
+fn fetch_with(
+    urls: &[&str],
+    s: &mut ProviderSnapshot,
+    mut call_url: impl FnMut(&str) -> Result<Value>,
+) -> Result<Value> {
+    let mut last_err = "Usage service unavailable";
+    for (idx, url) in urls.iter().enumerate() {
+        let has_next = idx + 1 < urls.len();
+        match call_url(url) {
+            Ok(v) => {
+                let mut probe = s.clone();
+                match parse(&mut probe, &v) {
+                    Ok(()) => {
+                        *s = probe;
+                        return Ok(v);
+                    }
+                    Err(err) if has_next && is_json_auth_error(&v) => {
+                        last_err = err;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => {
+                last_err = err;
+                // Only fall back to the provider's alternate regional host on auth rejection.
+                if err != "Account access denied" || !has_next {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
@@ -77,7 +169,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     let id = s.id;
     let call_url = |url: &str| {
         if id == ProviderId::NanoGpt {
-            response(
+            bounded_response(
                 a.post(url)
                     .set("x-api-key", &key)
                     .set("User-Agent", "Hoversage")
@@ -85,36 +177,21 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
                     .call(),
             )
         } else {
-            response(auth(a.get(url), &key, "Hoversage").call())
+            bounded_response(auth(a.get(url), &key, "Hoversage").call())
         }
     };
-    let mut last_err = "Usage service unavailable";
-    let mut payload = None;
-    for (idx, url) in urls.iter().enumerate() {
-        match call_url(url) {
-            Ok(v) => {
-                payload = Some(v);
-                break;
-            }
-            Err(err) => {
-                last_err = err;
-                // Only fall back to the provider's alternate regional host on auth rejection.
-                if err != "Account access denied" || idx + 1 == urls.len() {
-                    return Err(err);
-                }
-            }
-        }
-    }
-    let v = payload.ok_or(last_err)?;
-    parse(s, &v)?;
+    let v = fetch_with(urls, s, call_url)?;
     if s.id == ProviderId::OpenRouter && v["data"]["is_management_key"] == true {
         if let Ok(credits) = call_url("https://openrouter.ai/api/v1/credits") {
             let data = &credits["data"];
             if let (Some(total), Some(spent)) =
                 (number(&data["total_credits"]), number(&data["total_usage"]))
             {
-                let rem = clean_zero((total - spent).max(0.0));
-                s.badge = Some(format!("${rem:.2} account balance"));
+                let diff = total - spent;
+                if diff.is_finite() {
+                    let rem = clean_zero(diff.max(0.0));
+                    s.badge = Some(format!("${rem:.2} account balance"));
+                }
             }
         }
     }
@@ -123,27 +200,32 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
 
 fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
     let d = &v["data"];
-    if v["status"] == false {
+    if v["status"] == false || v["success"] == false {
         return Err(INVALID);
     }
     let mut rate_limited = false;
     match s.id {
         ProviderId::OpenRouter => {
-            let usage = clean_zero(number(&d["usage"]).ok_or(INVALID)?.max(0.0));
+            let usage = non_negative(&d["usage"]).ok_or(INVALID)?;
             s.plan = d["is_free_tier"]
                 .as_bool()
                 .map(|free| if free { "Free" } else { "Paid" }.into());
             s.badge = Some(format!("${usage:.2} spent"));
-            if let (Some(cap), Some(left)) = (number(&d["limit"]), number(&d["limit_remaining"])) {
-                let left_clamped = clean_zero(left.max(0.0));
+            if let (Some(cap), Some(left)) = (
+                number(&d["limit"]).filter(|c| *c >= 0.0),
+                number(&d["limit_remaining"]),
+            ) {
+                let raw_left = left.max(0.0);
                 let pct = if cap > 0.0 {
-                    100.0 * (1.0 - left_clamped / cap)
+                    (1.0 - raw_left / cap) * 100.0
                 } else {
                     100.0
                 };
+                let left_clean = clean_zero(raw_left);
+                let cap_clean = clean_zero(cap);
                 let mut b = bar("Key limit", pct, None);
-                b.detail = Some(format!("${left_clamped:.2} of ${cap:.2} left"));
-                if cap > 0.0 && left_clamped <= 0.0 {
+                b.detail = Some(format!("${left_clean:.2} of ${cap_clean:.2} left"));
+                if cap > 0.0 && raw_left <= 0.0 {
                     rate_limited = true;
                 }
                 s.bars.push(b);
@@ -154,7 +236,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                 ("Month", "usage_monthly"),
             ]
             .into_iter()
-            .filter_map(|(label, k)| Some(format!("{label} ${:.2}", clean_zero(number(&d[k])?.max(0.0)))))
+            .filter_map(|(label, k)| Some(format!("{label} ${:.2}", non_negative(&d[k])?)))
             .collect();
             if !periods.is_empty() {
                 s.note = Some(periods.join(" · "));
@@ -168,9 +250,9 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                     .as_str()
                     .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))
                     .ok_or(INVALID)?;
-                let total = clean_zero(number(&wallet["total_balance"]).ok_or(INVALID)?);
-                let grant = clean_zero(number(&wallet["granted_balance"]).ok_or(INVALID)?);
-                let paid = clean_zero(number(&wallet["topped_up_balance"]).ok_or(INVALID)?);
+                let total = non_negative(&wallet["total_balance"]).ok_or(INVALID)?;
+                let grant = non_negative(&wallet["granted_balance"]).ok_or(INVALID)?;
+                let paid = non_negative(&wallet["topped_up_balance"]).ok_or(INVALID)?;
                 totals.push(format!("{total:.2} {currency}"));
                 details.push(format!(
                     "{currency} {grant:.2} granted + {paid:.2} topped up"
@@ -183,18 +265,16 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             s.note = Some(details.join(" · "));
         }
         ProviderId::Moonshot => {
-            let balance = clean_zero(number(&d["available_balance"]).ok_or(INVALID)?);
+            let balance = non_negative(&d["available_balance"]).ok_or(INVALID)?;
             s.badge = Some(format!("${balance:.2} available"));
         }
         ProviderId::SiliconFlow => {
-            let balance = clean_zero(number(&d["totalBalance"]).ok_or(INVALID)?);
+            let balance = non_negative(&d["totalBalance"]).ok_or(INVALID)?;
             s.badge = Some(format!("{balance:.2} credits"));
         }
         ProviderId::Zai => {
             let limits = d["limits"].as_array().ok_or(INVALID)?;
-            s.plan = string(&d["level"])
-                .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-'))
-                .map(title_case);
+            s.plan = clean_plan(&d["level"]);
             for item in limits {
                 let Some(pct) = number(&item["percentage"]) else {
                     continue;
@@ -225,7 +305,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             let sub = &v["subscription"];
             let limit = number(&sub["limit"]).filter(|n| *n > 0.0).ok_or(INVALID)?;
             let used = number(&sub["requests"]).filter(|n| *n >= 0.0).ok_or(INVALID)?;
-            let pct = 100.0 * used / limit;
+            let pct = used / limit * 100.0;
             if used >= limit {
                 rate_limited = true;
             }
@@ -238,17 +318,17 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             let raw = number(&v["availableBalance"])
                 .or_else(|| number(&d["availableBalance"]))
                 .ok_or(INVALID)?;
-            let usd = clean_zero(raw / 10_000.0);
+            let usd = clean_zero((raw / 10_000.0).max(0.0));
             s.badge = Some(format!("${usd:.2} available"));
             let cash = number(&v["cashBalance"]).or_else(|| number(&d["cashBalance"]));
             let credit = number(&v["creditLimit"]).or_else(|| number(&d["creditLimit"]));
             if let Some(cash) = cash {
-                let cash_usd = clean_zero(cash / 10_000.0);
-                if let Some(credit) = credit.filter(|c| *c > 0.0) {
-                    s.note = Some(format!(
-                        "Cash ${cash_usd:.2} · Credit ${:.2}",
-                        clean_zero(credit / 10_000.0)
-                    ));
+                let cash_usd = clean_zero((cash / 10_000.0).max(0.0));
+                if let Some(credit_usd) = credit
+                    .map(|c| clean_zero((c / 10_000.0).max(0.0)))
+                    .filter(|c| *c > 0.0)
+                {
+                    s.note = Some(format!("Cash ${cash_usd:.2} · Credit ${credit_usd:.2}"));
                 } else {
                     s.note = Some(format!("Cash balance ${cash_usd:.2}"));
                 }
@@ -256,29 +336,27 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
         }
         ProviderId::Venice => {
             let balances = &d["balances"];
-            let usd = number(&balances["USD"]);
-            let diem = number(&balances["DIEM"]);
-            let bundled = number(&balances["BUNDLED_CREDITS"]);
+            let usd = non_negative(&balances["USD"]);
+            let diem = non_negative(&balances["DIEM"]);
+            let bundled = non_negative(&balances["BUNDLED_CREDITS"]);
             if usd.is_none() && diem.is_none() && bundled.is_none() {
                 return Err(INVALID);
             }
-            s.plan = string(&d["apiTier"]["id"])
-                .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'_'))
-                .map(|p| title_case(&p.replace('_', " ")));
+            s.plan = clean_plan(&d["apiTier"]["id"]);
             if let Some(u) = usd {
-                s.badge = Some(format!("${:.2} USD", clean_zero(u)));
+                s.badge = Some(format!("${u:.2} USD"));
             } else if let Some(dm) = diem {
-                s.badge = Some(format!("{:.2} DIEM", clean_zero(dm)));
+                s.badge = Some(format!("{dm:.2} DIEM"));
             } else if let Some(bc) = bundled {
-                s.badge = Some(format!("${:.2} credits", clean_zero(bc)));
+                s.badge = Some(format!("${bc:.2} credits"));
             }
             let mut extras = Vec::new();
             if usd.is_some() {
                 if let Some(dm) = diem.filter(|v| *v > 0.0) {
-                    extras.push(format!("{:.2} DIEM", clean_zero(dm)));
+                    extras.push(format!("{dm:.2} DIEM"));
                 }
                 if let Some(bc) = bundled.filter(|v| *v > 0.0) {
-                    extras.push(format!("${:.2} bundled", clean_zero(bc)));
+                    extras.push(format!("${bc:.2} bundled"));
                 }
             }
             if !extras.is_empty() {
@@ -289,18 +367,16 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             }
         }
         ProviderId::NanoGpt => {
-            let usd = number(&v["usd_balance"]).ok_or(INVALID)?;
-            s.badge = Some(format!("${:.2} USD", clean_zero(usd)));
-            if let Some(nano) = number(&v["nano_balance"]).filter(|n| *n > 0.0) {
+            let usd = non_negative(&v["usd_balance"]).ok_or(INVALID)?;
+            s.badge = Some(format!("${usd:.2} USD"));
+            if let Some(nano) = non_negative(&v["nano_balance"]).filter(|n| *n > 0.0) {
                 s.note = Some(format!("{nano:.2} XNO"));
             }
         }
         ProviderId::Chutes => {
-            let bal = number(&v["balance"]).ok_or(INVALID)?;
-            s.badge = Some(format!("${:.2} balance", clean_zero(bal)));
-            s.plan = string(&v["tier"])
-                .filter(|p| p.len() <= 24 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-'))
-                .map(title_case);
+            let bal = non_negative(&v["balance"]).ok_or(INVALID)?;
+            s.badge = Some(format!("${bal:.2} balance"));
+            s.plan = clean_plan(&v["tier"]);
         }
         _ => return Err(INVALID),
     }
@@ -431,5 +507,103 @@ mod tests {
         assert_eq!(syn.bars[0].used_percent, 100.0);
         assert_eq!(syn.bars[0].detail.as_deref(), Some("135/135 reqs"));
         assert!(syn.bars[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn clamps_negative_nan_tiny_dust_and_rejects_control_tokens() {
+        assert_eq!(clean_zero(-0.001), 0.0);
+        assert!(clean_zero(-0.001).is_sign_positive());
+        assert_eq!(clean_zero(f64::NAN), 0.0);
+        assert_eq!(clean_zero(f64::INFINITY), 0.0);
+
+        assert_eq!(clean_token("  sk-123 \n"), Some("sk-123"));
+        assert_eq!(clean_token("sk\r\nx: y"), None);
+        assert_eq!(clean_token("   "), None);
+
+        // Negative balances clamp to $0.00 rather than rendering "$-1.50".
+        let mut moon = snapshot(ProviderId::Moonshot);
+        parse(&mut moon, &json!({"data":{"available_balance":-1.5}})).unwrap();
+        assert_eq!(moon.badge.as_deref(), Some("$0.00 available"));
+
+        // Tiny dust on NanoGPT / Venice does not render "0.00 XNO" or "0.00 DIEM".
+        let mut nano = snapshot(ProviderId::NanoGpt);
+        parse(&mut nano, &json!({"usd_balance":-0.001,"nano_balance":0.001})).unwrap();
+        assert_eq!(nano.badge.as_deref(), Some("$0.00 USD"));
+        assert!(nano.note.is_none());
+
+        // Tiny remaining balance on OpenRouter keeps fractional remaining for rate-limit check.
+        let mut or = snapshot(ProviderId::OpenRouter);
+        parse(
+            &mut or,
+            &json!({"data":{"usage":0,"limit":0.01,"limit_remaining":0.004}}),
+        )
+        .unwrap();
+        assert_eq!(or.status, ProviderStatus::Connected);
+        assert_eq!(or.bars[0].detail.as_deref(), Some("$0.00 of $0.01 left"));
+
+        // Negative OpenRouter cap is ignored safely.
+        let mut neg_cap = snapshot(ProviderId::OpenRouter);
+        parse(
+            &mut neg_cap,
+            &json!({"data":{"usage":1.0,"limit":-5.0,"limit_remaining":1.0}}),
+        )
+        .unwrap();
+        assert!(neg_cap.bars.is_empty());
+    }
+
+    #[test]
+    fn regional_fallback_only_retries_auth_and_json_auth_errors() {
+        let urls = ["https://primary.test", "https://fallback.test"];
+
+        let mut s = snapshot(ProviderId::Zai);
+        let mut seen = Vec::new();
+        fetch_with(&urls, &mut s, |u| {
+            seen.push(u.to_owned());
+            if u == urls[0] {
+                Err("Account access denied")
+            } else {
+                Ok(json!({"data":{"level":"pro","limits":[{"type":"TOKENS_LIMIT","unit":3,"percentage":10}]}}))
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, urls);
+        assert_eq!(s.plan.as_deref(), Some("Pro"));
+
+        // HTTP 200 JSON auth failure also falls back to the alternate regional host.
+        let mut s2 = snapshot(ProviderId::Moonshot);
+        let mut seen2 = Vec::new();
+        fetch_with(&urls, &mut s2, |u| {
+            seen2.push(u.to_owned());
+            if u == urls[0] {
+                Ok(json!({"code":401,"success":false}))
+            } else {
+                Ok(json!({"data":{"available_balance":9.5}}))
+            }
+        })
+        .unwrap();
+        assert_eq!(seen2, urls);
+        assert_eq!(s2.badge.as_deref(), Some("$9.50 available"));
+
+        // Rate-limit / outage does NOT hit the alternate host.
+        let mut s3 = snapshot(ProviderId::Moonshot);
+        let mut seen3 = Vec::new();
+        let err = fetch_with(&urls, &mut s3, |u| {
+            seen3.push(u.to_owned());
+            Err("Too many requests")
+        })
+        .unwrap_err();
+        assert_eq!(err, "Too many requests");
+        assert_eq!(seen3, ["https://primary.test"]);
+    }
+
+    #[test]
+    fn read_json_body_enforces_response_size_cap() {
+        let ok_resp = ureq::Response::new(200, "OK", "{\"ok\":true}").unwrap();
+        assert_eq!(read_json_body(ok_resp).unwrap()["ok"], true);
+
+        let oversized = vec![b' '; (MAX_HTTP_BODY + 16) as usize];
+        let big_body = String::from_utf8(oversized).unwrap();
+        let big_resp = ureq::Response::new(200, "OK", &big_body).unwrap();
+        assert_eq!(read_json_body(big_resp).unwrap_err(), INVALID);
     }
 }

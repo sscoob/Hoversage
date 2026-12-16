@@ -10,9 +10,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
-    time::SystemTime,
 };
 use std::{os::windows::process::CommandExt, process::Command};
+
+const MAX_HTTP_BODY: u64 = 2 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 struct TranscriptCounts {
@@ -20,17 +21,11 @@ struct TranscriptCounts {
     active_days: HashSet<NaiveDate>,
 }
 
-struct CachedTranscript {
-    len: u64,
-    modified: SystemTime,
-    counts: TranscriptCounts,
-}
+static TRANSCRIPT_CACHE: logs::LogCache<TranscriptCounts> = logs::LogCache::new();
 
-static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscript>>> = OnceLock::new();
-
-fn parse_transcript(path: &Path) -> TranscriptCounts {
+fn parse_transcript(path: &Path) -> Option<TranscriptCounts> {
     let mut counts = TranscriptCounts::default();
-    logs::scan(path, "\"input_tokens\"", |row| {
+    let ok = logs::scan(path, "_tokens\"", |row| {
         let Some(ts) = date(&row["created_at"]) else {
             return;
         };
@@ -52,70 +47,19 @@ fn parse_transcript(path: &Path) -> TranscriptCounts {
         *entry = entry.saturating_add(total);
         counts.active_days.insert(day);
     });
-    counts
+    ok.then_some(counts)
 }
 
 fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
-    let cache_lock = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut seen_paths = HashSet::new();
-    let mut stamps = Vec::new();
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        for stamp in logs::recent(root, 4) {
-            if stamp
-                .path
-                .file_name()
-                .is_some_and(|n| n == "transcript.jsonl")
-                && seen_paths.insert(stamp.path.clone())
-            {
-                stamps.push(stamp);
-            }
-        }
-    }
-    if stamps.is_empty() {
+    let all_counts = TRANSCRIPT_CACHE.collect(
+        roots,
+        4,
+        |path| path.file_name().is_some_and(|n| n == "transcript.jsonl"),
+        parse_transcript,
+    );
+    if all_counts.is_empty() {
         return TokenSummary::default();
     }
-
-    let mut to_parse = Vec::new();
-    let mut all_counts = Vec::with_capacity(stamps.len());
-    {
-        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for stamp in stamps {
-            if let Some(hit) = cache
-                .get(&stamp.path)
-                .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
-            {
-                all_counts.push(hit.counts.clone());
-            } else {
-                to_parse.push(stamp);
-            }
-        }
-    }
-
-    let mut newly_parsed = Vec::with_capacity(to_parse.len());
-    for stamp in to_parse {
-        let counts = parse_transcript(&stamp.path);
-        all_counts.push(counts.clone());
-        newly_parsed.push((stamp, counts));
-    }
-
-    {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for (stamp, counts) in newly_parsed {
-            cache.insert(
-                stamp.path,
-                CachedTranscript {
-                    len: stamp.len,
-                    modified: stamp.modified,
-                    counts,
-                },
-            );
-        }
-        cache.retain(|path, _| !roots.iter().any(|r| path.starts_with(r)) || seen_paths.contains(path));
-    }
-
     let mut summary = TokenSummary::default();
     for tc in all_counts {
         for (day, tokens) in tc.daily_tokens {
@@ -126,6 +70,27 @@ fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
         }
     }
     summary
+}
+
+fn capped_response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
+    use std::io::Read;
+    let r = r.map_err(|err| match err {
+        ureq::Error::Status(401 | 403, _) => "Account access denied",
+        ureq::Error::Status(429, _) => "Too many requests",
+        _ => "Usage service unavailable",
+    })?;
+    if !(200..300).contains(&r.status()) {
+        return Err("Usage service unavailable");
+    }
+    let mut body = Vec::new();
+    r.into_reader()
+        .take(MAX_HTTP_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| INVALID)?;
+    if body.len() as u64 > MAX_HTTP_BODY {
+        return Err(INVALID);
+    }
+    serde_json::from_slice(&body).map_err(|_| INVALID)
 }
 
 #[derive(Deserialize, PartialEq, Eq, Hash, Clone)]
@@ -145,7 +110,9 @@ pub(super) const UNSUPPORTED: &str = "Google no longer supports this sign-in";
 static CACHE: OnceLock<Mutex<HashMap<Config, Cached>>> = OnceLock::new();
 fn read_oauth_config(path: &Path) -> Option<Config> {
     serde_json::from_value::<Config>(read(path)?).ok().filter(|c| {
-        !c.client_id.is_empty() && !c.refresh_token.is_empty() && !c.client_secret.is_empty()
+        !c.client_id.trim().is_empty()
+            && !c.refresh_token.trim().is_empty()
+            && !c.client_secret.trim().is_empty()
     })
 }
 
@@ -174,12 +141,19 @@ fn access(a: &Agent, c: Config) -> Result<String> {
             return Ok(hit.access.clone());
         }
     }
-    let data = response(a.post(&c.token_uri).send_form(&[
+    let data = capped_response(a.post(&c.token_uri).send_form(&[
         ("client_id", &c.client_id),
         ("client_secret", &c.client_secret),
         ("refresh_token", &c.refresh_token),
         ("grant_type", "refresh_token"),
-    ]))?;
+    ]))
+    .map_err(|e| {
+        if e == "Account access denied" {
+            EXPIRED
+        } else {
+            e
+        }
+    })?;
     let token = string(&data["access_token"]).ok_or(INVALID)?.to_owned();
     if let Some(ttl) = data["expires_in"].as_i64().filter(|n| *n > 60) {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,7 +206,9 @@ fn prune_last_bars(map: &mut HashMap<String, Vec<UsageBar>>) {
 }
 
 fn persist_last_bars() {
+    static PERSIST_LOCK: Mutex<()> = Mutex::new(());
     let Some(f) = last_bars_file() else { return };
+    let _persist = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let serialized = {
         let mut map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
         prune_last_bars(&mut map);
@@ -243,14 +219,32 @@ fn persist_last_bars() {
     }
 }
 
+fn bars_eq(a: &[UsageBar], b: &[UsageBar]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.label == y.label
+                && x.used_percent.to_bits() == y.used_percent.to_bits()
+                && x.resets_at == y.resets_at
+                && x.detail == y.detail
+        })
+}
+
 fn merge_last_bars(s: &mut ProviderSnapshot, result: Result<()>) -> (Result<()>, bool) {
     let key = s.key();
+    if result.is_ok() && s.status == ProviderStatus::NotDetected {
+        let removed = last_bars_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some();
+        return (Ok(()), removed);
+    }
     let changed = {
         let mut map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(key).or_default();
-        let prev_len = entry.len();
+        let prev = entry.clone();
         fill_from_last(s, entry, result.is_ok(), Utc::now());
-        result.is_ok() || entry.len() != prev_len
+        !bars_eq(&prev, entry)
     };
     let final_res = if s.bars.is_empty() { result } else { Ok(()) };
     (final_res, changed)
@@ -300,9 +294,10 @@ pub(super) fn fetch_all(
                         ProviderId::Antigravity.display_name().to_string()
                     }
                 });
-                let mut s = snapshot_account(ProviderId::Antigravity, profile.id.clone(), label);
+                let id = profile.id.clone();
+                let mut s = snapshot_account(ProviderId::Antigravity, id.clone(), label.clone());
                 let skipped = skip_accounts.contains(&s.key());
-                scope.spawn(move || {
+                let handle = scope.spawn(move || {
                     if skipped {
                         return (s, false, false);
                     }
@@ -310,11 +305,20 @@ pub(super) fn fetch_all(
                     let (final_res, changed) = merge_last_bars(&mut s, result);
                     let (shown, fresh) = finish_probe(s, final_res);
                     (shown, fresh, changed)
-                })
+                });
+                (id, label, handle)
             })
             .collect();
         jobs.into_iter()
-            .filter_map(|j| j.join().ok())
+            .map(|(id, label, j)| match j.join() {
+                Ok(res) => res,
+                Err(_) => {
+                    let mut s = snapshot_account(ProviderId::Antigravity, id, label);
+                    s.status = ProviderStatus::Error;
+                    s.note = Some("Usage probe failed".into());
+                    (s, false, false)
+                }
+            })
             .collect()
     });
 
@@ -347,28 +351,28 @@ fn fetch_t3_profile(
     if tok.has_any() {
         s.local_tokens = Some(tok);
     }
+    let expected = profile_expected_email(&profile.dir);
+    if profile.is_primary {
+        if let Some(email) = expected.as_deref() {
+            if desktop_quota(a, home, Some(email), s).is_some() {
+                return Ok(());
+            }
+        }
+    }
     let key = s.key();
-    if headless_profile_quota(a, home, &profile.dir, &key, s).is_some() {
+    if headless_profile_quota(a, home, &profile.dir, &key, expected.as_deref(), s).is_some() {
         return Ok(());
     }
     if let Some(config) = read_oauth_config(&profile.dir.join("antigravity-acp/acp_token.json")) {
         return access(a, config).and_then(|token| google(a, &token, s));
     }
-    if profile.is_primary
-        && desktop_quota(
-            a,
-            home,
-            profile_expected_email(&profile.dir).as_deref(),
-            s,
-        )
-        .is_some()
-    {
-        return Ok(());
-    }
     Err("Antigravity quota unavailable")
 }
 
 fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    if !home.is_dir() {
+        return Ok(());
+    }
     let tok = scan_antigravity_logs(
         &[home.join(".gemini/antigravity/brain")],
         Local::now().date_naive(),
@@ -380,6 +384,8 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {
         access(a, config).and_then(|token| google(a, &token, s))
+    } else if signed_in() && agy_exe(home).is_some() {
+        Err("Antigravity quota unavailable")
     } else {
         Ok(())
     }
@@ -445,9 +451,21 @@ fn netstat() -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn jwt_email(jwt: &str) -> Option<String> {
+    use base64::Engine;
+    let payload = jwt.split('.').nth(1)?.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    string(&claims["email"]).map(|e| e.trim().to_owned())
+}
+
 fn profile_expected_email(profile_dir: &Path) -> Option<String> {
     let raw = read(&profile_dir.join("antigravity-acp/antigravity-oauth-token"))?;
-    string(&raw["id_token_email"]).map(|e| e.trim().to_owned())
+    string(&raw["id_token_email"])
+        .map(|e| e.trim().to_owned())
+        .or_else(|| string(&raw["id_token"]).and_then(jwt_email))
 }
 
 fn email_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
@@ -473,7 +491,7 @@ fn ls_quota(
         if let Some(csrf) = csrf {
             req = req.set("x-codeium-csrf-token", csrf);
         }
-        response(req.send_json(body))
+        capped_response(req.send_json(body))
     };
     let status = rpc("GetUserStatus", json!({})).ok();
     if expected_email.is_some() {
@@ -526,6 +544,9 @@ fn desktop_quota(
         else {
             continue;
         };
+        if hub.pid == 0 || hub.http_port == 0 {
+            continue;
+        }
         let addr = format!("127.0.0.1:{}", hub.http_port);
         if owns_listener(&listeners, &addr, hub.pid)
             && ls_quota(a, &addr, Some(&hub.csrf_token), expected_email, s)
@@ -757,13 +778,13 @@ fn headless_profile_quota(
     home: &Path,
     profile_dir: &Path,
     retry_key: &str,
+    expected_email: Option<&str>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
     if retry_blocked(retry_key) {
         return None;
     }
     let exe = agy_exe(home)?;
-    let expected = profile_expected_email(profile_dir);
     let scratch = agy_scratch_dir()?;
     let log_file = scratch.join("agy.log");
     let ok = spawn_agy_quota(
@@ -774,7 +795,7 @@ fn headless_profile_quota(
         &log_file,
         &scratch,
         true,
-        expected.as_deref(),
+        expected_email,
         s,
     );
     let _ = fs::remove_dir_all(&scratch);
@@ -807,30 +828,34 @@ fn headless_standalone_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -
     ok
 }
 
+fn parse_tcp_listener(line: &str) -> Option<(&str, u32)> {
+    let mut f = line.split_whitespace();
+    let proto = f.next()?;
+    let local = f.next()?;
+    let foreign = f.next()?;
+    let _state = f.next()?;
+    let pid = f.next()?;
+    if f.next().is_some() || proto != "TCP" || foreign != "0.0.0.0:0" {
+        return None;
+    }
+    Some((local, pid.parse().ok()?))
+}
+
 /// Loopback ports a process listens on.
 fn listening(listeners: &str, pid: u32) -> Vec<String> {
     listeners
         .lines()
-        .filter_map(|line| {
-            let f: Vec<_> = line.split_whitespace().collect();
-            (f.len() == 5
-                && f[0] == "TCP"
-                && f[1].starts_with("127.0.0.1:")
-                && f[2] == "0.0.0.0:0"
-                && f[4].parse() == Ok(pid))
-            .then(|| f[1].to_owned())
-        })
+        .filter_map(parse_tcp_listener)
+        .filter(|(local, row_pid)| *row_pid == pid && local.starts_with("127.0.0.1:"))
+        .map(|(local, _)| local.to_owned())
         .collect()
 }
 
 fn owns_listener(listeners: &str, addr: &str, pid: u32) -> bool {
-    listeners.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        fields.next() == Some("TCP")
-            && fields.next() == Some(addr)
-            && fields.next() == Some("0.0.0.0:0")
-            && fields.last().and_then(|v| v.parse().ok()) == Some(pid)
-    })
+    listeners
+        .lines()
+        .filter_map(parse_tcp_listener)
+        .any(|(local, row_pid)| row_pid == pid && local == addr)
 }
 
 /// Tightest Gemini model quota from fetchAvailableModels (the shared 5h pool).
@@ -863,7 +888,7 @@ fn summary_bars(data: &Value) -> Vec<UsageBar> {
                 if v["window"] != window || v["disabled"] == true {
                     return None;
                 }
-                Some((number(&v["remainingFraction"])?, date(&v["resetTime"])))
+                Some((number(&v["remainingFraction"])?, epoch(&v["resetTime"])))
             }) {
                 bars.push(bar(
                     &format!("{family} · {label}"),
@@ -884,7 +909,13 @@ pub(super) fn google(a: &Agent, token: &str, s: &mut ProviderSnapshot) -> Result
     };
     load(s, |method, body| {
         let url = format!("https://cloudcode-pa.googleapis.com/v1internal:{method}");
-        response(auth(a.post(&url), token, ua).send_json(body))
+        capped_response(auth(a.post(&url), token, ua).send_json(body)).map_err(|e| {
+            if e == "Account access denied" {
+                EXPIRED
+            } else {
+                e
+            }
+        })
     })
 }
 
@@ -976,7 +1007,7 @@ fn pool(model: &str, v: &Value) -> Option<Pool> {
     Some(Pool {
         model: model.to_lowercase(),
         used: ((1. - fraction) * 100.).clamp(0., 100.),
-        reset: date(&v["resetTime"]),
+        reset: epoch(&v["resetTime"]),
     })
 }
 fn group(rows: Vec<Pool>) -> Vec<UsageBar> {
@@ -1228,5 +1259,40 @@ mod tests {
         prune_last_bars(&mut map);
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("antigravity:work"));
+    }
+
+    #[test]
+    fn jwt_email_extracts_claim_and_ignores_invalid_tokens() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"email":"  Alice@Example.com "}"#);
+        let jwt = format!("header.{payload}.sig");
+        assert_eq!(jwt_email(&jwt).as_deref(), Some("Alice@Example.com"));
+        assert_eq!(jwt_email("not-a-jwt"), None);
+        assert_eq!(jwt_email("a.!!!.c"), None);
+    }
+
+    #[test]
+    fn bars_eq_detects_identical_and_changed_bars() {
+        let now = Utc::now();
+        let a = vec![bar("Gemini · 5h", 25.0, Some(now))];
+        let b = vec![bar("Gemini · 5h", 25.0, Some(now))];
+        let c = vec![bar("Gemini · 5h", 26.0, Some(now))];
+        assert!(bars_eq(&a, &b));
+        assert!(!bars_eq(&a, &c));
+    }
+
+    #[test]
+    fn capped_response_handles_auth_and_oversized_bodies() {
+        let unauth = ureq::Response::new(401, "Unauthorized", "").unwrap();
+        assert_eq!(
+            capped_response(Err(ureq::Error::Status(401, unauth))),
+            Err("Account access denied")
+        );
+        let ok = ureq::Response::new(200, "OK", r#"{"ok":true}"#).unwrap();
+        assert_eq!(capped_response(Ok(ok)).unwrap()["ok"], true);
+        let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
+        let huge = ureq::Response::new(200, "OK", &big).unwrap();
+        assert_eq!(capped_response(Ok(huge)), Err(INVALID));
     }
 }

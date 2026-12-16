@@ -10,16 +10,50 @@ fn dir() -> Option<PathBuf> {
 }
 
 fn token(db: &Path) -> Option<Value> {
-    ["kirocli:social:token", "kirocli:odic:token"]
-        .iter()
-        .find_map(|k| {
-            let raw = sqlite::query_one(db, &format!("select value from auth_kv where key='{k}'"))?;
-            serde_json::from_str::<Value>(&raw).ok()
-        })
+    if !db.is_file() {
+        return None;
+    }
+    let now = Utc::now();
+    let mut fallback = None;
+    for k in ["kirocli:social:token", "kirocli:odic:token"] {
+        let Some(raw) = sqlite::query_one(db, &format!("select value from auth_kv where key='{k}'"))
+        else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let has_access = string(&v["access_token"])
+            .and_then(balance::clean_token)
+            .is_some();
+        if has_access && fresh(&v, now) {
+            return Some(v);
+        }
+        if fallback.is_none()
+            && (has_access
+                || string(&v["refresh_token"]).is_some()
+                || epoch(&v["expires_at"]).is_some())
+        {
+            fallback = Some(v);
+        }
+    }
+    fallback
 }
 
 fn fresh(t: &Value, now: DateTime<Utc>) -> bool {
-    date(&t["expires_at"]).is_some_and(|e| e - now > chrono::Duration::seconds(60))
+    epoch(&t["expires_at"]).is_some_and(|e| e - now > chrono::Duration::seconds(60))
+}
+
+fn aws_region(arn: Option<&str>) -> &str {
+    arn.and_then(|a| a.split(':').nth(3))
+        .filter(|r| {
+            !r.is_empty()
+                && r.len() <= 32
+                && !r.starts_with('-')
+                && !r.ends_with('-')
+                && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .unwrap_or("us-east-1")
 }
 
 /// At most every 30 minutes, so a dead login does not spawn kiro-cli each poll.
@@ -39,7 +73,7 @@ fn refresh(dir: &Path) {
         *last = Some(Instant::now());
     }
     let exe = dir.join("kiro-cli.exe");
-    if !exe.exists() {
+    if !exe.is_file() {
         return;
     }
     let mut cmd = Command::new(exe);
@@ -81,19 +115,23 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
             return Err(EXPIRED);
         }
     }
-    let access = string(&t["access_token"]).ok_or(EXPIRED)?;
-    let arn = string(&t["profile_arn"]).map(str::to_owned).or_else(|| {
-        let raw = sqlite::query_one(
-            &db,
-            "select value from state where key='api.codewhisperer.profile'",
-        )?;
-        string(&serde_json::from_str::<Value>(&raw).ok()?["arn"]).map(str::to_owned)
-    });
-    let region = arn
-        .as_deref()
-        .and_then(|a| a.split(':').nth(3))
-        .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        .unwrap_or("us-east-1");
+    let access = string(&t["access_token"])
+        .and_then(balance::clean_token)
+        .ok_or(EXPIRED)?;
+    let arn = string(&t["profile_arn"])
+        .and_then(balance::clean_token)
+        .map(str::to_owned)
+        .or_else(|| {
+            let raw = sqlite::query_one(
+                &db,
+                "select value from state where key='api.codewhisperer.profile'",
+            )?;
+            let parsed = serde_json::from_str::<Value>(&raw).ok()?;
+            string(&parsed["arn"])
+                .and_then(balance::clean_token)
+                .map(str::to_owned)
+        });
+    let region = aws_region(arn.as_deref());
     let call_api = |access: &str| {
         let mut req = auth(
             a.get(&format!("https://q.{region}.amazonaws.com/getUsageLimits")),
@@ -105,13 +143,18 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
         if let Some(arn) = &arn {
             req = req.query("profileArn", arn);
         }
-        response(req.call())
+        balance::bounded_response(req.call())
     };
     let data = match call_api(access) {
         Err("Account access denied") => {
             refresh(&dir);
             let refreshed = token(&db).ok_or(EXPIRED)?;
-            let new_access = string(&refreshed["access_token"]).ok_or(EXPIRED)?;
+            let new_access = string(&refreshed["access_token"])
+                .and_then(balance::clean_token)
+                .ok_or(EXPIRED)?;
+            if new_access == access {
+                return Err(EXPIRED);
+            }
             call_api(new_access).map_err(|e| {
                 if e == "Account access denied" {
                     EXPIRED
@@ -126,8 +169,11 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
 }
 
 fn credits(n: f64) -> String {
-    if (n - n.round()).abs() < 0.005 {
-        format!("{}", n.round() as i64)
+    if !n.is_finite() || n.abs() < 0.005 {
+        return "0".into();
+    }
+    if (n - n.round()).abs() < 0.005 && n.abs() <= 9e15 {
+        format!("{:.0}", n.round())
     } else {
         format!("{n:.2}")
     }
@@ -136,6 +182,7 @@ fn first(v: &Value, keys: &[&str]) -> Option<f64> {
     keys.iter().find_map(|k| number(&v[*k]))
 }
 fn credit_bar(label: &str, used: f64, limit: f64, reset: Option<DateTime<Utc>>) -> UsageBar {
+    let used = used.max(0.0);
     let mut b = bar(label, used / limit * 100., reset);
     b.detail = Some(format!("{}/{} credits", credits(used), credits(limit)));
     b
@@ -147,6 +194,9 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         let t = t.trim();
         title_case(t.strip_prefix("KIRO ").unwrap_or(t))
     });
+    let mut main_bars: Vec<UsageBar> = Vec::new();
+    let mut extra_bars: Vec<UsageBar> = Vec::new();
+    let mut bonus_idx = 0usize;
     for item in list {
         let reset = epoch(&item["nextDateReset"]).or_else(|| epoch(&v["nextDateReset"]));
         let trial = &item["freeTrialInfo"];
@@ -155,15 +205,19 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
                 first(trial, &["currentUsageWithPrecision", "currentUsage"]),
                 first(trial, &["usageLimitWithPrecision", "usageLimit"]).filter(|l| *l > 0.),
             ) {
-                s.bars.push(credit_bar(
-                    "Trial",
+                let label = if extra_bars.iter().any(|b| b.label == "Trial") {
+                    format!("Trial #{}", extra_bars.len() + 1)
+                } else {
+                    "Trial".to_owned()
+                };
+                extra_bars.push(credit_bar(
+                    &label,
                     used,
                     limit,
                     epoch(&trial["freeTrialExpiry"]),
                 ));
             }
         }
-        let mut bonus_idx = 0usize;
         for b in item["bonuses"].as_array().into_iter().flatten() {
             if string(&b["status"]).is_some_and(|st| st != "ACTIVE") {
                 continue;
@@ -174,12 +228,19 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
             ) {
                 bonus_idx += 1;
                 let base_label = string(&b["displayName"]).unwrap_or("Bonus");
-                let label = if bonus_idx == 1 || base_label != "Bonus" {
+                let mut label = if bonus_idx == 1 || base_label != "Bonus" {
                     base_label.to_owned()
                 } else {
                     format!("Bonus {bonus_idx}")
                 };
-                s.bars.push(credit_bar(
+                if main_bars
+                    .iter()
+                    .chain(extra_bars.iter())
+                    .any(|existing| existing.label == label)
+                {
+                    label = format!("{base_label} {bonus_idx}");
+                }
+                extra_bars.push(credit_bar(
                     &label,
                     used,
                     limit,
@@ -192,22 +253,31 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         else {
             continue;
         };
-        let total = first(item, &["currentUsageWithPrecision", "currentUsage"]).unwrap_or(0.);
-        let over = first(item, &["currentOveragesWithPrecision", "currentOverages"]).unwrap_or(0.);
-        let name = string(&item["displayNamePlural"]).unwrap_or("Credits");
-        let mut b = credit_bar(name, (total - over).max(0.), limit, reset);
-        if over > 0. {
+        let total = first(item, &["currentUsageWithPrecision", "currentUsage"])
+            .unwrap_or(0.)
+            .max(0.);
+        let over = first(item, &["currentOveragesWithPrecision", "currentOverages"])
+            .unwrap_or(0.)
+            .max(0.);
+        let base_name = string(&item["displayNamePlural"]).unwrap_or("Credits");
+        let name = if main_bars.iter().any(|b| b.label == base_name) {
+            format!("{base_name} #{}", main_bars.len() + 1)
+        } else {
+            base_name.to_owned()
+        };
+        let mut b = credit_bar(&name, (total - over).max(0.), limit, reset);
+        if over >= 0.005 {
             b.detail = Some(format!(
                 "{} + {} extra",
                 b.detail.unwrap_or_default(),
                 credits(over)
             ));
         }
-        s.bars.push(b);
+        main_bars.push(b);
     }
     // Monthly plan credits first, then trial/bonus pools.
-    s.bars
-        .sort_by_key(|b| b.label == "Trial" || b.label == "Bonus" || b.label.starts_with("Bonus "));
+    main_bars.extend(extra_bars);
+    s.bars = main_bars;
     if s.bars.is_empty() {
         s.note = Some("No active credit pools".into());
     }
@@ -288,5 +358,52 @@ mod tests {
             1798761600
         );
         assert!(epoch(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn credits_clamping_region_validation_and_custom_bonus_ordering() {
+        assert_eq!(credits(-0.0), "0");
+        assert_eq!(credits(-0.001), "0");
+        assert_eq!(credits(f64::NAN), "0");
+        assert_eq!(credits(f64::INFINITY), "0");
+        assert_eq!(credits(1e20), "100000000000000000000.00");
+
+        assert_eq!(aws_region(Some("arn:aws:q:eu-west-1:123:profile/a")), "eu-west-1");
+        assert_eq!(aws_region(Some("arn:aws:q:us-east-1.evil.com:123:p")), "us-east-1");
+        assert_eq!(aws_region(Some("arn:aws:q:-bad-:123:p")), "us-east-1");
+
+        let mut s = snapshot(ProviderId::Kiro);
+        parse(
+            &json!({
+                "usageBreakdownList": [
+                    {
+                        "displayNamePlural": "Credits",
+                        "currentUsageWithPrecision": 10.0,
+                        "currentOveragesWithPrecision": 0.001,
+                        "usageLimitWithPrecision": 50.0,
+                        "bonuses": [
+                            {"status": "ACTIVE", "displayName": "Welcome Gift", "currentUsage": -2.0, "usageLimit": 100.0}
+                        ]
+                    },
+                    {
+                        "displayNamePlural": "Credits",
+                        "currentUsageWithPrecision": 5.0,
+                        "usageLimitWithPrecision": 25.0,
+                        "bonuses": [
+                            {"status": "ACTIVE", "currentUsage": 1.0, "usageLimit": 10.0}
+                        ]
+                    }
+                ]
+            }),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.bars[0].label, "Credits");
+        assert_eq!(s.bars[0].detail.as_deref(), Some("10/50 credits"));
+        assert_eq!(s.bars[1].label, "Credits #2");
+        assert_eq!(s.bars[2].label, "Welcome Gift");
+        assert_eq!(s.bars[2].used_percent, 0.0);
+        assert_eq!(s.bars[2].detail.as_deref(), Some("0/100 credits"));
+        assert_eq!(s.bars[3].label, "Bonus 2");
     }
 }

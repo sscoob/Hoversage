@@ -6,6 +6,108 @@ use serde::{
 };
 use std::{fmt, fs, path::PathBuf, time::SystemTime};
 
+const MAX_TASK_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CACHED_TASKS: usize = 4096;
+
+pub(super) fn clean_usd(n: f64) -> f64 {
+    if !n.is_finite() || n < 0.005 {
+        0.0
+    } else {
+        n
+    }
+}
+
+pub(super) fn merge_tokens(dst: &mut Option<TokenSummary>, extra: TokenSummary) {
+    if !extra.has_any() {
+        return;
+    }
+    match dst {
+        Some(existing) => {
+            existing.today_tokens = existing.today_tokens.saturating_add(extra.today_tokens);
+            existing.week_tokens = existing.week_tokens.saturating_add(extra.week_tokens);
+            existing.month_tokens = existing.month_tokens.saturating_add(extra.month_tokens);
+            existing.today_sessions = existing.today_sessions.saturating_add(extra.today_sessions);
+        }
+        None => *dst = Some(extra),
+    }
+}
+
+fn parse_ts_number(n: f64) -> Option<DateTime<Utc>> {
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    let ms = if n >= 1e15 {
+        n / 1000.0
+    } else if n >= 1e12 {
+        n
+    } else {
+        n * 1000.0
+    };
+    if ms > i64::MAX as f64 {
+        return None;
+    }
+    DateTime::from_timestamp_millis(ms as i64)
+}
+
+#[derive(Default)]
+struct FlexTs(Option<DateTime<Utc>>);
+
+impl<'de> Deserialize<'de> for FlexTs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct TsVisitor;
+        impl<'de> Visitor<'de> for TsVisitor {
+            type Value = FlexTs;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a timestamp number, ISO-8601 string, or null")
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexTs(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexTs(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexTs(parse_ts_number(v as f64)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexTs(parse_ts_number(v as f64)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexTs(parse_ts_number(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let s = v.trim();
+                let parsed = s
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(parse_ts_number)
+                    .or_else(|| s.parse::<DateTime<Utc>>().ok());
+                Ok(FlexTs(parsed))
+            }
+        }
+        deserializer.deserialize_any(TsVisitor)
+    }
+}
+
+fn de_opt_u64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    let v = Option::<Value>::deserialize(deserializer)?;
+    Ok(v.and_then(|val| {
+        val.as_u64()
+            .or_else(|| number(&val).filter(|n| *n >= 0.).map(|n| n as u64))
+    }))
+}
+
+fn de_opt_f64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error> {
+    let v = Option::<Value>::deserialize(deserializer)?;
+    Ok(v.and_then(|val| number(&val)))
+}
+
 #[derive(Default)]
 struct Day {
     tokens: u64,
@@ -17,7 +119,8 @@ struct Task(HashMap<NaiveDate, Day>);
 
 #[derive(Deserialize)]
 struct Event {
-    ts: Option<i64>,
+    #[serde(default)]
+    ts: FlexTs,
     say: Option<String>,
     text: Option<String>,
     #[serde(rename = "contextCondense")]
@@ -26,10 +129,11 @@ struct Event {
 
 #[derive(Default, Deserialize)]
 struct Metrics {
-    #[serde(rename = "tokensIn")]
+    #[serde(default, rename = "tokensIn", deserialize_with = "de_opt_u64")]
     input: Option<u64>,
-    #[serde(rename = "tokensOut")]
+    #[serde(default, rename = "tokensOut", deserialize_with = "de_opt_u64")]
     output: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
     cost: Option<f64>,
 }
 
@@ -44,10 +148,14 @@ impl Task {
             .tokens
             .saturating_add(metrics.input.unwrap_or(0))
             .saturating_add(metrics.output.unwrap_or(0));
-        day.spend += metrics
-            .cost
-            .filter(|c| c.is_finite() && *c >= 0.)
-            .unwrap_or(0.);
+        let next = day.spend
+            + metrics
+                .cost
+                .filter(|c| c.is_finite() && *c >= 0.)
+                .unwrap_or(0.);
+        if next.is_finite() {
+            day.spend = next;
+        }
     }
 }
 
@@ -73,7 +181,7 @@ impl<'de> Visitor<'de> for Task {
             };
             match event.say.as_deref() {
                 Some("api_req_started") => {
-                    if let Some(ts) = event.ts.and_then(DateTime::from_timestamp_millis) {
+                    if let Some(ts) = event.ts.0 {
                         pending.push((logs::local_date(ts), metrics()));
                     }
                 }
@@ -88,15 +196,12 @@ impl<'de> Visitor<'de> for Task {
                                 cost: end.cost.or(start.cost),
                             },
                         );
-                    } else if let Some(ts) = event.ts.and_then(DateTime::from_timestamp_millis) {
+                    } else if let Some(ts) = event.ts.0 {
                         self.record(logs::local_date(ts), end);
                     }
                 }
                 Some("condense_context") => {
-                    if let (Some(ts), Some(metrics)) = (
-                        event.ts.and_then(DateTime::from_timestamp_millis),
-                        event.condense,
-                    ) {
+                    if let (Some(ts), Some(metrics)) = (event.ts.0, event.condense) {
                         self.record(logs::local_date(ts), metrics);
                     }
                 }
@@ -160,7 +265,7 @@ fn scan(
     let mut today_spend = 0.;
     let mut week_sessions = 0u64;
     let mut detected = false;
-    // An editor migration can leave two copies of a task. Use the newest copy.
+    // An editor migration can leave two copies of a task. Use the newest (tie-break largest) copy.
     let mut files = HashMap::new();
     let mut unreadable = 0u32;
     let mut ext_roots = Vec::new();
@@ -184,28 +289,49 @@ fn scan(
         };
         detected = true;
         for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if !entry
+                .file_type()
+                .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
+            {
                 continue;
             }
             let path = entry.path().join("ui_messages.json");
             let Ok(meta) = path.metadata() else { continue };
-            let modified = meta.modified().map_err(|_| INVALID)?;
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
             if modified
                 .elapsed()
                 .is_ok_and(|age| age > Duration::from_secs(31 * 86400))
             {
                 continue;
             }
+            let len = meta.len();
             let current = files
                 .entry(entry.file_name())
-                .or_insert_with(|| (modified, meta.len(), path.clone()));
-            if modified > current.0 {
-                *current = (modified, meta.len(), path);
+                .or_insert_with(|| (modified, len, path.clone()));
+            if (modified, len) > (current.0, current.1) {
+                *current = (modified, len, path);
             }
         }
     }
+    let mut file_list: Vec<_> = files.into_values().collect();
+    if file_list.len() > MAX_CACHED_TASKS {
+        file_list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        file_list.truncate(MAX_CACHED_TASKS);
+    }
     let mut active = HashSet::new();
-    for (modified, size, path) in files.into_values() {
+    for (modified, size, path) in file_list {
+        if size == 0 {
+            continue;
+        }
+        if size > MAX_TASK_FILE_BYTES {
+            unreadable = unreadable.saturating_add(1);
+            continue;
+        }
         if !cache
             .get(&path)
             .is_some_and(|c| c.modified == modified && c.size == size)
@@ -230,10 +356,14 @@ fn scan(
         for (&date, day) in &cache[&path].task.0 {
             if logs::add_date(&mut summary, today, date, day.tokens) {
                 summary.today_sessions = summary.today_sessions.saturating_add(1);
-                today_spend += day.spend;
+                if (today_spend + day.spend).is_finite() {
+                    today_spend += day.spend;
+                }
             }
             if (0..7).contains(&(today - date).num_days()) {
-                spend += day.spend;
+                if (spend + day.spend).is_finite() {
+                    spend += day.spend;
+                }
                 this_week = true;
             }
         }
@@ -249,6 +379,8 @@ fn scan(
                 _ => "Extension task data unavailable",
             });
         }
+        let today_spend = clean_usd(today_spend);
+        let spend = clean_usd(spend);
         let partial = if unreadable > 0 {
             format!(" · {unreadable} unreadable")
         } else {
@@ -260,7 +392,11 @@ fn scan(
                 summary.today_sessions
             ));
         }
-        s.local_tokens = Some(summary);
+        if s.local_tokens.is_none() {
+            s.local_tokens = Some(summary);
+        } else {
+            merge_tokens(&mut s.local_tokens, summary);
+        }
         if s.badge.is_none() {
             s.badge = Some(format!("${spend:.2} this week"));
         }
@@ -317,6 +453,7 @@ mod tests {
         assert_eq!(s.local_tokens.as_ref().unwrap().today_sessions, 1);
         s.badge = None;
         s.note = None;
+        s.local_tokens = None;
         scan(
             &root,
             "rooveterinaryinc.roo-cline",
@@ -349,5 +486,53 @@ mod tests {
         let day = &task.0[&logs::local_date(ts)];
         assert_eq!((day.tokens, day.spend), (5, 0.625));
         assert!(parse(b"[".as_slice()).is_err());
+    }
+
+    #[test]
+    fn handles_flexible_timestamps_empty_files_and_merges_existing_tokens() {
+        let ts = Utc::now();
+        let ts_s = ts.timestamp();
+        let ts_iso = ts.to_rfc3339();
+        let data = json!([
+            {"ts": ts_s as f64, "say": "api_req_started", "text": json!({"tokensIn": 10.0, "tokensOut": "5", "cost": -3.0}).to_string()},
+            {"ts": ts_iso, "say": "api_req_started", "text": json!({"tokensIn": 7, "cost": 0.5}).to_string()},
+        ]);
+        let task = parse(data.to_string().as_bytes()).unwrap();
+        let day = &task.0[&logs::local_date(ts)];
+        assert_eq!((day.tokens, day.spend), (22, 0.5));
+
+        let root = std::env::temp_dir().join(format!(
+            "hs-roo-merge-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let empty_dir = root.join("Code/User/globalStorage/saoudrizwan.claude-dev/tasks/empty");
+        let real_dir = root.join("Code/User/globalStorage/saoudrizwan.claude-dev/tasks/real");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(empty_dir.join("ui_messages.json"), b"").unwrap();
+        let msg = json!([{"ts": ts.timestamp_millis(), "say": "api_req_started", "text": "{\"tokensIn\": 10, \"cost\": 0.10}"}]).to_string();
+        fs::write(real_dir.join("ui_messages.json"), msg).unwrap();
+
+        let mut cache = HashMap::new();
+        let mut s = snapshot(ProviderId::Cline);
+        s.local_tokens = Some(TokenSummary {
+            today_tokens: 100,
+            week_tokens: 100,
+            month_tokens: 100,
+            today_sessions: 2,
+        });
+        scan(
+            &root,
+            "saoudrizwan.claude-dev",
+            "Cline",
+            logs::local_date(ts),
+            &mut cache,
+            &mut s,
+        )
+        .unwrap();
+        let t = s.local_tokens.unwrap();
+        assert_eq!((t.today_tokens, t.today_sessions), (110, 3));
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -7,24 +7,43 @@ use crate::types::{
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
 
+fn is_visible_account(
+    p: &ProviderSnapshot,
+    hidden: &HashSet<ProviderId>,
+    hidden_accounts: &HashSet<String>,
+) -> bool {
+    !hidden.contains(&p.id) && !hidden_accounts.contains(&p.key())
+}
+
 fn shown(
     p: &ProviderSnapshot,
     hidden: &HashSet<ProviderId>,
     hidden_accounts: &HashSet<String>,
 ) -> bool {
-    !hidden.contains(&p.id)
-        && !hidden_accounts.contains(&p.key())
+    is_visible_account(p, hidden, hidden_accounts)
         && matches!(
             p.status,
             ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
         )
 }
 
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn sort_percent(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::NEG_INFINITY
+    } else {
+        v
+    }
+}
+
 /// The bar closest to running out.
 pub fn tightest(p: &ProviderSnapshot) -> Option<&UsageBar> {
     p.bars
         .iter()
-        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+        .max_by(|a, b| sort_percent(a.used_percent).total_cmp(&sort_percent(b.used_percent)))
 }
 
 /// Tray tooltip: each provider/account's tightest limit, packed to fit Windows' 127-character cap.
@@ -40,16 +59,19 @@ pub fn tooltip(
         .iter()
         .filter(|p| shown(p, hidden, hidden_accounts))
         .filter_map(|p| {
-            let value = if let Some(b) = tightest(p) {
-                match (p.status, display) {
-                    (ProviderStatus::RateLimited, _) => "limit hit".to_string(),
-                    (_, PercentDisplay::Used) => format!("{}%", format_percent(b.used_percent)),
-                    (_, PercentDisplay::Remaining) => {
+            let value = if p.status == ProviderStatus::RateLimited {
+                "limit hit".to_string()
+            } else if let Some(b) = tightest(p) {
+                match display {
+                    PercentDisplay::Used => format!("{}%", format_percent(b.used_percent)),
+                    PercentDisplay::Remaining => {
                         format!("{}% left", format_percent(b.remaining_percent()))
                     }
                 }
             } else {
-                p.badge.clone().or_else(|| p.plan.clone())?
+                non_empty(p.badge.as_deref())
+                    .or_else(|| non_empty(p.plan.as_deref()))?
+                    .to_string()
             };
             let cached = if p.status == ProviderStatus::Stale {
                 "*"
@@ -109,8 +131,7 @@ pub fn crossings(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for p in new.providers.iter().filter(|p| {
-        !hidden.contains(&p.id)
-            && !hidden_accounts.contains(&p.key())
+        is_visible_account(p, hidden, hidden_accounts)
             && matches!(
                 p.status,
                 ProviderStatus::Connected | ProviderStatus::RateLimited
@@ -154,7 +175,7 @@ pub fn crossings(
 pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     let mut head = p.name.clone();
-    if let Some(plan) = &p.plan {
+    if let Some(plan) = non_empty(p.plan.as_deref()) {
         head.push_str(&format!(" ({plan})"));
     }
     if p.status == ProviderStatus::Stale {
@@ -165,12 +186,12 @@ pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
     }
     out.push_str(&head);
     out.push('\n');
-    if let Some(badge) = &p.badge {
+    if let Some(badge) = non_empty(p.badge.as_deref()) {
         out.push_str(&format!("  {badge}\n"));
     }
     for b in &p.bars {
         let mut line = format!("  {}: {}% used", b.label, format_percent(b.used_percent));
-        if let Some(d) = &b.detail {
+        if let Some(d) = non_empty(b.detail.as_deref()) {
             line.push_str(&format!(" ({d})"));
         }
         if let Some(r) = b.resets_at {
@@ -179,7 +200,7 @@ pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
         out.push_str(&line);
         out.push('\n');
     }
-    if let Some(note) = &p.note {
+    if let Some(note) = non_empty(p.note.as_deref()) {
         out.push_str(&format!("  {note}\n"));
     }
     if let Some(t) = &p.local_tokens {
@@ -368,5 +389,50 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Kiro"));
+    }
+
+    #[test]
+    fn tightest_ignores_nan_and_tooltip_handles_empty_rate_limit_and_utf16_cap() {
+        let s = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", 45.0), ("7d", f64::NAN)],
+        );
+        assert_eq!(tightest(&s).unwrap().label, "5h");
+
+        let mut limited = snap(ProviderId::Claude, ProviderStatus::RateLimited, &[]);
+        limited.plan = None;
+        let tip = tooltip(
+            &report(vec![limited]),
+            &HashSet::new(),
+            &HashSet::new(),
+            PercentDisplay::Used,
+            false,
+        );
+        assert_eq!(tip, "Hoversage\nClaude limit hit");
+
+        let mut wide = snap(ProviderId::Codex, ProviderStatus::Connected, &[("5h", 12.0)]);
+        wide.account_label = Some("🚀".repeat(70));
+        let tip_wide = tooltip(
+            &report(vec![wide]),
+            &HashSet::new(),
+            &HashSet::new(),
+            PercentDisplay::Used,
+            false,
+        );
+        assert!(tip_wide.encode_utf16().count() <= 127, "{tip_wide}");
+    }
+
+    #[test]
+    fn summary_omits_blank_optional_fields_and_crossings_handles_nan() {
+        let mut s = snap(ProviderId::Kiro, ProviderStatus::Connected, &[("5h", f64::NAN)]);
+        s.plan = Some("   ".into());
+        s.badge = Some("".into());
+        s.note = Some("  ".into());
+        assert_eq!(provider_summary(&s, Utc::now()), "Kiro\n  5h: 0% used");
+
+        let old = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", 50.0)])]);
+        let new = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", f64::NAN)])]);
+        assert!(crossings(&old, &new, &HashSet::new(), &HashSet::new()).is_empty());
     }
 }

@@ -9,7 +9,16 @@ fn user_id(token: &str) -> Option<String> {
     {
         return None;
     }
-    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let mut parts = token.split('.');
+    let (Some(hdr), Some(mid), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if hdr.is_empty() || mid.is_empty() || sig.is_empty() {
+        return None;
+    }
+    let payload = URL_SAFE_NO_PAD.decode(mid).ok()?;
     let claims: Value = serde_json::from_slice(&payload).ok()?;
     let id = claims["sub"].as_str()?.rsplit('|').next()?;
     (!id.is_empty()
@@ -27,19 +36,19 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     if !db.is_file() {
         return Ok(());
     }
-    let token = sqlite::query_one(
+    let raw_token = sqlite::query_one(
         &db,
         "SELECT coalesce((SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'), '')",
     )
     .ok_or("Cursor usage database unavailable")?;
-    let token = token.trim();
-    if token.is_empty() {
+    if raw_token.trim().is_empty() {
         return Ok(());
     }
+    let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
     let id = user_id(token).ok_or("Invalid Cursor session")?;
     let cookie = format!("WorkosCursorSessionToken={id}%3A%3A{token}");
     let get = |req: ureq::Request| {
-        response(
+        balance::bounded_response(
             req.set("Cookie", &cookie)
                 .set(
                     "User-Agent",
@@ -49,7 +58,13 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
                 .call(),
         )
     };
-    let summary = get(a.get("https://cursor.com/api/usage-summary"))?;
+    let summary = get(a.get("https://cursor.com/api/usage-summary")).map_err(|e| {
+        if e == "Account access denied" {
+            EXPIRED
+        } else {
+            e
+        }
+    })?;
     parse_summary(s, &summary);
     if !s.bars.iter().any(|b| b.label != "On-demand") && summary["isUnlimited"] != true {
         let legacy = get(a.get("https://cursor.com/api/usage").query("user", &id));
@@ -62,7 +77,14 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     if s.bars.is_empty() && s.plan.is_none() {
         return Err(INVALID);
     }
-    s.status = ProviderStatus::Connected;
+    s.status = if !s.bars.is_empty()
+        && summary["isUnlimited"] != true
+        && s.bars.iter().all(|b| b.used_percent >= 100.0)
+    {
+        ProviderStatus::RateLimited
+    } else {
+        ProviderStatus::Connected
+    };
     Ok(())
 }
 
@@ -75,7 +97,7 @@ fn format_plan(raw: &str) -> String {
         "ultra" => "Ultra".into(),
         "business" => "Business".into(),
         "enterprise" => "Enterprise".into(),
-        _ => raw.replace('_', " "),
+        _ => title_case(&raw.trim().replace('_', " ")),
     }
 }
 
@@ -97,13 +119,18 @@ fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
         if bucket["enabled"] == false {
             continue;
         }
-        let amount = number(&bucket["used"]).zip(number(&bucket["limit"]).filter(|v| *v > 0.0));
+        let amount = number(&bucket["used"])
+            .map(|u| u.max(0.0))
+            .zip(number(&bucket["limit"]).filter(|v| *v > 0.0));
         let pct = number(&bucket["totalPercentUsed"])
-            .or_else(|| amount.map(|(used, limit)| 100.0 * used / limit));
+            .or_else(|| amount.map(|(used, limit)| used / limit * 100.0));
         if let Some(pct) = pct {
             let mut b = bar(label, pct, reset);
-            b.detail =
-                amount.map(|(used, limit)| format!("${:.2} / ${:.2}", used / 100., limit / 100.));
+            b.detail = amount.map(|(used, limit)| {
+                let u = balance::clean_zero(used / 100.0);
+                let l = balance::clean_zero(limit / 100.0);
+                format!("${u:.2} / ${l:.2}")
+            });
             s.bars.push(b);
         }
     }
@@ -114,12 +141,14 @@ fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
 
 fn parse_requests(s: &mut ProviderSnapshot, v: &Value, reset: Option<DateTime<Utc>>) {
     let d = &v["gpt-4"];
-    let used = d["numRequestsTotal"]
-        .as_u64()
-        .or_else(|| d["numRequests"].as_u64());
-    if let (Some(used), Some(limit)) = (used, d["maxRequestUsage"].as_u64().filter(|n| *n > 0)) {
-        let mut b = bar("Requests", 100.0 * used as f64 / limit as f64, reset);
-        b.detail = Some(format!("{used} / {limit}"));
+    let used = number(&d["numRequestsTotal"])
+        .or_else(|| number(&d["numRequests"]))
+        .map(|u| u.max(0.0));
+    if let (Some(used), Some(limit)) = (used, number(&d["maxRequestUsage"]).filter(|n| *n > 0.0)) {
+        let mut b = bar("Requests", used / limit * 100.0, reset);
+        let u = balance::clean_zero(used);
+        let l = balance::clean_zero(limit);
+        b.detail = Some(format!("{u:.0} / {l:.0}"));
         s.bars.push(b);
     }
 }
@@ -166,5 +195,32 @@ mod tests {
         assert_eq!(user_id(&jwt("auth0|user_123")).as_deref(), Some("user_123"));
         assert!(user_id(&jwt("a;b")).is_none());
         assert!(user_id(&(jwt("abc") + ";")).is_none());
+        assert!(user_id(&format!("h.{}", URL_SAFE_NO_PAD.encode(json!({"sub":"u"}).to_string()))).is_none());
+        assert!(user_id(&format!("{}.x", jwt("u"))).is_none());
+    }
+
+    #[test]
+    fn clamps_negative_credits_and_handles_numeric_strings() {
+        let mut s = snapshot(ProviderId::Cursor);
+        parse_summary(
+            &mut s,
+            &json!({
+                "membershipType": "team_starter",
+                "individualUsage": {
+                    "plan": {"used": -0.2, "limit": 2000}
+                }
+            }),
+        );
+        assert_eq!(s.plan.as_deref(), Some("Team Starter"));
+        assert_eq!(s.bars[0].used_percent, 0.0);
+        assert_eq!(s.bars[0].detail.as_deref(), Some("$0.00 / $20.00"));
+
+        parse_requests(
+            &mut s,
+            &json!({"gpt-4":{"numRequestsTotal":"25","maxRequestUsage":"100"}}),
+            None,
+        );
+        assert_eq!(s.bars[1].used_percent, 25.0);
+        assert_eq!(s.bars[1].detail.as_deref(), Some("25 / 100"));
     }
 }

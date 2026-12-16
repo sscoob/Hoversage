@@ -11,7 +11,6 @@ mod types;
 mod ui;
 mod win_util;
 
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
 fn main() {
@@ -59,11 +58,14 @@ fn main() {
     {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-            if let Err(err) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
+        }
+        let com_guard = match win_util::ComGuard::init_apartment() {
+            Ok(guard) => guard,
+            Err(err) => {
                 eprintln!("Could not initialize Windows shortcuts: {err}");
                 std::process::exit(1);
             }
-        }
+        };
         let install = args.iter().any(|a| a == "--install-shortcut");
         match shortcut::set_enabled(install) {
             Ok(()) => println!(
@@ -76,14 +78,9 @@ fn main() {
             ),
             Err(e) => {
                 eprintln!("Shortcut error: {e}");
-                unsafe {
-                    CoUninitialize();
-                }
+                drop(com_guard);
                 std::process::exit(1);
             }
-        }
-        unsafe {
-            CoUninitialize();
         }
         return;
     }

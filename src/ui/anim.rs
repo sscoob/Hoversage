@@ -8,20 +8,28 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 const BAR_ANIM_SECS: f32 = 0.72;
 const HOVER_ANIM_SECS: f32 = 0.14;
 
+fn clamp01(t: f32) -> f32 {
+    if t.is_nan() {
+        0.0
+    } else {
+        t.clamp(0.0, 1.0)
+    }
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp01(t);
     1.0 - (1.0 - t).powi(3)
 }
 
 pub fn ease_out_quint(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp01(t);
     1.0 - (1.0 - t).powi(5)
 }
 
 /// Smooth envelope in [0, 1] for a toast/flash lasting `duration` seconds:
 /// slides/fades in over `0.18s`, holds, and fades out cleanly over the last `0.28s`.
 pub fn flash_envelope(elapsed: f32, duration: f32, reduced_motion: bool) -> (f32, f32) {
-    if elapsed >= duration {
+    if !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0 || elapsed < 0.0 || elapsed >= duration {
         return (0.0, 0.0);
     }
     if reduced_motion {
@@ -29,20 +37,40 @@ pub fn flash_envelope(elapsed: f32, duration: f32, reduced_motion: bool) -> (f32
     }
     let fade_in = ease_out_cubic(elapsed / 0.18);
     let fade_out = ease_out_cubic((duration - elapsed) / 0.28);
-    let alpha = fade_in.min(fade_out).clamp(0.0, 1.0);
+    let alpha = clamp01(fade_in.min(fade_out));
     let slide_y = (1.0 - fade_in) * 5.0;
     (alpha, slide_y)
 }
 
 /// Exponentially damped spring-like follow that settles cleanly to `target`.
 pub fn damp(current: f32, target: f32, speed: f32, dt: f32, epsilon: f32) -> (f32, bool) {
+    if !target.is_finite() {
+        return (if current.is_finite() { current } else { 0.0 }, false);
+    }
+    if !current.is_finite() || !speed.is_finite() || speed <= 0.0 || dt.is_nan() {
+        return (target, false);
+    }
+    if dt.is_infinite() && dt > 0.0 {
+        return (target, false);
+    }
+    let dt = dt.max(0.0);
+    let base_eps = if epsilon.is_finite() && epsilon > 0.0 {
+        epsilon
+    } else {
+        0.0
+    };
+    // Scale threshold with magnitude so large f32 values (e.g. token counts) cannot stall on 1-ULP rounding.
+    let eff_eps = base_eps.max(current.abs().max(target.abs()) * 1e-5);
     let diff = target - current;
-    if diff.abs() <= epsilon {
+    if diff.abs() <= eff_eps {
         return (target, false);
     }
     let factor = 1.0 - (-speed * dt).exp();
     let next = current + diff * factor;
-    if (target - next).abs() <= epsilon {
+    if !next.is_finite()
+        || (dt > 0.0 && factor > 0.0 && next.to_bits() == current.to_bits())
+        || (target - next).abs() <= eff_eps
+    {
         (target, false)
     } else {
         (next, true)
@@ -51,7 +79,7 @@ pub fn damp(current: f32, target: f32, speed: f32, dt: f32, epsilon: f32) -> (f3
 
 /// Staggered entrance progress for the `idx`-th block.
 pub fn reveal(t: f32, idx: usize, reduced_motion: bool) -> f32 {
-    if reduced_motion {
+    if reduced_motion || t.is_nan() {
         1.0
     } else {
         ease_out_cubic((t - idx as f32 * 0.045) / 0.30)
@@ -59,7 +87,7 @@ pub fn reveal(t: f32, idx: usize, reduced_motion: bool) -> f32 {
 }
 
 pub fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp01(t);
     D2D1_COLOR_F {
         r: a.r + (b.r - a.r) * t,
         g: a.g + (b.g - a.g) * t,
@@ -70,14 +98,17 @@ pub fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
 
 pub fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
-        a: c.a * a.clamp(0.0, 1.0),
+        a: c.a * clamp01(a),
         ..c
     }
 }
 
 /// The tweened value, snapped to the exact target once the animation is within float noise.
 pub fn settle(tweened: f64, target: f64) -> f64 {
-    if (tweened - target).abs() < 0.01 {
+    if !target.is_finite() {
+        return 0.0;
+    }
+    if !tweened.is_finite() || (tweened - target).abs() < 0.01 {
         target
     } else {
         tweened
@@ -136,16 +167,19 @@ impl AnimState {
 
     /// Snap visual scroll immediately (e.g. on view switch or window open).
     pub fn snap_scroll(&mut self, y: f32) {
-        self.visual_scroll = Some(y);
+        if y.is_finite() {
+            self.visual_scroll = Some(y);
+        }
     }
 
     /// Smoothly follow target `scroll_y` with crisp exponential damping; settles cleanly.
     pub fn scroll(&mut self, target: f32, reduced_motion: bool) -> f32 {
+        let target = if target.is_finite() { target } else { 0.0 };
         if reduced_motion {
             self.visual_scroll = Some(target);
             return target;
         }
-        let cur = self.visual_scroll.unwrap_or(target);
+        let cur = self.visual_scroll.filter(|v| v.is_finite()).unwrap_or(target);
         let (next, moving) = damp(cur, target, 22.0, self.dt, 0.25);
         self.visual_scroll = Some(next);
         if moving {
@@ -157,8 +191,16 @@ impl AnimState {
     /// Smoothly damp an arbitrary scalar toward `target` (e.g. toggle thumb, chevron angle, press detent).
     /// First observation initializes immediately to `target` so toggles never spuriously flip on first paint.
     pub fn scalar(&mut self, key: ScalarKey, target: f32, speed: f32, reduced_motion: bool) -> f32 {
+        if !target.is_finite() {
+            return self
+                .scalars
+                .get(&key)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+        }
         let entry = self.scalars.entry(key).or_insert(target);
-        if reduced_motion {
+        if !entry.is_finite() || reduced_motion {
             *entry = target;
             return target;
         }
@@ -173,11 +215,14 @@ impl AnimState {
     pub fn hover(&mut self, key: HoverKey, on: bool, reduced_motion: bool) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
         let v = self.hover.entry(key).or_insert(0.0);
+        if !v.is_finite() {
+            *v = 0.0;
+        }
         if reduced_motion {
             *v = target;
             return target;
         }
-        let step = self.dt / HOVER_ANIM_SECS;
+        let step = (self.dt.max(0.0)) / HOVER_ANIM_SECS;
         *v = if *v < target {
             (*v + step).min(target)
         } else {
@@ -198,6 +243,7 @@ impl AnimState {
         target: f32,
         reduced_motion: bool,
     ) -> f32 {
+        let target = clamp01(target);
         let now = self.now.unwrap_or_else(Instant::now);
         let key = (account, label.to_owned());
         if reduced_motion {
@@ -316,5 +362,52 @@ mod tests {
         assert!(s0 > 0.0);
         assert_eq!((amid, smid), (1.0, 0.0));
         assert_eq!(aend, 0.0);
+    }
+
+    #[test]
+    fn large_magnitude_scalar_settles_without_ulp_stall() {
+        let mut a = AnimState::default();
+        let t0 = Instant::now();
+        a.begin(t0);
+        let k = ScalarKey::TotalTokensVal;
+        assert_eq!(a.scalar(k, 0.0, 14.0, false), 0.0);
+        let mut cur = 0.0;
+        for i in 1..=120 {
+            a.begin(t0 + std::time::Duration::from_millis(16 * i));
+            cur = a.scalar(k, 50_000_000.0, 14.0, false);
+        }
+        assert_eq!(cur, 50_000_000.0);
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn nan_inf_and_negative_dt_never_poison_or_stick_animations() {
+        assert_eq!(ease_out_cubic(f32::NAN), 0.0);
+        assert_eq!(ease_out_quint(f32::NAN), 0.0);
+        assert_eq!(ease_out_cubic(f32::INFINITY), 1.0);
+        assert_eq!(reveal(f32::NAN, 3, false), 1.0);
+        assert_eq!(flash_envelope(f32::NAN, 2.2, false), (0.0, 0.0));
+        assert_eq!(flash_envelope(-0.5, 2.2, false), (0.0, 0.0));
+        assert_eq!(flash_envelope(0.5, 0.0, false), (0.0, 0.0));
+        assert_eq!(settle(f64::NAN, 42.0), 42.0);
+        assert_eq!(settle(10.0, f64::NAN), 0.0);
+
+        let (v, moving) = damp(f32::NAN, 1.0, 10.0, 0.016, 0.004);
+        assert_eq!((v, moving), (1.0, false));
+        let (v, moving) = damp(0.0, f32::NAN, 10.0, 0.016, 0.004);
+        assert_eq!((v, moving), (0.0, false));
+        let (v, moving) = damp(0.0, 1.0, -5.0, 0.016, 0.004);
+        assert_eq!((v, moving), (1.0, false));
+        let (v, moving) = damp(0.2, 1.0, 10.0, -0.5, 0.004);
+        assert_eq!((v, moving), (0.2, true));
+
+        let mut a = AnimState::default();
+        let t0 = Instant::now();
+        a.begin(t0);
+        let key = AccountKey::from_key("claude");
+        assert_eq!(a.bar(key, "5h", f32::NAN, false), 0.0);
+        assert_eq!(a.scalar(ScalarKey::HeaderGauge, f32::NAN, 10.0, false), 0.0);
+        assert_eq!(a.scroll(f32::INFINITY, false), 0.0);
+        assert!(!a.busy);
     }
 }

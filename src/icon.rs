@@ -23,6 +23,7 @@ pub struct IconFrame {
 /// Gauge fill for a peak used percent (kept visible even when usage is tiny).
 pub fn fill_for(peak_used_percent: Option<f64>) -> f32 {
     peak_used_percent
+        .filter(|p| p.is_finite())
         .map(|p| (p / 100.0).clamp(0.18, 1.0) as f32)
         .unwrap_or(0.72)
 }
@@ -66,8 +67,17 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
         Some(p) if p >= 80.0 => (245.0, 158.0, 11.0), // Amber
         _ => frame.accent.icon_rgb(),
     };
-    let fill_frac = frame.fill.clamp(0.0, 1.0);
-    let glow = frame.glow.clamp(0.0, 1.0);
+    let fill_frac = if frame.fill.is_finite() {
+        frame.fill.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let glow = if frame.glow.is_finite() {
+        frame.glow.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let spin = frame.spin.filter(|s| s.is_finite());
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let dot_r2 = (3.1 + 1.2 * glow).powi(2);
 
@@ -118,7 +128,7 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
                             }
                             let frac = angle / std::f32::consts::TAU;
                             let mut k = if frac <= fill_frac { 1.0 } else { 0.0 };
-                            if let Some(phase) = frame.spin {
+                            if let Some(phase) = spin {
                                 let behind = (phase - frac).rem_euclid(1.0);
                                 k = k * 0.35 + (1.0 - behind / 0.3).max(0.0) * 0.65;
                             }
@@ -155,6 +165,15 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
 }
 
 fn build_hicon(size: i32, pixels: &[u8], mask_bits: &[u8]) -> Option<HICON> {
+    if size <= 0 {
+        return None;
+    }
+    let expected_pixels = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
+    let mask_row_bytes = ((size as u32).div_ceil(32) * 4) as usize;
+    let expected_mask = mask_row_bytes.checked_mul(size as usize)?;
+    if pixels.len() != expected_pixels || mask_bits.len() < expected_mask {
+        return None;
+    }
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -192,7 +211,9 @@ fn build_hicon(size: i32, pixels: &[u8], mask_bits: &[u8]) -> Option<HICON> {
             hbmColor: color_bmp,
         };
 
-        let hicon = CreateIconIndirect(&icon_info).ok();
+        let hicon = CreateIconIndirect(&icon_info)
+            .ok()
+            .filter(|h| !h.is_invalid());
         let _ = DeleteObject(color_bmp);
         let _ = DeleteObject(mask_bmp);
         hicon
@@ -230,5 +251,20 @@ mod tests {
                 let _ = DestroyIcon(icon);
             }
         }
+        assert_eq!(fill_for(Some(f64::NAN)), 0.72);
+        assert_eq!(fill_for(Some(f64::INFINITY)), 0.72);
+        let nan_icon = create_tray_icon(IconFrame {
+            fill: f32::NAN,
+            peak: Some(f64::NAN),
+            spin: Some(f32::NAN),
+            glow: f32::NAN,
+            accent: AccentColor::Sage,
+        })
+        .expect("nan-safe icon");
+        unsafe {
+            let _ = DestroyIcon(nan_icon);
+        }
+        assert!(build_hicon(0, &[], &[]).is_none());
+        assert!(build_hicon(32, &[0; 4], &[0; 128]).is_none());
     }
 }

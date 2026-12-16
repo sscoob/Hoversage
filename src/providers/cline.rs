@@ -3,6 +3,9 @@ use chrono::{Local, NaiveDate};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CACHED_SESSIONS: usize = 4096;
+
 struct CachedSession {
     len: u64,
     modified: SystemTime,
@@ -12,33 +15,51 @@ struct CachedSession {
 
 static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
 
-fn cline_dir(home: &Path) -> PathBuf {
-    std::env::var_os("CLINE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cline"))
+fn cline_dir(home: &Path, real_home: bool) -> PathBuf {
+    if real_home {
+        if let Some(dir) = std::env::var_os("CLINE_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
+    }
+    home.join(".cline")
 }
 
 fn settings(dir: &Path) -> Option<Value> {
     read(&dir.join("data/settings/providers.json"))
 }
 
+fn token_count(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| number(v).filter(|n| *n >= 0.).map(|n| n as u64))
+}
+
 fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
-    let ts = date(&v["ended_at"]).or_else(|| date(&v["started_at"]))?;
+    let ts = epoch(&v["ended_at"]).or_else(|| epoch(&v["started_at"]))?;
     let meta = &v["metadata"];
     let usage = if meta["aggregateUsage"].is_object() {
         &meta["aggregateUsage"]
     } else {
         &meta["usage"]
     };
-    let total = [
+    if !usage.is_object() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut saw_part = false;
+    for k in [
         "inputTokens",
         "outputTokens",
         "cacheReadTokens",
         "cacheWriteTokens",
-    ]
-    .iter()
-    .filter_map(|k| usage[k].as_u64())
-    .fold(0u64, u64::saturating_add);
+    ] {
+        if let Some(n) = token_count(&usage[k]) {
+            saw_part = true;
+            total = total.saturating_add(n);
+        }
+    }
+    if !saw_part {
+        total = token_count(&usage["totalTokens"]).unwrap_or(0);
+    }
     Some((logs::local_date(ts), total))
 }
 
@@ -50,12 +71,12 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut active = HashSet::new();
-    let mut summary = TokenSummary::default();
-    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
+        {
             continue;
         }
         let Ok(files) = std::fs::read_dir(entry.path()) else {
@@ -69,80 +90,92 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                 continue;
             }
             let Ok(meta) = file.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            if len == 0 || len > MAX_SESSION_BYTES {
+                continue;
+            }
             let Ok(modified) = meta.modified() else { continue };
             if modified < cutoff {
                 continue;
             }
-            let len = meta.len();
-            active.insert(path.clone());
-            let (day, tokens) = if let Some(hit) = cache
-                .get(&path)
-                .filter(|c| c.len == len && c.modified == modified)
-            {
-                (hit.day, hit.tokens)
-            } else if let Some((day, tokens)) = read(&path).and_then(|v| session_tokens(&v)) {
-                cache.insert(
-                    path.clone(),
-                    CachedSession {
-                        len,
-                        modified,
-                        day,
-                        tokens,
-                    },
-                );
-                (day, tokens)
-            } else {
-                continue;
-            };
-            if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
-                summary.today_sessions = summary.today_sessions.saturating_add(1);
-            }
+            candidates.push((modified, len, path));
+        }
+    }
+    if candidates.len() > MAX_CACHED_SESSIONS {
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        candidates.truncate(MAX_CACHED_SESSIONS);
+    }
+    let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut active = HashSet::new();
+    let mut summary = TokenSummary::default();
+    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for (modified, len, path) in candidates {
+        let (day, tokens) = if let Some(hit) = cache
+            .get(&path)
+            .filter(|c| c.len == len && c.modified == modified)
+        {
+            (hit.day, hit.tokens)
+        } else if let Some((day, tokens)) = read(&path).and_then(|v| session_tokens(&v)) {
+            cache.insert(
+                path.clone(),
+                CachedSession {
+                    len,
+                    modified,
+                    day,
+                    tokens,
+                },
+            );
+            (day, tokens)
+        } else {
+            cache.remove(&path);
+            continue;
+        };
+        active.insert(path);
+        if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
+            summary.today_sessions = summary.today_sessions.saturating_add(1);
         }
     }
     cache.retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
     summary
 }
 
-fn merge_tokens(dst: &mut Option<TokenSummary>, extra: TokenSummary) {
-    if !extra.has_any() {
-        return;
+fn is_expired(login: &Value, now: DateTime<Utc>) -> bool {
+    epoch(&login["expiresAt"]).is_some_and(|exp| exp <= now + chrono::Duration::seconds(30))
+}
+
+fn finish_local_only(real_home: bool, s: &mut ProviderSnapshot) -> Result<()> {
+    if real_home {
+        roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)?;
     }
-    match dst {
-        Some(existing) => {
-            existing.today_tokens = existing.today_tokens.saturating_add(extra.today_tokens);
-            existing.week_tokens = existing.week_tokens.saturating_add(extra.week_tokens);
-            existing.month_tokens = existing.month_tokens.saturating_add(extra.month_tokens);
-            existing.today_sessions = existing.today_sessions.saturating_add(extra.today_sessions);
-        }
-        None => *dst = Some(extra),
+    if s.status == ProviderStatus::NotDetected
+        && s.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
+    {
+        let sessions = s.local_tokens.as_ref().map_or(0, |t| t.today_sessions);
+        s.note = Some(format!("Sessions {sessions} today · local CLI"));
+        s.status = ProviderStatus::Connected;
     }
+    Ok(())
 }
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let real_home = dirs::home_dir().is_some_and(|h| h == home);
-    let dir = cline_dir(home);
+    let dir = cline_dir(home, real_home);
     let cli_tokens = scan_cline_sessions(&dir, Local::now().date_naive());
+    // Attach CLI tokens before any auth/network checks so error/stale fallbacks preserve them.
+    roo::merge_tokens(&mut s.local_tokens, cli_tokens);
+
     let Some(v) = settings(&dir) else {
-        merge_tokens(&mut s.local_tokens, cli_tokens);
-        return if real_home {
-            roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)
-        } else {
-            Ok(())
-        };
+        return finish_local_only(real_home, s);
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
     let Some(token) = string(&login["accessToken"]) else {
-        merge_tokens(&mut s.local_tokens, cli_tokens);
-        return if real_home {
-            roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)
-        } else {
-            Ok(())
-        };
+        return finish_local_only(real_home, s);
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
-    if number(&login["expiresAt"])
-        .is_some_and(|ms| ms <= (Utc::now().timestamp_millis() + 30_000) as f64)
-    {
+    if is_expired(login, Utc::now()) {
         return Err(EXPIRED);
     }
     let user = [
@@ -152,8 +185,9 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     .into_iter()
     .find_map(string)
     .filter(|u| {
-        u.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        u.len() <= 128
+            && u.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     })
     .ok_or(INVALID)?;
     let token = if token.starts_with("workos:") {
@@ -182,14 +216,14 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     if real_home {
         let _ = roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s);
     }
-    merge_tokens(&mut s.local_tokens, cli_tokens);
     Ok(())
 }
 
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     // Same scale as the Cline app: balance / 100 / 10_000 = USD.
     let raw = number(&v["data"]["balance"]).ok_or(INVALID)?;
-    s.badge = Some(format!("${:.2} credits", raw / 1_000_000.));
+    let usd = roo::clean_usd((raw / 1_000_000.).max(0.0));
+    s.badge = Some(format!("${usd:.2} credits"));
     s.note = Some("Pay-as-you-go balance".into());
     s.status = ProviderStatus::Connected;
     Ok(())
@@ -209,8 +243,60 @@ mod tests {
         .unwrap();
         assert_eq!(s.badge.as_deref(), Some("$12.35 credits"));
         let mut s = snapshot(ProviderId::Cline);
-        parse(&json!({"data":{"balance":0}}), &mut s).unwrap();
+        parse(&json!({"data":{"balance":-1}}), &mut s).unwrap();
         assert_eq!(s.badge.as_deref(), Some("$0.00 credits"));
         assert!(parse(&json!({"data":null}), &mut snapshot(ProviderId::Cline)).is_err());
+    }
+
+    #[test]
+    fn expires_at_handles_seconds_millis_and_iso8601() {
+        let now = Utc::now();
+        let future = now + chrono::Duration::minutes(10);
+        let past = now - chrono::Duration::minutes(1);
+        assert!(!is_expired(&json!({"expiresAt": future.timestamp()}), now));
+        assert!(!is_expired(&json!({"expiresAt": future.timestamp_millis()}), now));
+        assert!(!is_expired(&json!({"expiresAt": future.to_rfc3339()}), now));
+        assert!(is_expired(&json!({"expiresAt": past.timestamp()}), now));
+        assert!(is_expired(&json!({"expiresAt": past.timestamp_millis()}), now));
+        assert!(!is_expired(&json!({}), now));
+    }
+
+    #[test]
+    fn scans_local_cli_sessions_and_marks_connected() {
+        let home = std::env::temp_dir().join(format!(
+            "hs-cline-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let sess_dir = home.join(".cline/data/sessions/s1");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let now = Utc::now();
+        std::fs::write(
+            sess_dir.join("s1.json"),
+            json!({
+                "started_at": now.timestamp(),
+                "metadata": {
+                    "aggregateUsage": {
+                        "inputTokens": 40,
+                        "outputTokens": 10.0,
+                        "cacheReadTokens": "5"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sess_dir.join("s1.messages.json"),
+            json!([{"metadata": {"usage": {"totalTokens": 999}}}]).to_string(),
+        )
+        .unwrap();
+
+        let mut s = snapshot(ProviderId::Cline);
+        fetch(&agent(), &home, &mut s).unwrap();
+        assert_eq!(s.status, ProviderStatus::Connected);
+        let t = s.local_tokens.unwrap();
+        assert_eq!((t.today_tokens, t.today_sessions), (55, 1));
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

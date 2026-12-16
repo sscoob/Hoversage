@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 pub fn shortcut_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
+    let appdata = std::env::var_os("APPDATA").filter(|s| !s.is_empty())?;
     Some(
         PathBuf::from(appdata)
             .join("Microsoft")
@@ -78,11 +78,11 @@ pub fn remove() -> Result<(), String> {
     let Some(lnk) = shortcut_path() else {
         return Ok(());
     };
-    if lnk.exists() {
-        std::fs::remove_file(&lnk)
-            .map_err(|e| format!("Failed to remove Start Menu shortcut: {e}"))?;
+    match std::fs::remove_file(&lnk) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed to remove Start Menu shortcut: {e}")),
     }
-    Ok(())
 }
 
 pub fn set_enabled(enable: bool) -> Result<(), String> {

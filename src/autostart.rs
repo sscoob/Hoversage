@@ -1,8 +1,8 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -40,8 +40,7 @@ fn read_value(key: PCWSTR) -> Option<Vec<u8>> {
     }
 }
 
-fn command() -> Option<String> {
-    let raw = read_value(RUN_KEY)?;
+fn decode_utf16_le_z(raw: &[u8]) -> Option<String> {
     let wide: Vec<u16> = raw
         .as_chunks::<2>()
         .0
@@ -50,6 +49,11 @@ fn command() -> Option<String> {
         .take_while(|c| *c != 0)
         .collect();
     Some(String::from_utf16_lossy(&wide)).filter(|s| !s.trim().is_empty())
+}
+
+fn command() -> Option<String> {
+    let raw = read_value(RUN_KEY)?;
+    decode_utf16_le_z(&raw)
 }
 
 /// Odd first byte (e.g. 0x03) means the user switched it off in Task Manager.
@@ -87,9 +91,13 @@ pub fn sync_path() {
 fn delete_value(key: PCWSTR) -> Result<(), String> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &mut hkey).is_err() {
+        let open_status = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &mut hkey);
+        if open_status == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
+        open_status
+            .ok()
+            .map_err(|e| format!("Failed to open Startup registry key: {e}"))?;
         let status = RegDeleteValueW(hkey, VALUE_NAME);
         let _ = RegCloseKey(hkey);
         if status == ERROR_FILE_NOT_FOUND {
@@ -112,9 +120,19 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
         .collect();
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut hkey)
-            .ok()
-            .map_err(|e| format!("Failed to open Startup registry key: {}", e))?;
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("Failed to open Startup registry key: {}", e))?;
         let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
         let result = RegSetValueExW(hkey, VALUE_NAME, 0, REG_SZ, Some(bytes))
             .ok()
@@ -134,5 +152,22 @@ mod tests {
         assert!(approved(None));
         assert!(approved(Some(&[2, 0, 0, 0])));
         assert!(!approved(Some(&[3, 0, 0, 0])));
+    }
+
+    #[test]
+    fn decodes_utf16_registry_strings_safely() {
+        let mut bytes: Vec<u8> = "C:\\App\\hs.exe --tray\0ignored"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes.push(0xAA); // odd trailing byte
+        assert_eq!(decode_utf16_le_z(&bytes).as_deref(), Some("C:\\App\\hs.exe --tray"));
+
+        let blank: Vec<u8> = "   \0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_utf16_le_z(&blank), None);
+        assert_eq!(decode_utf16_le_z(&[0x41]), None);
     }
 }

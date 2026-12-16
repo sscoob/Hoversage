@@ -68,7 +68,11 @@ pub struct UsageBar {
 
 impl UsageBar {
     pub fn remaining_percent(&self) -> f64 {
-        (100.0 - self.used_percent).clamp(0.0, 100.0)
+        if self.used_percent.is_nan() {
+            100.0
+        } else {
+            (100.0 - self.used_percent).clamp(0.0, 100.0)
+        }
     }
 }
 
@@ -146,21 +150,34 @@ impl ProviderSnapshot {
     /// Label used in alerts and summaries (keeps account distinction clear).
     pub fn alert_label(&self) -> String {
         self.account_label
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
             .unwrap_or_else(|| self.id.short_name().to_string())
     }
 
     /// Compact label for the 127-character Windows tray tooltip.
     pub fn tooltip_label(&self) -> String {
-        match &self.account_label {
+        match self
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(lbl) => {
                 if let Some(rest) = lbl
                     .strip_prefix("Antigravity ")
                     .or_else(|| lbl.strip_prefix("antigravity "))
                 {
-                    format!("AG {}", rest.trim())
+                    let trimmed = rest.trim();
+                    if trimmed.is_empty() {
+                        "AG".to_string()
+                    } else {
+                        format!("AG {trimmed}")
+                    }
                 } else {
-                    lbl.clone()
+                    lbl.to_string()
                 }
             }
             None => self.id.short_name().to_string(),
@@ -240,7 +257,7 @@ pub fn format_percent(v: f64) -> String {
         v if v < 0.5 => "<1".into(),
         v if v >= 100.0 => "100".into(),
         v if v >= 99.5 => "99".into(),
-        v => format!("{:.0}", v),
+        v => format!("{:.0}", v.round()),
     }
 }
 
@@ -343,5 +360,52 @@ mod tests {
             format_elapsed(now, now - chrono::Duration::minutes(125)),
             "2h 5m"
         );
+    }
+
+    #[test]
+    fn percent_and_remaining_handle_nan_inf_and_half() {
+        assert_eq!(format_percent(0.5), "1");
+        assert_eq!(format_percent(-0.0), "0");
+        assert_eq!(format_percent(-5.0), "0");
+        assert_eq!(format_percent(f64::NAN), "0");
+        assert_eq!(format_percent(f64::NEG_INFINITY), "0");
+        assert_eq!(format_percent(f64::INFINITY), "100");
+
+        let bar = |used_percent| UsageBar {
+            label: "x".into(),
+            used_percent,
+            resets_at: None,
+            detail: None,
+        };
+        assert_eq!(bar(f64::NAN).remaining_percent(), 100.0);
+        assert_eq!(bar(-10.0).remaining_percent(), 100.0);
+        assert_eq!(bar(150.0).remaining_percent(), 0.0);
+        assert!((bar(99.5).remaining_percent() - 0.5).abs() < 1e-9);
+        assert_eq!(format_percent(bar(99.5).remaining_percent()), "1");
+    }
+
+    #[test]
+    fn snapshot_labels_fall_back_when_blank() {
+        let mut s = ProviderSnapshot {
+            id: ProviderId::Antigravity,
+            account_id: Some("a".into()),
+            account_label: Some("   ".into()),
+            profile_aliases: None,
+            name: "Antigravity".into(),
+            status: ProviderStatus::Connected,
+            plan: None,
+            badge: None,
+            bars: vec![],
+            local_tokens: None,
+            note: None,
+            fetched_at: Utc::now(),
+        };
+        assert_eq!(s.alert_label(), "Antigravity");
+        assert_eq!(s.tooltip_label(), "Antigravity");
+
+        s.account_label = Some("Antigravity Work".into());
+        assert_eq!(s.tooltip_label(), "AG Work");
+        s.account_label = Some("Antigravity ".into());
+        assert_eq!(s.tooltip_label(), "Antigravity");
     }
 }

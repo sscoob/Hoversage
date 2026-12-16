@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
+    io::Read,
     path::Path,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -49,7 +50,7 @@ fn response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value
     if !(200..300).contains(&r.status()) {
         return Err("Usage service unavailable");
     }
-    r.into_json().map_err(|_| INVALID)
+    serde_json::from_reader(r.into_reader().take(4 * 1024 * 1024)).map_err(|_| INVALID)
 }
 
 fn auth(req: ureq::Request, token: &str, user_agent: &str) -> ureq::Request {
@@ -59,28 +60,39 @@ fn auth(req: ureq::Request, token: &str, user_agent: &str) -> ureq::Request {
 }
 
 fn read(path: &Path) -> Option<Value> {
-    serde_json::from_reader(std::io::BufReader::new(File::open(path).ok()?)).ok()
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 fn string(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
 }
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
-        .or_else(|| v.as_str()?.parse().ok())
+        .or_else(|| v.as_str()?.trim().parse().ok())
         .filter(|n| n.is_finite())
 }
 fn date(v: &Value) -> Option<DateTime<Utc>> {
-    v.as_str()?.parse().ok()
+    v.as_str()?.trim().parse().ok()
 }
 fn epoch(v: &Value) -> Option<DateTime<Utc>> {
     number(v)
+        .filter(|n| *n > 0.0)
         .and_then(|n| {
-            let secs = if n > 1e12 {
-                (n / 1000.0) as i64
+            let secs = if n >= 1e15 {
+                n / 1_000_000.0
+            } else if n > 1e12 {
+                n / 1_000.0
             } else {
-                n as i64
+                n
             };
-            DateTime::from_timestamp(secs, 0)
+            if !secs.is_finite() || secs <= 0.0 || secs > 253_402_300_799.0 {
+                return None;
+            }
+            DateTime::from_timestamp(secs as i64, 0)
         })
         .or_else(|| date(v))
 }
@@ -98,14 +110,18 @@ fn title_case(raw: &str) -> String {
     }
     out
 }
+fn clamp_percent(used: f64) -> f64 {
+    if used.is_finite() {
+        used.clamp(0., 100.)
+    } else {
+        0.
+    }
+}
+
 fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
     UsageBar {
         label: label.into(),
-        used_percent: if used.is_finite() {
-            used.clamp(0., 100.)
-        } else {
-            0.
-        },
+        used_percent: clamp_percent(used),
         resets_at,
         detail: None,
     }
@@ -221,8 +237,23 @@ fn prune_last_good(cache: &mut HashMap<String, ProviderSnapshot>, now: DateTime<
     }
 }
 
+fn prune_stale_accounts(
+    cache: &mut HashMap<String, ProviderSnapshot>,
+    id: ProviderId,
+    returned_keys: &HashSet<String>,
+    skip_accounts: &HashSet<String>,
+) -> bool {
+    let before = cache.len();
+    cache.retain(|k, s| s.id != id || returned_keys.contains(k) || skip_accounts.contains(k));
+    cache.len() != before
+}
+
 fn persist_last_good() {
     let Some(f) = cache_file() else { return };
+    let _guard = PERSIST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let serialized = {
         let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
         prune_last_good(&mut cache, Utc::now());
@@ -275,10 +306,13 @@ pub fn cached_report(
             group.retain(|s| s.account_id.is_some());
         }
         group.sort_by(|a, b| {
+            let a_default = a.account_id.is_none();
+            let b_default = b.account_id.is_none();
             let a_primary = a.account_id.as_deref() == Some(id.as_str());
             let b_primary = b.account_id.as_deref() == Some(id.as_str());
-            b_primary
-                .cmp(&a_primary)
+            b_default
+                .cmp(&a_default)
+                .then_with(|| b_primary.cmp(&a_primary))
                 .then_with(|| {
                     a.name
                         .to_ascii_lowercase()
@@ -323,7 +357,10 @@ fn load_cache(v: &Value) -> HashMap<String, ProviderSnapshot> {
         .into_iter()
         .flatten()
         .filter_map(|(k, s)| {
-            let snapshot: ProviderSnapshot = serde_json::from_value(s.clone()).ok()?;
+            let mut snapshot: ProviderSnapshot = serde_json::from_value(s.clone()).ok()?;
+            for b in &mut snapshot.bars {
+                b.used_percent = clamp_percent(b.used_percent);
+            }
             let expected = snapshot.key();
             (expected == *k || (snapshot.account_id.is_none() && snapshot.id.as_str() == *k))
                 .then_some((expected, snapshot))
@@ -334,6 +371,7 @@ fn load_cache(v: &Value) -> HashMap<String, ProviderSnapshot> {
 /// Last successful snapshot per provider/account, so a brief outage or rate limit shows
 /// the previous numbers (marked Cached) instead of an empty error card.
 static LAST_GOOD: OnceLock<Mutex<HashMap<String, ProviderSnapshot>>> = OnceLock::new();
+static PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 const CACHE_HOURS: i64 = 6;
 
 fn with_last_good(
@@ -365,6 +403,7 @@ fn with_last_good(
                 old.name = s.name;
                 old.account_id = s.account_id;
                 old.account_label = s.account_label;
+                old.plan = s.plan.or(old.plan);
                 old.profile_aliases = s.profile_aliases.or(old.profile_aliases);
                 old.bars.retain(|b| b.resets_at.is_none_or(|r| r > now));
                 old.status = ProviderStatus::Stale;
@@ -386,6 +425,12 @@ fn with_last_good(
     }
 }
 
+struct ProbeBatch {
+    id: ProviderId,
+    probed: bool,
+    items: Vec<(ProviderSnapshot, bool)>,
+}
+
 /// Check every provider except `skip` and `skip_accounts` (hidden in Settings: never read or contacted).
 pub fn fetch_all(
     skip: &HashSet<ProviderId>,
@@ -394,7 +439,7 @@ pub fn fetch_all(
 ) -> UsageReport {
     let a = agent();
     let home = dirs::home_dir();
-    let results: Vec<(ProviderSnapshot, bool)> = std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let jobs: Vec<_> = ProviderId::all()
             .iter()
             .filter(|id| !skip.contains(id))
@@ -406,8 +451,8 @@ pub fn fetch_all(
                         let home = &home;
                         move || {
                             home.as_ref().map_or_else(
-                                || vec![(snapshot(id), false)],
-                                |p| probe(id, a, p, skip_accounts, aliases),
+                                || (false, vec![(snapshot(id), false)]),
+                                |p| (true, probe(id, a, p, skip_accounts, aliases)),
                             )
                         }
                     }),
@@ -415,18 +460,41 @@ pub fn fetch_all(
             })
             .collect();
         jobs.into_iter()
-            .flat_map(|(id, j)| {
-                j.join().unwrap_or_else(|_| {
+            .map(|(id, j)| match j.join() {
+                Ok((probed, items)) => ProbeBatch { id, probed, items },
+                Err(_) => {
                     let mut s = snapshot(id);
                     s.status = ProviderStatus::Error;
                     s.note = Some("Provider check failed".into());
-                    vec![(s, false)]
-                })
+                    ProbeBatch {
+                        id,
+                        probed: false,
+                        items: vec![(s, false)],
+                    }
+                }
             })
-            .collect()
+            .collect::<Vec<_>>()
     });
-    let cache_changed = results.iter().any(|(_, changed)| *changed);
-    let providers = results.into_iter().map(|(s, _)| s).collect();
+    let mut cache_changed = false;
+    let mut providers = Vec::new();
+    let mut stale_checks: Vec<(ProviderId, HashSet<String>)> = Vec::new();
+    for batch in results {
+        let mut keys = HashSet::with_capacity(batch.items.len());
+        for (s, changed) in batch.items {
+            cache_changed |= changed;
+            keys.insert(s.key());
+            providers.push(s);
+        }
+        if batch.probed {
+            stale_checks.push((batch.id, keys));
+        }
+    }
+    if !stale_checks.is_empty() {
+        let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, keys) in stale_checks {
+            cache_changed |= prune_stale_accounts(&mut cache, id, &keys, skip_accounts);
+        }
+    }
     if cache_changed {
         persist_last_good();
     }
@@ -655,5 +723,62 @@ mod tests {
             with_last_good(err_snap, &mut c2, now).status,
             ProviderStatus::Error
         );
+    }
+
+    #[test]
+    fn prune_stale_accounts_drops_signed_out_keeps_hidden_and_other_providers() {
+        let mut active = snapshot_account(ProviderId::Claude, "active".into(), "Active".into());
+        active.status = ProviderStatus::Connected;
+        let mut signed_out =
+            snapshot_account(ProviderId::Claude, "gone".into(), "Gone".into());
+        signed_out.status = ProviderStatus::Connected;
+        let mut hidden_gone =
+            snapshot_account(ProviderId::Claude, "hidden".into(), "Hidden".into());
+        hidden_gone.status = ProviderStatus::Connected;
+        let mut other = snapshot(ProviderId::Codex);
+        other.status = ProviderStatus::Connected;
+
+        let mut cache = HashMap::from([
+            (active.key(), active.clone()),
+            (signed_out.key(), signed_out),
+            (hidden_gone.key(), hidden_gone.clone()),
+            (other.key(), other.clone()),
+        ]);
+        let returned = HashSet::from([active.key()]);
+        let skip_accounts = HashSet::from([hidden_gone.key()]);
+        assert!(prune_stale_accounts(
+            &mut cache,
+            ProviderId::Claude,
+            &returned,
+            &skip_accounts
+        ));
+        assert!(!cache.contains_key("claude:gone"));
+        assert!(cache.contains_key(&active.key()));
+        assert!(cache.contains_key(&hidden_gone.key()));
+        assert!(cache.contains_key(&other.key()));
+        assert!(!prune_stale_accounts(
+            &mut cache,
+            ProviderId::Claude,
+            &returned,
+            &skip_accounts
+        ));
+    }
+
+    #[test]
+    fn load_cache_clamps_out_of_range_bars_and_epoch_rejects_nonpositive() {
+        let mut s = snapshot(ProviderId::Kiro);
+        s.status = ProviderStatus::Connected;
+        s.bars.push(UsageBar {
+            label: "Credits".into(),
+            used_percent: 250.0,
+            resets_at: None,
+            detail: None,
+        });
+        let loaded = load_cache(&serde_json::to_value(HashMap::from([(s.key(), s)])).unwrap());
+        assert_eq!(loaded["kiro"].bars[0].used_percent, 100.0);
+
+        assert!(epoch(&serde_json::json!(0)).is_none());
+        assert!(epoch(&serde_json::json!(-500)).is_none());
+        assert_eq!(number(&serde_json::json!("  42.5 ")), Some(42.5));
     }
 }

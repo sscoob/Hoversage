@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-16
+
+### Fixed
+
+- **Zero-Idle-CPU & Direct2D Resilience:**
+  - Fixed an `f32` ULP stall in `AnimState::scalar` where large values like `TotalTokensVal` (`>= 131K` tokens) could never converge within `0.004`, preventing the animation loop from settling to `0%` idle CPU.
+  - Added full `D2DERR_RECREATE_TARGET` device-lost recovery, zero-dimension/DPI guards, reusable `ID2D1DCRenderTarget` + `BrushSet` across resizes, per-renderer zero-alloc text-width cache, and `NaN`/Inf/negative-`dt` guards across `renderer.rs`, `anim.rs`, and `icons.rs`.
+  - Fixed `WM_PRINTCLIENT` rendering into the caller-supplied `HDC` instead of `render_hwnd`.
+- **Win32 Window, Mixed-DPI, Tray & Lifecycle:**
+  - Fixed mixed-DPI header drags falsely locking `custom_height_dip`, initial open / double-click DPI mismatches, `WM_DPICHANGED` monitor lookup (`MonitorFromRect`), and added `WM_DISPLAYCHANGE` re-clamping.
+  - Added `SetCapture`/`ReleaseCapture`/`WM_CAPTURECHANGED` handling, `RefreshSignal` drop guard so background worker panics cannot wedge `is_refreshing`, `WM_POWERBROADCAST` sleep/wake timer reset, `NIM_ADD` fallback when `NIM_MODIFY` fails, `RegCreateKeyExW` for autostart, and `NaN`/bounds guards in `icon.rs` and `tray.rs`.
+- **Core, Config, Caching & Thread Safety:**
+  - Added partial-JSON corruption recovery and field sanitization in `config.rs` plus `sync_all()` + 4-attempt atomic rename retries.
+  - Added `PERSIST_LOCK` serialization around `last_good.json` and `antigravity_last.json` writes, stale multi-account cache pruning, thread panic preservation in `t3.rs` and `antigravity.rs`, `NaN`-safe `remaining_percent` / `tightest` / `format_percent` (`0.5 -> 1`), and empty-bar `RateLimited` tooltips.
+- **Provider Hardening, Token Accuracy & FFI Safety:**
+  - Added RAII FFI guards (`LibGuard`, `DbGuard`, `StmtGuard`) and empty-SQL safety in `sqlite.rs`, plus `CredGuard` and NUL-trimmed UTF-16LE decoding in `vibe.rs`.
+  - Bounded HTTP JSON response bodies, local JSON reads (`32 MiB`), JSONL lines (`32 MiB` + UTF-8 BOM stripping), and task/session caches (`4096` entries); prevented transient I/O errors from poisoning token caches.
+  - Fixed Antigravity `NotDetected` bar leakage & redundant disk writes, Claude/Codex `Retry-After` 429 backoff + CRLF header validation + JWT `account_id` fallback, Gemini OAuth 401 refresh-retry + minified JS client parsing, Copilot safe `gh.exe` resolution + bounded concurrent stdout drain, Cursor expired-session mapping & strict 3-segment JWT check, Kiro token selection & bonus pool ordering, regional HTTP-200 JSON auth fallbacks in `balance.rs`, and SQLite timestamp/type coercion + Cline/Kilo dual-install token merging in `localdb.rs`/`roo.rs`/`cline.rs`.
+
+### Changed
+
+- **Codebase Refactoring & Test Coverage:**
+  - Extracted shared `logs::LogCache<T>`, `win_util::ComGuard`, `balance::{clean_token, read_json_body, bounded_response, clean_zero}`, `roo::{clean_usd, merge_tokens}`, and unified Settings provider toggle & card shell helpers in `renderer.rs`.
+  - Expanded the unit test suite from `73` to `112` tests covering Win32/DPI, Direct2D/animation settling, config corruption recovery, SQLite FFI safety, and provider edge cases.
+
 ## [0.14.0] - 2026-12-16
 
 ### Changed

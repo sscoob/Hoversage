@@ -12,10 +12,13 @@ use crate::ui::renderer::{
 };
 use crate::win_util::{
     copy_text, dip_point, dpi_for_window, fit_popup, open_url, query_reduced_motion,
-    set_app_user_model_id, set_window_opacity, system_theme, window_exe, work_area,
+    set_app_user_model_id, set_window_opacity, system_theme, window_exe, work_area, ComGuard,
 };
 use chrono::Utc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -27,10 +30,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HDC,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, HDC, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -38,10 +40,10 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6,
+    VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
@@ -49,9 +51,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    DestroyWindow, DispatchMessageW, EndMenu, FindWindowW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTBOTTOM, HTCAPTION, HTCLIENT,
@@ -59,14 +61,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NULL, WM_PAINT, WM_POWERBROADCAST, WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
+    WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 const CLASS_NAME: PCWSTR = w!("HoversageFlyoutWindow");
@@ -139,11 +141,21 @@ impl Drop for MutexHandle {
     }
 }
 
-struct ComGuard;
-impl Drop for ComGuard {
+struct RefreshSignal {
+    hwnd_raw: isize,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for RefreshSignal {
     fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
         unsafe {
-            CoUninitialize();
+            let _ = PostMessageW(
+                HWND(self.hwnd_raw as *mut core::ffi::c_void),
+                WM_APP_DATA_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
@@ -170,6 +182,7 @@ struct AppState {
     config: AppConfig,
     report: UsageReport,
     shared_result: Arc<Mutex<Option<UsageReport>>>,
+    refresh_done: Arc<AtomicBool>,
     is_refreshing: bool,
     refresh_queued: bool,
     view: ViewMode,
@@ -191,7 +204,7 @@ struct AppState {
     hit_zones: Vec<HitZone>,
     tracking_mouse: bool,
     syncing_style: bool,
-    sizing_start_h: Option<i32>,
+    sizing_start_h_dip: Option<f32>,
     tray_icon: Option<HICON>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
@@ -223,6 +236,24 @@ struct AppState {
 impl AppState {
     fn dpi(&self) -> f32 {
         dpi_for_window(self.hwnd)
+    }
+
+    fn z_order(&self) -> HWND {
+        if self.config.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        }
+    }
+
+    fn kill_timer(&self, id: usize) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, id);
+        }
+    }
+
+    fn is_visible_unminimized(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
     fn sync_dwm_style(&self) {
@@ -289,11 +320,7 @@ impl AppState {
                 }
                 self.syncing_style = false;
             }
-            let z = if self.config.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
+            let z = self.z_order();
             let _ = SetWindowPos(
                 self.hwnd,
                 z,
@@ -327,9 +354,7 @@ impl AppState {
             self.opacity_anim = (target, target, Instant::now());
             set_window_opacity(self.hwnd, target.round() as u8);
             if self.opacity_timer_on {
-                unsafe {
-                    let _ = KillTimer(self.hwnd, TIMER_OPACITY_ID);
-                }
+                self.kill_timer(TIMER_OPACITY_ID);
                 self.opacity_timer_on = false;
             }
             return;
@@ -416,6 +441,9 @@ impl AppState {
                 continue;
             }
             for bar in &p.bars {
+                if !bar.used_percent.is_finite() {
+                    continue;
+                }
                 peak = Some(peak.map_or(bar.used_percent, |cur| cur.max(bar.used_percent)));
             }
         }
@@ -511,25 +539,10 @@ impl AppState {
 
     /// Refresh shortly after the next visible limit resets, clearing any stale earlier timer.
     fn schedule_reset_refresh(&self) {
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_SOON_ID);
-        }
-        let now = Utc::now();
-        let next = self
-            .report
-            .providers
-            .iter()
-            .filter(|p| !self.config.is_snapshot_hidden(p))
-            .flat_map(|p| p.bars.iter().filter_map(|b| b.resets_at))
-            .filter(|r| *r > now)
-            .min();
-        let regular_ms = self.config.refresh_interval_secs.clamp(30, 3600) as i64 * 1000;
-        if let Some(ms) = next
-            .map(|r| (r - now).num_milliseconds() + 20_000)
-            .filter(|ms| *ms < regular_ms)
-        {
+        self.kill_timer(TIMER_SOON_ID);
+        if let Some(ms) = next_reset_refresh_delay_ms(&self.report, &self.config, Utc::now()) {
             unsafe {
-                SetTimer(self.hwnd, TIMER_SOON_ID, ms.max(5_000) as u32, None);
+                SetTimer(self.hwnd, TIMER_SOON_ID, ms, None);
             }
         }
     }
@@ -629,13 +642,21 @@ impl AppState {
         }
 
         unsafe {
-            if needs_add {
-                let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
-                if ok {
-                    self.tray_added = true;
-                }
+            let mut ok = if needs_add {
+                Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
             } else {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+            };
+            if !needs_add && !ok {
+                // Explorer may have restarted without delivering TaskbarCreated; re-add cleanly.
+                self.tray_added = false;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                let tip = self.build_tooltip();
+                crate::win_util::copy_wide(&mut nid.szTip, &tip);
+                ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            }
+            if ok {
+                self.tray_added = true;
             }
             if let Some(old) = old_icon {
                 let _ = DestroyIcon(old);
@@ -676,22 +697,17 @@ impl AppState {
             return;
         }
         let shared = Arc::clone(&self.shared_result);
+        let done = Arc::clone(&self.refresh_done);
+        done.store(false, Ordering::Release);
         let hwnd_raw = self.hwnd.0 as isize;
         let hidden = self.config.hidden_providers.clone();
         let hidden_accounts = self.config.hidden_accounts.clone();
         let aliases = self.config.hidden_profile_aliases.clone();
 
         let worker = std::thread::Builder::new().spawn(move || {
+            let _signal = RefreshSignal { hwnd_raw, done };
             let report = providers::fetch_all(&hidden, &hidden_accounts, &aliases);
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut core::ffi::c_void),
-                    WM_APP_DATA_READY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
         });
         match worker {
             Ok(_) => {
@@ -710,6 +726,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let finished = self.refresh_done.swap(false, Ordering::AcqRel);
         if let Some(report) = report {
             let crossed = report_text::crossings(
                 &self.report,
@@ -723,10 +740,20 @@ impl AppState {
             self.alert(&crossed);
             self.schedule_reset_refresh();
             self.add_or_update_tray(false);
-            if unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
-                self.position_and_resize(Place::Keep, false);
+            if self.is_visible_unminimized() {
+                if self.sizing_start_h_dip.is_none() {
+                    self.position_and_resize(Place::Keep, false);
+                }
                 self.request_repaint();
             }
+            if self.refresh_queued {
+                self.refresh_queued = false;
+                self.trigger_refresh(false);
+            }
+        } else if finished && self.is_refreshing {
+            self.is_refreshing = false;
+            self.add_or_update_tray(false);
+            self.request_repaint();
             if self.refresh_queued {
                 self.refresh_queued = false;
                 self.trigger_refresh(false);
@@ -735,8 +762,8 @@ impl AppState {
     }
 
     fn reset_refresh_timer(&self) {
+        self.kill_timer(TIMER_REFRESH_ID);
         unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_REFRESH_ID);
             let ms = (self.config.refresh_interval_secs.clamp(30, 3600) as u32) * 1000;
             SetTimer(self.hwnd, TIMER_REFRESH_ID, ms, None);
         }
@@ -826,11 +853,7 @@ impl AppState {
                 }
             };
 
-            let z = if self.config.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
+            let z = self.z_order();
             let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
             let _ = SetWindowPos(self.hwnd, z, x, y, phys_w, phys_h, flags);
             self.sync_dwm_style();
@@ -871,12 +894,14 @@ impl AppState {
         self.renderer.restart_intro();
         self.renderer.snap_scroll(0.0);
         self.sync_window_styles(false);
-        self.position_and_resize(
-            Place::Open {
-                cursor: anchor_cursor,
-            },
-            true,
-        );
+        let place = Place::Open {
+            cursor: anchor_cursor,
+        };
+        let prev_dpi = self.dpi();
+        self.position_and_resize(place, true);
+        if (self.dpi() - prev_dpi).abs() > 0.5 {
+            self.position_and_resize(place, false);
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
@@ -900,11 +925,11 @@ impl AppState {
         self.filter_active = false;
         self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
+        self.flash = None;
+        self.kill_timer(TIMER_FLASH_ID);
         self.set_anim_interval(0);
         if self.opacity_timer_on {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_OPACITY_ID);
-            }
+            self.kill_timer(TIMER_OPACITY_ID);
             self.opacity_timer_on = false;
         }
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~4 MB)
@@ -1050,19 +1075,20 @@ impl AppState {
             let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, w!("Check for Updates"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
 
+            let hwnd = self.hwnd;
             let mut pt = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
     }
@@ -1243,10 +1269,13 @@ impl AppState {
             }
             UiAction::ToggleAutostart => {
                 let target = !self.autostart_enabled;
-                if autostart::set_enabled(target).is_ok() {
-                    self.autostart_enabled = autostart::is_enabled();
+                match autostart::set_enabled(target) {
+                    Ok(()) => {
+                        self.autostart_enabled = autostart::is_enabled();
+                        self.request_repaint();
+                    }
+                    Err(_) => self.show_flash("Could not update Startup setting"),
                 }
-                self.request_repaint();
             }
             UiAction::ToggleShortcut => {
                 let target = !self.shortcut_enabled;
@@ -1395,7 +1424,7 @@ impl AppState {
         }
     }
 
-    fn paint_to_dc(&mut self, hdc: HDC) {
+    fn paint_to_dc(&mut self, hdc: HDC, use_hwnd: bool) {
         unsafe {
             let mut rc = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -1427,18 +1456,21 @@ impl AppState {
                     .map(|(text, at)| (text.as_str(), at.elapsed().as_secs_f32())),
             };
 
-            if let Ok(outcome) = self
-                .renderer
-                .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
-                .or_else(|_| self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
-            {
+            let render_res = if use_hwnd {
+                self.renderer
+                    .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
+                    .or_else(|_| self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
+            } else {
+                self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state)
+            };
+
+            if let Ok(outcome) = render_res {
                 self.hit_zones = outcome.hit_zones;
                 self.content_height = outcome.content_height;
                 self.viewport_height = outcome.viewport_height;
                 let max_scroll = (self.content_height - self.viewport_height).max(0.0);
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
-                let visible =
-                    IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool();
+                let visible = self.is_visible_unminimized();
                 let ms = if !visible {
                     0
                 } else if outcome.animating || outcome.ambient {
@@ -1451,6 +1483,7 @@ impl AppState {
                 self.set_anim_interval(ms);
             } else {
                 self.hit_zones.clear();
+                self.set_anim_interval(0);
             }
         }
     }
@@ -1459,7 +1492,7 @@ impl AppState {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(self.hwnd, &mut ps);
-            self.paint_to_dc(hdc);
+            self.paint_to_dc(hdc, true);
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
@@ -1554,10 +1587,8 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             None
         };
 
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .map_err(|e| format!("COM init failed: {e}"))?;
-        let _com_guard = ComGuard;
+        let _com_guard =
+            ComGuard::init_apartment().map_err(|e| format!("COM init failed: {e}"))?;
 
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let cursors = CachedCursors::load();
@@ -1609,6 +1640,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             config,
             report,
             shared_result: Arc::new(Mutex::new(None)),
+            refresh_done: Arc::new(AtomicBool::new(false)),
             is_refreshing: false,
             refresh_queued: false,
             view: ViewMode::Dashboard,
@@ -1630,7 +1662,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             hit_zones: Vec::new(),
             tracking_mouse: false,
             syncing_style: false,
-            sizing_start_h: None,
+            sizing_start_h_dip: None,
             tray_icon: None,
             win_icon_big: None,
             win_icon_small: None,
@@ -1673,19 +1705,21 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
-        let app = &mut *state_ptr;
-        app.hwnd = hwnd;
-        app.resolve_theme();
-        app.sync_dwm_style();
-        app.apply_opacity();
-        app.add_or_update_tray(true);
-        app.sync_hotkey(false);
-        app.reset_refresh_timer();
-        SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
-        app.trigger_refresh(false);
+        {
+            let app = &mut *state_ptr;
+            app.hwnd = hwnd;
+            app.resolve_theme();
+            app.sync_dwm_style();
+            app.apply_opacity();
+            app.add_or_update_tray(true);
+            app.sync_hotkey(false);
+            app.reset_refresh_timer();
+            SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
+            app.trigger_refresh(false);
 
-        if options.open_on_start {
-            app.show_popup(false);
+            if options.open_on_start {
+                app.show_popup(false);
+            }
         }
 
         let mut msg = MSG::default();
@@ -1737,6 +1771,7 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
     if state.replace_msg != 0 && msg == state.replace_msg {
+        let _ = EndMenu();
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
@@ -1759,6 +1794,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
+                state.tracking_mouse = false;
+                if state.opacity_timer_on {
+                    state.kill_timer(TIMER_OPACITY_ID);
+                    state.opacity_timer_on = false;
+                }
                 state.set_anim_interval(0);
                 state.renderer.discard_target();
             } else {
@@ -1786,11 +1826,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_PRINTCLIENT => {
-            state.paint_to_dc(HDC(wparam.0 as *mut core::ffi::c_void));
+            state.paint_to_dc(HDC(wparam.0 as *mut core::ffi::c_void), false);
             LRESULT(0)
         }
         WM_HOTKEY => {
             if wparam.0 == HOTKEY_TOGGLE_ID as usize {
+                let _ = EndMenu();
                 state.toggle_popup(false);
             }
             LRESULT(0)
@@ -1857,7 +1898,8 @@ unsafe extern "system" fn wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 MENU_OPEN => {
-                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    if state.is_visible_unminimized() {
+                        state.keep_open = false;
                         state.hide_popup();
                     } else {
                         state.show_popup(false);
@@ -1903,27 +1945,53 @@ unsafe extern "system" fn wnd_proc(
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
                 state.last_deactivated_at = Some(Instant::now());
+                if state.pressed_action.take().is_some() {
+                    let _ = ReleaseCapture();
+                }
                 if state.config.auto_hide_on_blur {
                     state.hide_popup();
                 } else {
                     state.apply_opacity();
+                    state.request_repaint();
                 }
+            } else {
+                state.last_deactivated_at = None;
             }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            let old_rm = state.reduced_motion;
             state.reduced_motion = query_reduced_motion(state.force_reduced_motion);
-            if state.resolve_theme() {
+            let theme_changed = state.resolve_theme();
+            let rm_changed = state.reduced_motion != old_rm;
+            if theme_changed {
                 state.sync_dwm_style();
+            }
+            if theme_changed || rm_changed {
                 state.add_or_update_tray(false);
+                if rm_changed {
+                    state.apply_opacity();
+                }
+                state.request_repaint();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DISPLAYCHANGE => {
+            if state.is_visible_unminimized() && state.sizing_start_h_dip.is_none() {
+                state.position_and_resize(Place::Keep, false);
                 state.request_repaint();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_POWERBROADCAST => {
+            const PBT_APMRESUMESUSPEND: usize = 0x07;
             const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
-            if wparam.0 == PBT_APMRESUMEAUTOMATIC {
+            if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                state.reset_refresh_timer();
                 SetTimer(hwnd, TIMER_SOON_ID, 6_000, None);
+                if state.is_visible_unminimized() {
+                    state.request_repaint();
+                }
             }
             LRESULT(1)
         }
@@ -1933,7 +2001,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ch) = char::from_u32(code) {
                     if state.suppress_next_filter_char {
                         state.suppress_next_filter_char = false;
-                        if ch == '/' {
+                        if !ch.is_control() {
                             return LRESULT(0);
                         }
                     }
@@ -1968,6 +2036,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     k if k == VK_RETURN.0 => {
                         state.filter_active = false;
+                        if state.filter_query.is_empty() {
+                            state.position_and_resize(Place::Keep, false);
+                        }
                         state.request_repaint();
                         return LRESULT(0);
                     }
@@ -2063,6 +2134,9 @@ unsafe extern "system" fn wnd_proc(
                             state.hit_zones.iter().any(|zone| zone.action == *action)
                         }) {
                             state.handle_action(action);
+                            if k == VK_SPACE.0 && action == UiAction::FocusFilter {
+                                state.suppress_next_filter_char = true;
+                            }
                         }
                     }
                 }
@@ -2145,8 +2219,13 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = dip_point(hwnd, lparam);
             let hit = state.hit_test_action(x, y).map(|(_, a)| a);
             state.pressed_action = hit;
-            if hit.is_none() && state.filter_active {
+            if hit.is_some() {
+                let _ = SetCapture(hwnd);
+            } else if state.filter_active {
                 state.filter_active = false;
+                if state.filter_query.is_empty() {
+                    state.position_and_resize(Place::Keep, false);
+                }
             }
             state.request_repaint();
             LRESULT(0)
@@ -2155,6 +2234,9 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = dip_point(hwnd, lparam);
             let clicked = state.hit_test_action(x, y).map(|(_, a)| a);
             let pressed = state.pressed_action.take();
+            if pressed.is_some() {
+                let _ = ReleaseCapture();
+            }
             if let Some(action) = clicked.filter(|action| pressed == Some(*action)) {
                 state.handle_action(action);
             } else if pressed.is_some() {
@@ -2190,24 +2272,26 @@ unsafe extern "system" fn wnd_proc(
             }
             hit
         }
-        WM_CANCELMODE => {
-            state.pressed_action = None;
-            state.request_repaint();
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if state.pressed_action.take().is_some() {
+                state.request_repaint();
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ENTERSIZEMOVE => {
             let mut r = RECT::default();
-            state.sizing_start_h = GetWindowRect(hwnd, &mut r).ok().map(|()| r.bottom - r.top);
+            state.sizing_start_h_dip = GetWindowRect(hwnd, &mut r)
+                .ok()
+                .map(|()| (r.bottom - r.top) as f32 * 96.0 / state.dpi());
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            let start_h = state.sizing_start_h.take();
+            let start_h_dip = state.sizing_start_h_dip.take();
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 state.config.popup_pos = Some((r.left, r.bottom));
-                let phys_h = r.bottom - r.top;
-                if start_h.is_some_and(|h0| (phys_h - h0).abs() > 2) {
-                    let h_dip = (phys_h as f32) * 96.0 / state.dpi();
+                let h_dip = (r.bottom - r.top) as f32 * 96.0 / state.dpi();
+                if start_h_dip.is_some_and(|h0| (h_dip - h0).abs() > 2.0) {
                     state.config.custom_height_dip =
                         Some(h_dip.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP));
                 }
@@ -2223,7 +2307,11 @@ unsafe extern "system" fn wnd_proc(
             state.config.popup_pos = None;
             state.config.custom_height_dip = None;
             state.config.save();
+            let prev_dpi = state.dpi();
             state.position_and_resize(Place::Open { cursor: false }, false);
+            if (state.dpi() - prev_dpi).abs() > 0.5 {
+                state.position_and_resize(Place::Open { cursor: false }, false);
+            }
             state.show_flash("Reset window position & size");
             LRESULT(0)
         }
@@ -2240,24 +2328,14 @@ unsafe extern "system" fn wnd_proc(
                     state.filter_active,
                     &state.filter_query,
                 );
-                let work = work_area(MonitorFromPoint(
-                    POINT {
-                        x: r.left,
-                        y: r.top,
-                    },
-                    MONITOR_DEFAULTTONEAREST,
-                ));
+                let work = work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
                 let (phys_w, phys_h) = fit_popup(
                     work,
                     (POPUP_WIDTH_DIP * scale).round() as i32,
                     (desired_h_dip * scale).round() as i32,
                     0,
                 );
-                let z = if state.config.always_on_top {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                };
+                let z = state.z_order();
                 let _ = SetWindowPos(
                     hwnd,
                     z,
@@ -2279,18 +2357,107 @@ unsafe extern "system" fn wnd_proc(
                 let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                 state.hotkey_registered = false;
             }
-            let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
-            let _ = KillTimer(hwnd, TIMER_TICK_ID);
-            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
-            let _ = KillTimer(hwnd, TIMER_ICON_ID);
-            let _ = KillTimer(hwnd, TIMER_SOON_ID);
-            let _ = KillTimer(hwnd, TIMER_FLASH_ID);
-            let _ = KillTimer(hwnd, TIMER_OPACITY_ID);
+            for id in [
+                TIMER_REFRESH_ID,
+                TIMER_TICK_ID,
+                TIMER_ANIM_ID,
+                TIMER_ICON_ID,
+                TIMER_SOON_ID,
+                TIMER_FLASH_ID,
+                TIMER_OPACITY_ID,
+            ] {
+                state.kill_timer(id);
+            }
             state.remove_tray();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn next_reset_refresh_delay_ms(
+    report: &UsageReport,
+    config: &AppConfig,
+    now: chrono::DateTime<Utc>,
+) -> Option<u32> {
+    let next = report
+        .providers
+        .iter()
+        .filter(|p| !config.is_snapshot_hidden(p))
+        .flat_map(|p| p.bars.iter().filter_map(|b| b.resets_at))
+        .filter(|r| *r > now)
+        .min()?;
+    let regular_ms = config.refresh_interval_secs.clamp(30, 3600) as i64 * 1000;
+    let ms = (next - now).num_milliseconds().saturating_add(20_000);
+    (ms < regular_ms).then(|| ms.max(5_000) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ProviderId, ProviderSnapshot, UsageBar};
+    use chrono::Duration;
+
+    fn snap_with_reset(id: ProviderId, resets_at: Option<chrono::DateTime<Utc>>) -> ProviderSnapshot {
+        ProviderSnapshot {
+            id,
+            account_id: None,
+            account_label: None,
+            profile_aliases: None,
+            name: id.display_name().into(),
+            status: ProviderStatus::Connected,
+            plan: None,
+            badge: None,
+            bars: resets_at
+                .map(|r| {
+                    vec![UsageBar {
+                        label: "5h".into(),
+                        used_percent: 50.0,
+                        resets_at: Some(r),
+                        detail: None,
+                    }]
+                })
+                .unwrap_or_default(),
+            local_tokens: None,
+            note: None,
+            fetched_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn reset_refresh_delay_ignores_hidden_past_and_far_future_resets() {
+        let now = Utc::now();
+        let cfg = AppConfig {
+            refresh_interval_secs: 120,
+            hidden_providers: [ProviderId::Claude].into_iter().collect(),
+            ..AppConfig::default()
+        };
+
+        let report = UsageReport {
+            providers: vec![
+                snap_with_reset(ProviderId::Claude, Some(now + Duration::seconds(15))),
+                snap_with_reset(ProviderId::Codex, Some(now - Duration::seconds(10))),
+                snap_with_reset(ProviderId::Kiro, Some(now + Duration::seconds(45))),
+                snap_with_reset(ProviderId::Cursor, Some(now + Duration::days(3650))),
+            ],
+            updated_at: now,
+        };
+        assert_eq!(next_reset_refresh_delay_ms(&report, &cfg, now), Some(65_000));
+
+        // Very imminent reset is clamped to at least 5 seconds.
+        let imminent = UsageReport {
+            providers: vec![snap_with_reset(ProviderId::Codex, Some(now + Duration::seconds(1)))],
+            updated_at: now,
+        };
+        assert_eq!(next_reset_refresh_delay_ms(&imminent, &cfg, now), Some(21_000));
+
+        // Reset beyond regular interval returns None.
+        let later = UsageReport {
+            providers: vec![snap_with_reset(ProviderId::Codex, Some(now + Duration::seconds(110)))],
+            updated_at: now,
+        };
+        assert_eq!(next_reset_refresh_delay_ms(&later, &cfg, now), None);
     }
 }
