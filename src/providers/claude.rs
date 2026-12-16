@@ -65,7 +65,7 @@ pub(super) fn fetch_all(
         aliases,
         claude_creds_dir,
         |dir| {
-            let data = read(&dir.join(".credentials.json"))?;
+            let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
             string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
         },
     );
@@ -114,37 +114,88 @@ fn is_token_expired(oauth: &Value, now: DateTime<Utc>) -> bool {
     epoch(&oauth["expiresAt"]).is_some_and(|exp| exp <= now)
 }
 
-fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let creds = read(&claude_dir.join(".credentials.json")).unwrap_or_default();
-    let oauth = &creds["claudeAiOauth"];
-    let Some(token) = string(&oauth["accessToken"]) else {
-        return Ok(());
-    };
-    if token.bytes().any(|b| b == b'\r' || b == b'\n') {
-        return Err(EXPIRED);
-    }
-    s.plan = string(&oauth["subscriptionType"]).and_then(|raw| {
-        let lower = raw.to_ascii_lowercase();
-        let label = if lower == "pro" {
+fn parse_plan(oauth: &Value) -> Option<String> {
+    if let Some(raw) = string(&oauth["subscriptionType"]) {
+        let lower = raw.trim().to_ascii_lowercase();
+        let label = if lower == "pro" || lower.starts_with("pro_") || lower == "claude_pro" {
             "Pro"
-        } else if lower == "max" || lower.starts_with("max_") {
+        } else if lower == "max" || lower.starts_with("max_") || lower == "claude_max" {
             "Max"
-        } else if lower == "team" {
+        } else if lower == "team" || lower.starts_with("team_") || lower == "claude_team" {
             "Team"
-        } else if lower == "enterprise" {
+        } else if lower == "enterprise"
+            || lower.starts_with("enterprise_")
+            || lower == "claude_enterprise"
+        {
             "Enterprise"
+        } else if lower == "free" {
+            "Free"
         } else {
             return None;
         };
-        Some(label.to_owned())
-    });
+        return Some(label.to_owned());
+    }
+    let tier = string(&oauth["rateLimitTier"])?.trim().to_ascii_lowercase();
+    if tier.contains("_max") {
+        Some("Max".into())
+    } else if tier.contains("_team") {
+        Some("Team".into())
+    } else if tier.contains("raven") || tier.contains("enterprise") {
+        Some("Enterprise".into())
+    } else {
+        None
+    }
+}
+
+fn call_usage(a: &Agent, token: &str, now: DateTime<Utc>) -> std::result::Result<Value, (&'static str, Option<u64>)> {
+    claude_response(
+        auth(
+            a.get("https://api.anthropic.com/api/oauth/usage"),
+            token,
+            "claude-code/2.1.0",
+        )
+        .set("anthropic-beta", "oauth-2025-04-20")
+        .call(),
+        now,
+    )
+}
+
+fn valid_fresh_token(path: &Path, prev_token: &str, now: DateTime<Utc>) -> Option<(String, Option<String>)> {
+    let creds = t3::read_stable_json(path)?;
+    let oauth = &creds["claudeAiOauth"];
+    let tok = string(&oauth["accessToken"])?;
+    if tok == prev_token || tok.bytes().any(|b| b == b'\r' || b == b'\n') || is_token_expired(oauth, now) {
+        return None;
+    }
+    Some((tok.to_owned(), parse_plan(oauth)))
+}
+
+fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
+    let creds_path = claude_dir.join(".credentials.json");
+    let creds = t3::read_stable_json(&creds_path).unwrap_or_default();
+    let oauth = &creds["claudeAiOauth"];
+    let Some(initial_token) = string(&oauth["accessToken"]) else {
+        return Ok(());
+    };
+    if initial_token.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(EXPIRED);
+    }
+    s.plan = parse_plan(oauth);
     let today = Local::now().date_naive();
     s.local_tokens = Some(scan_claude_logs(&claude_dir.join("projects"), today));
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
     let now = Utc::now();
+    let mut token = initial_token.to_owned();
     if is_token_expired(oauth, now) {
-        return Err(EXPIRED);
+        if let Some((fresh, plan)) = valid_fresh_token(&creds_path, &token, now) {
+            token = fresh;
+            if plan.is_some() {
+                s.plan = plan;
+            }
+        } else {
+            return Err(EXPIRED);
+        }
     }
     // Back off per account after a rate limit: 5, 10, 20, then 30 minutes (or Retry-After).
     let key = s.key();
@@ -159,16 +210,15 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
             return Err("Too many requests");
         }
     }
-    let data = claude_response(
-        auth(
-            a.get("https://api.anthropic.com/api/oauth/usage"),
-            token,
-            "claude-code/2.1.0",
-        )
-        .set("anthropic-beta", "oauth-2025-04-20")
-        .call(),
-        now,
-    );
+    let mut data = call_usage(a, &token, now);
+    if matches!(data, Err(("Account access denied", _))) {
+        if let Some((fresh, plan)) = valid_fresh_token(&creds_path, &token, Utc::now()) {
+            if plan.is_some() {
+                s.plan = plan;
+            }
+            data = call_usage(a, &fresh, Utc::now());
+        }
+    }
     {
         let mut backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
         match &data {
@@ -259,12 +309,31 @@ fn parse(data: &Value, s: &mut ProviderSnapshot) -> Result<()> {
             continue;
         }
         let precise = number(&item["utilization_precise"]);
-        if let Some(p) = number(&item["utilization"]).or_else(|| precise.map(f64::round)) {
+        let used_cents = number(&item["used_credits"]).filter(|n| *n >= 0.0);
+        let limit_cents = number(&item["monthly_limit"]).filter(|n| *n > 0.0);
+        let util = number(&item["utilization"])
+            .or_else(|| precise.map(f64::round))
+            .or_else(|| {
+                (key == "extra_usage")
+                    .then(|| Some((used_cents? / limit_cents?) * 100.0))
+                    .flatten()
+            });
+        if let Some(p) = util {
             limited |= matches!(key, "five_hour" | "seven_day") && precise.unwrap_or(p) >= 99.5;
-            s.bars.push(bar(label, p, epoch(&item["resets_at"])));
+            let mut b = bar(label, p, epoch(&item["resets_at"]));
+            if key == "extra_usage" {
+                if let (Some(used), Some(limit)) = (used_cents, limit_cents) {
+                    b.detail = Some(format!("${:.2}/${:.2}", used / 100.0, limit / 100.0));
+                }
+            }
+            s.bars.push(b);
+        } else if key == "extra_usage" {
+            if let Some(used) = used_cents.filter(|n| *n > 0.0) {
+                s.badge = Some(format!("${:.2} extra", used / 100.0));
+            }
         }
     }
-    if s.bars.is_empty() && !limited {
+    if s.bars.is_empty() && s.badge.is_none() && !limited {
         return Err(INVALID);
     }
     s.status = if limited {
@@ -396,5 +465,95 @@ mod tests {
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
         let huge = ureq::Response::new(200, "OK", &big).unwrap();
         assert_eq!(claude_response(Ok(huge), now), Err((INVALID, None)));
+    }
+
+    #[test]
+    fn extra_usage_handles_null_utilization_cents_detail_and_uncapped_badge() {
+        let mut s = snapshot(ProviderId::Claude);
+        parse(
+            &json!({
+                "five_hour": {"utilization": 10},
+                "extra_usage": {
+                    "is_enabled": true,
+                    "monthly_limit": 5000,
+                    "used_credits": 1250,
+                    "utilization": null
+                }
+            }),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.bars.len(), 2);
+        assert_eq!(s.bars[1].label, "Extra Usage");
+        assert!((s.bars[1].used_percent - 25.0).abs() < 1e-9);
+        assert_eq!(s.bars[1].detail.as_deref(), Some("$12.50/$50.00"));
+
+        let mut uncapped = snapshot(ProviderId::Claude);
+        parse(
+            &json!({
+                "five_hour": {"utilization": 100},
+                "extra_usage": {
+                    "is_enabled": true,
+                    "monthly_limit": null,
+                    "used_credits": 340,
+                    "utilization": null
+                }
+            }),
+            &mut uncapped,
+        )
+        .unwrap();
+        assert_eq!(uncapped.bars.len(), 1);
+        assert_eq!(uncapped.badge.as_deref(), Some("$3.40 extra"));
+
+        let mut disabled = snapshot(ProviderId::Claude);
+        parse(
+            &json!({
+                "five_hour": {"utilization": 5},
+                "extra_usage": {"is_enabled": false, "monthly_limit": 5000, "used_credits": 1000, "utilization": 20}
+            }),
+            &mut disabled,
+        )
+        .unwrap();
+        assert_eq!(disabled.bars.len(), 1);
+        assert!(disabled.badge.is_none());
+    }
+
+    #[test]
+    fn plan_formatting_and_fresh_token_race_helper() {
+        assert_eq!(parse_plan(&json!({"subscriptionType": " Pro "})).as_deref(), Some("Pro"));
+        assert_eq!(parse_plan(&json!({"subscriptionType": "max_5x"})).as_deref(), Some("Max"));
+        assert_eq!(parse_plan(&json!({"subscriptionType": "claude_max"})).as_deref(), Some("Max"));
+        assert_eq!(parse_plan(&json!({"subscriptionType": "free"})).as_deref(), Some("Free"));
+        assert_eq!(
+            parse_plan(&json!({"rateLimitTier": "default_claude_max_20x"})).as_deref(),
+            Some("Max")
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "hs-claude-refresh-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let creds = root.join(".credentials.json");
+        let now = Utc::now();
+        std::fs::write(
+            &creds,
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-new",
+                    "expiresAt": (now + chrono::Duration::hours(1)).timestamp(),
+                    "subscriptionType": "max_20x"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            valid_fresh_token(&creds, "tok-old", now),
+            Some(("tok-new".into(), Some("Max".into())))
+        );
+        assert_eq!(valid_fresh_token(&creds, "tok-new", now), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

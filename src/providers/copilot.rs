@@ -22,18 +22,51 @@ fn stored_token(v: &Value) -> Option<&str> {
 }
 
 #[cfg(windows)]
+fn gh_candidates(
+    home: Option<&Path>,
+    env_fn: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(path) = env_fn("PATH") {
+        for dir in env::split_paths(&path).filter(|d| d.is_absolute()) {
+            push(dir.join("gh.exe"));
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = env_fn(var).filter(|v| !v.is_empty()) {
+            push(PathBuf::from(pf).join("GitHub CLI").join("gh.exe"));
+        }
+    }
+    if let Some(local) = env_fn("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let l = PathBuf::from(local);
+        push(l.join("Programs").join("GitHub CLI").join("gh.exe"));
+        push(l.join("Microsoft").join("WinGet").join("Links").join("gh.exe"));
+    }
+    if let Some(scoop) = env_fn("SCOOP")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join("scoop")))
+    {
+        push(scoop.join("shims").join("gh.exe"));
+        push(scoop.join("apps/gh/current/bin/gh.exe"));
+    }
+    if let Some(pd) = env_fn("ProgramData").filter(|v| !v.is_empty()) {
+        push(PathBuf::from(pd).join("chocolatey/bin/gh.exe"));
+    }
+    candidates
+}
+
+#[cfg(windows)]
 fn find_gh_exe() -> Option<PathBuf> {
-    env::var_os("PATH")
+    let home = dirs::home_dir();
+    gh_candidates(home.as_deref(), |k| env::var_os(k))
         .into_iter()
-        .flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("gh.exe"))
         .find(|p| p.is_file())
-        .or_else(|| {
-            env::var_os("ProgramFiles")
-                .map(|p| PathBuf::from(p).join("GitHub CLI").join("gh.exe"))
-                .filter(|p| p.is_file())
-        })
 }
 
 #[cfg(not(windows))]
@@ -147,12 +180,20 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
                 Some("Enterprise")
             } else if p.contains("business") {
                 Some("Business")
-            } else if p.contains("pro_plus") || p.contains("pro-plus") || p.contains("pro+") {
+            } else if p == "edu" || p.contains("education") || p.contains("student") {
+                Some("Edu")
+            } else if p.contains("pro_plus")
+                || p.contains("pro-plus")
+                || p.contains("pro plus")
+                || p.contains("pro+")
+            {
                 Some("Pro+")
             } else if p.contains("individual")
                 || p == "pro"
                 || p.ends_with("_pro")
+                || p.ends_with("-pro")
                 || p.starts_with("pro_")
+                || p.starts_with("pro-")
             {
                 Some("Pro")
             } else {
@@ -163,7 +204,7 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     let reset = [&v["quota_reset_date_utc"], &v["quota_reset_date"]]
         .into_iter()
         .find_map(|v| {
-            date(v).or_else(|| {
+            epoch(v).or_else(|| {
                 Some(
                     NaiveDate::parse_from_str(v.as_str()?.trim(), "%Y-%m-%d")
                         .ok()?
@@ -182,21 +223,21 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         if q["has_quota"] == false || q["unlimited"] == true {
             continue;
         }
-        let Some(entitlement) = number(&q["entitlement"]).filter(|n| *n > 0.0) else {
-            continue;
-        };
+        let entitlement = number(&q["entitlement"]).filter(|n| *n > 0.0);
         let remaining = number(&q["remaining"]).map(|r| r.max(0.0));
-        let Some(p) = number(&q["percent_remaining"])
-            .or_else(|| remaining.map(|r| r / entitlement * 100.0))
-        else {
+        let Some(p) = number(&q["percent_remaining"]).or_else(|| {
+            entitlement
+                .zip(remaining)
+                .map(|(ent, rem)| rem / ent * 100.0)
+        }) else {
             continue;
         };
         let mut b = bar(label, 100. - p, reset);
-        b.detail = remaining.map(|r| {
+        b.detail = entitlement.zip(remaining).map(|(ent, rem)| {
             format!(
                 "{}/{} left",
-                format_quota_num(r),
-                format_quota_num(entitlement)
+                format_quota_num(rem),
+                format_quota_num(ent)
             )
         });
         s.bars.push(b);
@@ -303,5 +344,42 @@ mod tests {
         assert_eq!(frac.plan.as_deref(), Some("Pro"));
         assert_eq!(frac.bars[0].detail.as_deref(), Some("19.50/300 left"));
         assert!((frac.bars[0].used_percent - 93.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_edu_plan_epoch_reset_percent_only_quota_and_windows_gh_paths() {
+        let mut s = snapshot(ProviderId::Copilot);
+        parse(
+            &json!({
+                "copilot_plan": "copilot_education",
+                "quota_reset_date_utc": 1798761600_i64,
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "has_quota": true,
+                        "percent_remaining": 40.0
+                    }
+                }
+            }),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.plan.as_deref(), Some("Edu"));
+        assert_eq!(s.bars.len(), 1);
+        assert_eq!(s.bars[0].used_percent, 60.0);
+        assert_eq!(s.bars[0].detail, None);
+        assert_eq!(s.bars[0].resets_at.unwrap().timestamp(), 1798761600);
+
+        #[cfg(windows)]
+        {
+            let candidates = gh_candidates(Some(Path::new(r"C:\Users\u")), |k| match k {
+                "LOCALAPPDATA" => Some(r"C:\Users\u\AppData\Local".into()),
+                "SCOOP" => Some(r"D:\Scoop".into()),
+                _ => None,
+            });
+            assert!(candidates.contains(&PathBuf::from(r"D:\Scoop\shims\gh.exe")));
+            assert!(candidates.contains(&PathBuf::from(
+                r"C:\Users\u\AppData\Local\Microsoft\WinGet\Links\gh.exe"
+            )));
+        }
     }
 }

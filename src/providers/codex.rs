@@ -76,7 +76,7 @@ pub(super) fn fetch_all(
         aliases,
         codex_auth_dir,
         |dir| {
-            let data = read(&dir.join("auth.json"))?;
+            let data = t3::read_stable_json(&dir.join("auth.json"))?;
             string(data.pointer("/tokens/access_token")?).map(str::to_owned)
         },
     );
@@ -140,15 +140,43 @@ fn resolve_account_id(creds: &Value) -> Option<String> {
         .filter(|id| !id.bytes().any(|b| b == b'\r' || b == b'\n'))
 }
 
+fn call_wham_usage(
+    a: &Agent,
+    token: &str,
+    account: Option<&str>,
+    now: DateTime<Utc>,
+) -> std::result::Result<Value, (&'static str, Option<u64>)> {
+    let mut req = auth(
+        a.get("https://chatgpt.com/backend-api/wham/usage"),
+        token,
+        "codex-cli",
+    );
+    if let Some(account_id) = account {
+        req = req.set("ChatGPT-Account-Id", account_id);
+    }
+    codex_response(req.call(), now)
+}
+
+fn refreshed_codex_creds(path: &Path, prev_token: &str) -> Option<(String, Option<String>)> {
+    let creds = t3::read_stable_json(path)?;
+    let tok = string(&creds["tokens"]["access_token"])?;
+    if tok == prev_token || tok.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    Some((tok.to_owned(), resolve_account_id(&creds)))
+}
+
 fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let creds = read(&codex_dir.join("auth.json")).unwrap_or_default();
-    let Some(token) = string(&creds["tokens"]["access_token"]) else {
+    let auth_path = codex_dir.join("auth.json");
+    let creds = t3::read_stable_json(&auth_path).unwrap_or_default();
+    let Some(initial_token) = string(&creds["tokens"]["access_token"]) else {
         return Ok(());
     };
-    if token.bytes().any(|b| b == b'\r' || b == b'\n') {
+    if initial_token.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(EXPIRED);
     }
-    let account = resolve_account_id(&creds);
+    let mut token = initial_token.to_owned();
+    let mut account = resolve_account_id(&creds);
     let today = Local::now().date_naive();
     let (summary, fallback) = scan_codex_logs(&codex_dir.join("sessions"), today);
     s.local_tokens = Some(summary);
@@ -166,16 +194,15 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
     let api_result = if rate_limited {
         Err("Too many requests")
     } else {
-        let mut req = auth(
-            a.get("https://chatgpt.com/backend-api/wham/usage"),
-            token,
-            "codex-cli",
-        );
-        if let Some(ref account_id) = account {
-            req = req.set("ChatGPT-Account-Id", account_id);
-        }
         let now = Utc::now();
-        let resp = codex_response(req.call(), now);
+        let mut resp = call_wham_usage(a, &token, account.as_deref(), now);
+        if matches!(resp, Err(("Account access denied", _))) {
+            if let Some((fresh_tok, fresh_acct)) = refreshed_codex_creds(&auth_path, &token) {
+                token = fresh_tok;
+                account = fresh_acct;
+                resp = call_wham_usage(a, &token, account.as_deref(), Utc::now());
+            }
+        }
         {
             let mut backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
             match &resp {
@@ -199,7 +226,7 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
         resp.map_err(|(e, _)| e).and_then(|v| {
             let monthly = account
                 .as_deref()
-                .and_then(|acc| fetch_monthly(a, token, acc));
+                .and_then(|acc| fetch_monthly(a, &token, acc));
             parse(&v, false, monthly, s)
         })
     };
@@ -287,10 +314,12 @@ impl Session {
         if let Some(total) = total {
             let delta = total.saturating_sub(self.max);
             self.max = self.max.max(total);
-            let day = logs::local_date(ts);
-            let entry = self.data.daily_tokens.entry(day).or_default();
-            *entry = entry.saturating_add(delta);
-            self.data.active_days.insert(day);
+            if delta > 0 {
+                let day = logs::local_date(ts);
+                let entry = self.data.daily_tokens.entry(day).or_default();
+                *entry = entry.saturating_add(delta);
+                self.data.active_days.insert(day);
+            }
         }
     }
 }
@@ -339,22 +368,27 @@ fn parse(
             });
         bars.push(bar(&label, p, ts));
     }
-    let reached = limits["limit_reached"] == true;
+    let reached = limits["limit_reached"] == true || limits["allowed"] == false;
     if bars.is_empty() && !reached {
         return Err(INVALID);
     }
     s.bars = bars;
-    s.plan = match string(&data["plan_type"]) {
-        Some("education" | "edu") => Some("Edu"),
-        Some("plus") => Some("Plus"),
-        Some("pro") => Some("Pro"),
-        Some("team") => Some("Team"),
-        Some("business") => Some("Business"),
-        Some("free") => Some("Free"),
-        Some("enterprise") => Some("Enterprise"),
-        _ => None,
-    }
-    .map(str::to_owned);
+    s.plan = string(&data["plan_type"]).and_then(|raw| {
+        let label = match raw.trim().to_ascii_lowercase().as_str() {
+            "education" | "edu" => "Edu",
+            "k12" => "K12",
+            "plus" => "Plus",
+            "pro" => "Pro",
+            "prolite" | "pro_lite" => "Pro Lite",
+            "go" => "Go",
+            "team" => "Team",
+            "business" => "Business",
+            "free" => "Free",
+            "enterprise" => "Enterprise",
+            _ => return None,
+        };
+        Some(label.to_owned())
+    });
     s.status = if stale {
         ProviderStatus::Stale
     } else if reached {
@@ -384,7 +418,8 @@ fn monthly_bar(data: &Value) -> Option<UsageBar> {
     let limit = number(&data["effective_monthly_limit"]["limit"]).filter(|n| *n > 0.)?;
     let used = number(&data["current_month_usage"]).filter(|n| *n >= 0.)?;
     let mut monthly = bar("Monthly", used / limit * 100., None);
-    monthly.detail = Some(format!("{:.0}/{limit} credits", used.round()));
+    let used_rounded = if used.round() == 0.0 { 0.0 } else { used.round() };
+    monthly.detail = Some(format!("{used_rounded:.0}/{limit} credits"));
     Some(monthly)
 }
 
@@ -499,5 +534,71 @@ mod tests {
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
         let huge = ureq::Response::new(200, "OK", &big).unwrap();
         assert_eq!(codex_response(Ok(huge), now), Err((INVALID, None)));
+    }
+
+    #[test]
+    fn plan_variants_allowed_false_zero_tokens_and_refresh_helper() {
+        for (raw, expected) in [
+            (" Plus ", "Plus"),
+            ("go", "Go"),
+            ("prolite", "Pro Lite"),
+            ("pro_lite", "Pro Lite"),
+            ("k12", "K12"),
+        ] {
+            let mut s = snapshot(ProviderId::Codex);
+            parse(
+                &json!({
+                    "plan_type": raw,
+                    "rate_limit": {
+                        "allowed": false,
+                        "primary_window": {"used_percent": 100}
+                    }
+                }),
+                false,
+                None,
+                &mut s,
+            )
+            .unwrap();
+            assert_eq!(s.plan.as_deref(), Some(expected));
+            assert_eq!(s.status, ProviderStatus::RateLimited);
+        }
+
+        let m = monthly_bar(&json!({
+            "balance_unit": "credit",
+            "effective_monthly_limit": {"limit": 250},
+            "current_month_usage": -0.0
+        }))
+        .unwrap();
+        assert_eq!(m.detail.as_deref(), Some("0/250 credits"));
+
+        let mut session = Session::default();
+        session.record(&json!({
+            "type": "event_msg",
+            "timestamp": Utc::now(),
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "total_tokens": 0 } }
+            }
+        }));
+        assert!(session.data.active_days.is_empty());
+
+        let root = std::env::temp_dir().join(format!(
+            "hs-codex-refresh-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let auth = root.join("auth.json");
+        std::fs::write(
+            &auth,
+            json!({"tokens": {"access_token": "tok-2", "account_id": "acct-2"}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            refreshed_codex_creds(&auth, "tok-1"),
+            Some(("tok-2".into(), Some("acct-2".into())))
+        );
+        assert_eq!(refreshed_codex_creds(&auth, "tok-2"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

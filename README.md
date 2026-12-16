@@ -1,6 +1,6 @@
 # Hoversage
 
-**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 22 providers.**
+**Native Windows desktop and tray monitor for subscription limits, API credit balances, and local coding activity across 25 providers.**
 
 Stop opening five different agentic AI apps just to check your quota limits. Hoversage works both as a **real Windows desktop app** searchable in **Windows Search** (stays open on screen when you click elsewhere, sits in Taskbar & Alt+Tab, pins Always on Top, resizes vertically) and as a **quiet system tray monitor** (hover for an instant summary tooltip, close to tray anytime, boots silently to tray with Windows).
 
@@ -12,7 +12,7 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
 - **Single standalone executable, about 2 MiB** — Uses Windows system libraries and an embedded multi-size icon. Hiding or minimizing the window releases its Direct2D target.
 - **Zero-config multi-account auto-detection** — Reads existing local credentials from your installed AI tools automatically, including multiple accounts of the same provider configured in T3 Code (such as multiple Google Antigravity, Claude Code, or Codex profiles), each shown as its own card with its T3 Code display name.
-- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Total Tokens summary (`Today` / `7d` / `30d` toggleable across all providers), Sort by Tightest / Soonest reset, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Global hotkey (`Ctrl+Alt+H`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, and a built-in keyboard shortcut sheet (`?`).
+- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, Total Tokens summary (`Today` / `7d` / `30d` with proportional share bar & top contributors), Sort by Tightest / Soonest reset / Most Tokens, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Customizable global hotkey (`Ctrl+Alt+H`, `Ctrl+Shift+H`, `Alt+Shift+H`, `Ctrl+Alt+U`, or `Off`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, rich CLI (`--summary`, `--tokens`, `--provider`, `--json`), and a built-in keyboard shortcut sheet (`?`).
 - **Smooth native animations** — Cards slide in, bars and numbers tween smoothly, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
 - **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (toggle in Settings or tray menu).
 - **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, caches unchanged local JSONL logs in memory, and never fetches hidden providers.
@@ -44,6 +44,9 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 | **Venice AI** | API tier, USD balance, DIEM, and bundled credits | `VENICE_API_KEY` |
 | **NanoGPT** | USD and Nano (XNO) account balance | `NANOGPT_API_KEY` |
 | **Chutes AI** | Account balance and plan tier | `CHUTES_API_KEY` |
+| **MiniMax** | Coding plan quota bar, remaining count, and reset timer (`.io` with `api.minimaxi.com` fallback) | `MINIMAX_API_KEY` or `MINIMAX_CODING_API_KEY` |
+| **Requesty** | USD balance and optional plan tier | `REQUESTY_API_KEY` |
+| **Hyperbolic** | Available USD credit balance | `HYPERBOLIC_API_KEY` |
 
 Cursor uses its signed-in [dashboard](https://cursor.com/dashboard?tab=usage). Its individual usage routes can change with the dashboard. Roo Code reads task events locally and caches only per-day totals in memory. Its accounting follows [Roo Code’s request consolidation](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateApiRequests.ts) and [token accounting](https://github.com/RooCodeInc/Roo-Code/blob/main/packages/core/src/message-utils/consolidateTokenUsage.ts).
 
@@ -85,7 +88,7 @@ cargo test
 | `R` or `F5` | Refresh now |
 | `A` | Pin / unpin Always on Top |
 | `M` | Toggle Compact mode |
-| `O` | Cycle sort order (Default / Tightest / Soonest reset) |
+| `O` | Cycle sort order (Default / Tightest / Soonest reset / Tokens) |
 | `T` | Switch Dark / Light theme |
 | `P` | Switch `% Used` / `% Remaining` |
 | `K` | Switch token window (`Today` / `7d` / `30d`) |

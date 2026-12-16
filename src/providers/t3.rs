@@ -21,6 +21,19 @@ pub(super) struct T3Profile {
 /// A hidden row has no credential path. Keep it in Settings so the user can restore it.
 type Target = (ProviderSnapshot, Option<PathBuf>);
 
+/// Read a JSON credential file, retrying once briefly if it exists but fails to parse
+/// (e.g. a concurrent non-atomic rewrite by a provider CLI).
+pub(super) fn read_stable_json(path: &Path) -> Option<Value> {
+    if let Some(val) = read(path) {
+        return Some(val);
+    }
+    if path.is_file() {
+        std::thread::sleep(Duration::from_millis(25));
+        return read(path);
+    }
+    None
+}
+
 pub(super) fn account_targets(
     id: ProviderId,
     default_dir: PathBuf,
@@ -33,6 +46,7 @@ pub(super) fn account_targets(
     let mut default = snapshot(id);
     let default_hidden = hidden.contains(id.as_str());
     let default_token = (!default_hidden).then(|| token(&default_dir)).flatten();
+    let default_included = default_hidden || default_token.is_some();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut targets: Vec<Target> = Vec::new();
     if !default_hidden {
@@ -43,10 +57,10 @@ pub(super) fn account_targets(
         if profile_ids.contains(&profile.id) {
             continue;
         }
-        let label = profile
-            .display_name
-            .clone()
-            .unwrap_or_else(|| format!("{} #{}", id.display_name(), targets.len() + 2));
+        let label = profile.display_name.clone().unwrap_or_else(|| {
+            let offset = if default_included { 2 } else { 1 };
+            format!("{} #{}", id.display_name(), targets.len() + offset)
+        });
         let mut row = snapshot_account(id, profile.id.clone(), label);
         let key = row.key();
         if aliases
@@ -474,5 +488,74 @@ mod tests {
         assert_eq!(res[0].0.status, ProviderStatus::Error);
         assert_eq!(res[0].0.note.as_deref(), Some("Provider check failed"));
         assert!(!res[0].1);
+    }
+
+    #[test]
+    fn discover_profiles_sorts_primary_first_then_alphabetical_and_trims_names() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-t3-sort-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let t3 = root.join(".t3/userdata");
+        let p_root = t3.join("providers/antigravity");
+        let keys = [
+            ("antigravity", "  Antigravity ME  "),
+            ("antigravity_antigravity_joshua", "Antigravity JOSHUA"),
+            ("antigravity_antigravity_alexis", "Antigravity ALEXIS"),
+            ("antigravity_antigravity_divy", "Antigravity DIVY"),
+            ("antigravity_antigravity_cedric", "Antigravity CEDRIC"),
+        ];
+        let mut instances = serde_json::Map::new();
+        for (k, name) in keys {
+            fs::create_dir_all(p_root.join(sha256_hex(k.as_bytes()))).unwrap();
+            instances.insert(
+                k.into(),
+                serde_json::json!({"driver": "antigravity", "displayName": name, "enabled": true}),
+            );
+        }
+        fs::write(
+            t3.join("settings.json"),
+            serde_json::json!({"providerInstances": instances}).to_string(),
+        )
+        .unwrap();
+
+        let found = discover_profiles(&root, "antigravity", &["antigravity"], "antigravity");
+        let _ = fs::remove_dir_all(&root);
+
+        let names: Vec<_> = found.iter().filter_map(|p| p.display_name.as_deref()).collect();
+        assert_eq!(
+            names,
+            [
+                "Antigravity ME",
+                "Antigravity ALEXIS",
+                "Antigravity CEDRIC",
+                "Antigravity DIVY",
+                "Antigravity JOSHUA",
+            ]
+        );
+        assert!(found[0].is_primary);
+        assert!(found[1..].iter().all(|p| !p.is_primary));
+    }
+
+    #[test]
+    fn account_targets_numbers_from_one_when_default_absent() {
+        let profile = T3Profile {
+            id: "work".into(),
+            dir: "work".into(),
+            display_name: None,
+            is_primary: false,
+        };
+        let targets = account_targets(
+            ProviderId::Claude,
+            "missing-default".into(),
+            std::iter::once(profile),
+            &HashSet::new(),
+            &HashMap::new(),
+            |dir| Some(dir.to_owned()),
+            |dir| (dir == Path::new("work")).then(|| "tok-work".into()),
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0.name, "Claude Code #1");
     }
 }

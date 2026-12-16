@@ -72,6 +72,7 @@ fn is_json_auth_error(v: &Value) -> bool {
     v["status"] == false
         || v["success"] == false
         || matches!(v["code"].as_i64(), Some(401 | 403 | 1001))
+        || number(&v["base_resp"]["status_code"]).is_some_and(|c| c != 0.0)
         || v["error"].is_object()
         || string(&v["error"]).is_some()
 }
@@ -160,6 +161,21 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
         ProviderId::Chutes => (
             &["CHUTES_API_KEY"],
             &["https://api.chutes.ai/users/me"],
+        ),
+        ProviderId::MiniMax => (
+            &["MINIMAX_API_KEY", "MINIMAX_CODING_API_KEY"],
+            &[
+                "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+                "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+            ],
+        ),
+        ProviderId::Requesty => (
+            &["REQUESTY_API_KEY"],
+            &["https://api.requesty.ai/v1/balance"],
+        ),
+        ProviderId::Hyperbolic => (
+            &["HYPERBOLIC_API_KEY"],
+            &["https://api.hyperbolic.xyz/v1/billing/get_current_balance"],
         ),
         _ => return Err(INVALID),
     };
@@ -377,6 +393,72 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
             let bal = non_negative(&v["balance"]).ok_or(INVALID)?;
             s.badge = Some(format!("${bal:.2} balance"));
             s.plan = clean_plan(&v["tier"]);
+        }
+        ProviderId::MiniMax => {
+            if let Some(code) = number(&v["base_resp"]["status_code"]) {
+                if code != 0.0 {
+                    return Err("Account access denied");
+                }
+            }
+            let remains = v["model_remains"]
+                .as_array()
+                .or_else(|| d["model_remains"].as_array())
+                .ok_or(INVALID)?;
+            for item in remains {
+                let Some(total) =
+                    number(&item["current_interval_total_count"]).filter(|n| *n > 0.0)
+                else {
+                    continue;
+                };
+                // MiniMax's `current_interval_usage_count` field reports remaining quota count.
+                let Some(rem_raw) =
+                    number(&item["current_interval_usage_count"]).filter(|n| *n >= 0.0)
+                else {
+                    continue;
+                };
+                let remaining = rem_raw.min(total);
+                let used = (total - remaining).max(0.0);
+                let pct = used / total * 100.0;
+                if remaining <= 0.0 {
+                    rate_limited = true;
+                }
+                let base_label = string(&item["model_name"])
+                    .map(str::trim)
+                    .filter(|l| l.len() <= 32)
+                    .unwrap_or("Coding Plan");
+                let mut label_str = base_label.to_owned();
+                if s.bars.iter().any(|b| b.label == label_str) {
+                    label_str = format!("{base_label} #{}", s.bars.len() + 1);
+                }
+                let mut b = bar(&label_str, pct, epoch(&item["end_time"]));
+                b.detail = Some(format!("{remaining:.0}/{total:.0} left"));
+                s.bars.push(b);
+            }
+            if s.bars.is_empty() {
+                return Err(INVALID);
+            }
+        }
+        ProviderId::Requesty => {
+            let bal = non_negative(&v["balance"])
+                .or_else(|| non_negative(&d["balance"]))
+                .or_else(|| non_negative(&v["credits"]))
+                .or_else(|| non_negative(&d["credits"]))
+                .or_else(|| non_negative(&v["remaining"]))
+                .or_else(|| non_negative(&d["remaining"]))
+                .ok_or(INVALID)?;
+            s.badge = Some(format!("${bal:.2} balance"));
+            s.plan = clean_plan(&v["plan"])
+                .or_else(|| clean_plan(&d["plan"]))
+                .or_else(|| clean_plan(&v["tier"]));
+        }
+        ProviderId::Hyperbolic => {
+            // Hyperbolic returns `credits` in USD cents (100 = $1.00); fall back to `balance` in USD.
+            let usd = number(&v["credits"])
+                .or_else(|| number(&d["credits"]))
+                .map(|cents| clean_zero((cents / 100.0).max(0.0)))
+                .or_else(|| non_negative(&v["balance"]).or_else(|| non_negative(&d["balance"])))
+                .ok_or(INVALID)?;
+            s.badge = Some(format!("${usd:.2} balance"));
         }
         _ => return Err(INVALID),
     }
@@ -605,5 +687,148 @@ mod tests {
         let big_body = String::from_utf8(oversized).unwrap();
         let big_resp = ureq::Response::new(200, "OK", &big_body).unwrap();
         assert_eq!(read_json_body(big_resp).unwrap_err(), INVALID);
+    }
+
+    #[test]
+    fn minimax_parses_model_remains_and_rejects_auth_or_empty_errors() {
+        let mut mm = snapshot(ProviderId::MiniMax);
+        parse(
+            &mut mm,
+            &json!({
+                "base_resp": {"status_code": 0, "status_msg": "success"},
+                "model_remains": [
+                    {
+                        "model_name": "MiniMax-M2",
+                        "current_interval_total_count": 1500,
+                        "current_interval_usage_count": 1200,
+                        "end_time": 1777819631597i64
+                    },
+                    {
+                        "model_name": "MiniMax-M1",
+                        "current_interval_total_count": 500,
+                        "current_interval_usage_count": 0,
+                        "end_time": 1777819631597i64
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(mm.status, ProviderStatus::RateLimited);
+        assert_eq!(mm.bars.len(), 2);
+        assert_eq!(mm.bars[0].label, "MiniMax-M2");
+        assert!((mm.bars[0].used_percent - 20.0).abs() < 1e-6);
+        assert_eq!(mm.bars[0].detail.as_deref(), Some("1200/1500 left"));
+        assert!(mm.bars[0].resets_at.is_some());
+        assert_eq!(mm.bars[1].label, "MiniMax-M1");
+        assert_eq!(mm.bars[1].used_percent, 100.0);
+        assert_eq!(mm.bars[1].detail.as_deref(), Some("0/500 left"));
+
+        // Clamps remaining > total safely to 0% used.
+        let mut over = snapshot(ProviderId::MiniMax);
+        parse(
+            &mut over,
+            &json!({
+                "base_resp": {"status_code": 0},
+                "model_remains": [
+                    {"current_interval_total_count": 100, "current_interval_usage_count": 150}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(over.status, ProviderStatus::Connected);
+        assert_eq!(over.bars[0].label, "Coding Plan");
+        assert_eq!(over.bars[0].used_percent, 0.0);
+        assert_eq!(over.bars[0].detail.as_deref(), Some("100/100 left"));
+
+        // Malformed / empty responses fail cleanly.
+        assert!(parse(&mut snapshot(ProviderId::MiniMax), &json!({})).is_err());
+        assert!(parse(&mut snapshot(ProviderId::MiniMax), &json!({"model_remains": []})).is_err());
+        assert!(parse(
+            &mut snapshot(ProviderId::MiniMax),
+            &json!({"model_remains": [{"current_interval_total_count": 0, "current_interval_usage_count": 10}]})
+        )
+        .is_err());
+
+        // HTTP-200 auth error triggers .cn fallback in fetch_with.
+        let urls = [
+            "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+            "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+        ];
+        let mut fallback = snapshot(ProviderId::MiniMax);
+        let mut seen = Vec::new();
+        fetch_with(&urls, &mut fallback, |u| {
+            seen.push(u.to_owned());
+            if u == urls[0] {
+                Ok(json!({"base_resp": {"status_code": 1004, "status_msg": "invalid api key"}}))
+            } else {
+                Ok(json!({
+                    "base_resp": {"status_code": 0},
+                    "model_remains": [
+                        {"model_name": "MiniMax-M2", "current_interval_total_count": 200, "current_interval_usage_count": 50}
+                    ]
+                }))
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, urls);
+        assert_eq!(fallback.status, ProviderStatus::Connected);
+        assert!((fallback.bars[0].used_percent - 75.0).abs() < 1e-6);
+
+        // Both hosts failing auth returns "Account access denied".
+        let mut both_bad = snapshot(ProviderId::MiniMax);
+        let err = fetch_with(&urls, &mut both_bad, |_| {
+            Ok(json!({"base_resp": {"status_code": 2049, "status_msg": "invalid key"}}))
+        })
+        .unwrap_err();
+        assert_eq!(err, "Account access denied");
+    }
+
+    #[test]
+    fn requesty_parses_balance_variants_and_edges() {
+        for (payload, expected_badge, expected_plan) in [
+            (json!({"balance": 14.75, "plan": "pro"}), "$14.75 balance", Some("Pro")),
+            (json!({"data": {"balance": "8.5"}}), "$8.50 balance", None),
+            (json!({"credits": 5.0}), "$5.00 balance", None),
+            (json!({"remaining": 2.25}), "$2.25 balance", None),
+            (json!({"balance": -3.0}), "$0.00 balance", None),
+            (json!({"balance": 0.001}), "$0.00 balance", None),
+        ] {
+            let mut s = snapshot(ProviderId::Requesty);
+            parse(&mut s, &payload).unwrap();
+            assert_eq!(s.status, ProviderStatus::Connected);
+            assert_eq!(s.badge.as_deref(), Some(expected_badge));
+            assert_eq!(s.plan.as_deref(), expected_plan);
+        }
+
+        assert!(parse(&mut snapshot(ProviderId::Requesty), &json!({})).is_err());
+        assert!(parse(
+            &mut snapshot(ProviderId::Requesty),
+            &json!({"status": false, "balance": 10.0})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn hyperbolic_parses_cents_credits_and_usd_balance_edges() {
+        for (payload, expected_badge) in [
+            (json!({"credits": 1550}), "$15.50 balance"),
+            (json!({"credits": "2500"}), "$25.00 balance"),
+            (json!({"data": {"credits": 425}}), "$4.25 balance"),
+            (json!({"credits": 0}), "$0.00 balance"),
+            (json!({"credits": -50}), "$0.00 balance"),
+            (json!({"balance": 12.34}), "$12.34 balance"),
+        ] {
+            let mut s = snapshot(ProviderId::Hyperbolic);
+            parse(&mut s, &payload).unwrap();
+            assert_eq!(s.status, ProviderStatus::Connected);
+            assert_eq!(s.badge.as_deref(), Some(expected_badge));
+        }
+
+        assert!(parse(&mut snapshot(ProviderId::Hyperbolic), &json!({})).is_err());
+        assert!(parse(
+            &mut snapshot(ProviderId::Hyperbolic),
+            &json!({"credits": "not-a-number"})
+        )
+        .is_err());
     }
 }

@@ -16,28 +16,42 @@ struct CachedChat {
 
 static CHAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedChat>>> = OnceLock::new();
 
+fn gemini_dir(home: &Path, real_home: bool) -> PathBuf {
+    if real_home {
+        if let Some(dir) = std::env::var_os("GEMINI_CLI_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir).join(".gemini");
+        }
+    }
+    home.join(".gemini")
+}
+
+fn token_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| number(v).filter(|n| *n >= 0.0 && *n <= u64::MAX as f64).map(|n| n as u64))
+}
+
 fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<CachedChat> {
     let v = read(path)?;
     let session_id = string(&v["sessionId"])
         .map(str::to_owned)
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let fallback_ts = epoch(&v["lastUpdated"]).or_else(|| epoch(&v["startTime"]));
     let mut daily_tokens: HashMap<NaiveDate, u64> = HashMap::new();
     let mut active_days = HashSet::new();
     for msg in v["messages"].as_array().into_iter().flatten() {
-        let Some(ts) = epoch(&msg["timestamp"]) else {
+        let Some(ts) = epoch(&msg["timestamp"]).or(fallback_ts) else {
             continue;
         };
         let tok = &msg["tokens"];
         if !tok.is_object() {
             continue;
         }
-        let total = tok["total"]
-            .as_u64()
+        let total = token_u64(&tok["total"])
             .filter(|&n| n > 0)
             .unwrap_or_else(|| {
                 ["input", "output", "cached", "thoughts", "tool"]
                     .iter()
-                    .filter_map(|k| tok[k].as_u64())
+                    .filter_map(|k| token_u64(&tok[k]))
                     .fold(0u64, u64::saturating_add)
             });
         if total > 0 {
@@ -71,7 +85,10 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     let mut stamps = Vec::new();
     let mut active = HashSet::new();
     for proj in projects.flatten() {
-        if !proj.file_type().is_ok_and(|t| t.is_dir()) {
+        if !proj
+            .file_type()
+            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && proj.path().is_dir()))
+        {
             continue;
         }
         let chats_dir = proj.path().join("chats");
@@ -144,6 +161,77 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     summary
 }
 
+fn discover_client_roots(
+    data_dir: Option<&Path>,
+    local_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(prefix) = env("NPM_CONFIG_PREFIX")
+        .or_else(|| env("npm_config_prefix"))
+        .filter(|v| !v.is_empty())
+    {
+        push_unique(PathBuf::from(prefix).join("node_modules/@google"));
+    }
+    if let Some(data) = data_dir {
+        push_unique(data.join("npm/node_modules/@google"));
+    }
+    if let Some(pnpm) = env("PNPM_HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(pnpm);
+        push_unique(p.join("global/5/node_modules/@google"));
+        push_unique(p.join("node_modules/@google"));
+    }
+    if let Some(local) = local_dir {
+        push_unique(local.join("pnpm/global/5/node_modules/@google"));
+        push_unique(local.join("Yarn/Data/global/node_modules/@google"));
+        push_unique(local.join("Volta/tools/image/packages/@google/gemini-cli/node_modules/@google"));
+    }
+    if let Some(bun) = env("BUN_INSTALL").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(bun).join("install/global/node_modules/@google"));
+    }
+    if let Some(home) = home_dir {
+        push_unique(home.join(".bun/install/global/node_modules/@google"));
+        push_unique(home.join(".volta/tools/image/packages/@google/gemini-cli/node_modules/@google"));
+    }
+    if let Some(volta) = env("VOLTA_HOME").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(volta).join("tools/image/packages/@google/gemini-cli/node_modules/@google"));
+    }
+    if let Some(fnm) = env("FNM_MULTISHELL_PATH").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(fnm).join("node_modules/@google"));
+    }
+    if let Some(scoop) = env("SCOOP")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.map(|h| h.join("scoop")))
+    {
+        for app in ["nodejs", "nodejs-lts", "gemini-cli"] {
+            push_unique(scoop.join("apps").join(app).join("current/node_modules/@google"));
+        }
+    }
+    if let Some(nvm) = env("NVM_SYMLINK").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(nvm).join("node_modules/@google"));
+    }
+    if let Some(pf) = env("ProgramFiles").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(pf).join("nodejs/node_modules/@google"));
+    }
+    if let Some(path_var) = env("PATH").filter(|v| !v.is_empty()) {
+        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
+            push_unique(dir.join("node_modules/@google"));
+            if let Some(parent) = dir.parent() {
+                push_unique(parent.join("node_modules/@google"));
+                push_unique(parent.join("lib/node_modules/@google"));
+            }
+        }
+    }
+    roots
+}
+
 /// Gemini CLI's own OAuth client, read from its installed code (needed to renew its login).
 /// Only caches a found client so installing Gemini CLI after Hoversage starts still works.
 fn client() -> Option<(String, String)> {
@@ -154,28 +242,23 @@ fn client() -> Option<(String, String)> {
             return Some(hit.clone());
         }
     }
-    let mut roots = Vec::new();
-    if let Some(data) = dirs::data_dir() {
-        roots.push(data.join("npm/node_modules/@google"));
-    }
-    if let Some(local) = dirs::data_local_dir() {
-        roots.push(local.join("pnpm/global/5/node_modules/@google"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".bun/install/global/node_modules/@google"));
-    }
-    if let Some(nvm) = std::env::var_os("NVM_SYMLINK") {
-        roots.push(PathBuf::from(nvm).join("node_modules/@google"));
-    }
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        roots.push(PathBuf::from(pf).join("nodejs/node_modules/@google"));
-    }
+    let data = dirs::data_dir();
+    let local = dirs::data_local_dir();
+    let home = dirs::home_dir();
+    let roots = discover_client_roots(
+        data.as_deref(),
+        local.as_deref(),
+        home.as_deref(),
+        |k| std::env::var_os(k),
+    );
     let dirs: Vec<_> = roots
         .iter()
         .flat_map(|root| {
             [
                 root.join("gemini-cli/bundle"),
                 root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/src/code_assist"),
+                root.join("gemini-cli/node_modules/@google/gemini-cli-core/dist/code_assist"),
+                root.join("gemini-cli/dist/src/code_assist"),
                 root.join("gemini-cli-core/dist/src/code_assist"),
             ]
         })
@@ -321,13 +404,25 @@ fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, boo
     Ok((token, true))
 }
 
+fn finish_local_only(s: &mut ProviderSnapshot, mode: &str) {
+    if s.status == ProviderStatus::NotDetected
+        && s.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
+    {
+        let sessions = s.local_tokens.as_ref().map_or(0, |t| t.today_sessions);
+        s.note = Some(format!("Sessions {sessions} today · {mode}"));
+        s.status = ProviderStatus::Connected;
+    }
+}
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let dir = home.join(".gemini");
+    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let dir = gemini_dir(home, real_home);
     let tok = scan_gemini_chats(&dir, Local::now().date_naive());
     if tok.has_any() {
         s.local_tokens = Some(tok);
     }
     if !google_login(&read(&dir.join("settings.json")).unwrap_or_default()) {
+        finish_local_only(s, "API key mode");
         return Ok(());
     }
     let creds = read(&dir.join("oauth_creds.json")).unwrap_or_default();
@@ -337,18 +432,22 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         Some(t) => (t.to_owned(), false),
         None => match refresh {
             Some(r) => renew(a, r, now, false)?,
-            None => return Ok(()),
+            None => {
+                finish_local_only(s, "local CLI");
+                return Ok(());
+            }
         },
     };
     let call_google = |tok: &str, snap: &mut ProviderSnapshot| match antigravity::google(a, tok, snap) {
         Err(antigravity::UNSUPPORTED) => {
             snap.note = Some("Google ended personal sign-in; usage is in Antigravity".into());
+            snap.status = ProviderStatus::Connected;
             Ok(())
         }
         r => r,
     };
     match call_google(&token, s) {
-        Err("Account access denied") if !fresh_renew => {
+        Err(EXPIRED) | Err("Account access denied") if !fresh_renew => {
             if let Some(r) = refresh {
                 let (new_tok, _) = renew(a, r, now, true)?;
                 call_google(&new_tok, s).map_err(|e| {
@@ -362,7 +461,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
                 Err(EXPIRED)
             }
         }
-        Err("Account access denied") => Err(EXPIRED),
+        Err(EXPIRED) | Err("Account access denied") => Err(EXPIRED),
         r => r,
     }
 }
@@ -436,5 +535,60 @@ const OAUTH_CLIENT_SECRET = "s-2";"#;
         assert_eq!(summary.today_tokens, 185);
         assert_eq!(summary.today_sessions, 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_windows_package_manager_roots_and_shows_api_key_local_tokens() {
+        let roots = discover_client_roots(
+            Some(Path::new(r"C:\Users\u\AppData\Roaming")),
+            Some(Path::new(r"C:\Users\u\AppData\Local")),
+            Some(Path::new(r"C:\Users\u")),
+            |k| match k {
+                "VOLTA_HOME" => Some(r"C:\Volta".into()),
+                "FNM_MULTISHELL_PATH" => Some(r"C:\fnm\shell".into()),
+                "SCOOP" => Some(r"D:\Scoop".into()),
+                "PATH" => Some(r"C:\tools\bin;relative\ignored".into()),
+                _ => None,
+            },
+        );
+        assert!(roots.contains(&PathBuf::from(
+            r"C:\Volta\tools\image\packages\@google\gemini-cli\node_modules\@google"
+        )));
+        assert!(roots.contains(&PathBuf::from(r"C:\fnm\shell\node_modules\@google")));
+        assert!(roots.contains(&PathBuf::from(
+            r"D:\Scoop\apps\nodejs\current\node_modules\@google"
+        )));
+        assert!(roots.contains(&PathBuf::from(r"C:\tools\lib\node_modules\@google")));
+
+        let home = std::env::temp_dir().join(format!(
+            "hs-gemini-apikey-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let chats = home.join(".gemini/tmp/proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let now_utc = Utc::now();
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            json!({"security": {"auth": {"selectedType": "gemini-api-key"}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            chats.join("chat.json"),
+            json!({
+                "sessionId": "s-api",
+                "lastUpdated": now_utc.to_rfc3339(),
+                "messages": [{"tokens": {"input": "12", "output": 8.0}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut s = snapshot(ProviderId::GeminiCli);
+        fetch(&agent(), &home, &mut s).unwrap();
+        assert_eq!(s.status, ProviderStatus::Connected);
+        assert_eq!(s.note.as_deref(), Some("Sessions 1 today · API key mode"));
+        assert_eq!(s.local_tokens.unwrap().today_tokens, 20);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

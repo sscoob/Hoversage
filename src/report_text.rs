@@ -1,8 +1,8 @@
-//! Plain-text views of a usage report: tray tooltip, limit alerts, clipboard summaries.
+//! Plain-text views of a usage report: tray tooltip, limit alerts, clipboard & CLI summaries.
 use crate::config::PercentDisplay;
 use crate::types::{
     format_percent, format_reset_countdown, format_tokens, ProviderId, ProviderSnapshot,
-    ProviderStatus, UsageBar, UsageReport,
+    ProviderStatus, TokenSummary, UsageBar, UsageReport,
 };
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
@@ -227,6 +227,11 @@ pub fn summary(
         "AI usage, {}\n",
         now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p")
     );
+    let mut total_today = 0u64;
+    let mut total_week = 0u64;
+    let mut total_month = 0u64;
+    let mut token_providers = 0usize;
+
     for p in report
         .providers
         .iter()
@@ -235,8 +240,373 @@ pub fn summary(
         out.push('\n');
         out.push_str(&provider_summary(p, now));
         out.push('\n');
+        if let Some(t) = &p.local_tokens {
+            if t.has_any() {
+                total_today = total_today.saturating_add(t.today_tokens);
+                total_week = total_week.saturating_add(t.week_tokens);
+                total_month = total_month.saturating_add(t.month_tokens);
+                token_providers += 1;
+            }
+        }
+    }
+    if token_providers >= 2 {
+        out.push_str(&format!(
+            "\nTotal tokens: {} today, {} in 7d, {} in 30d\n",
+            format_tokens(total_today),
+            format_tokens(total_week),
+            format_tokens(total_month),
+        ));
     }
     out.trim_end().to_string()
+}
+
+fn is_active_status(status: ProviderStatus) -> bool {
+    matches!(
+        status,
+        ProviderStatus::Connected | ProviderStatus::RateLimited | ProviderStatus::Stale
+    )
+}
+
+fn status_tag(status: ProviderStatus) -> &'static str {
+    match status {
+        ProviderStatus::Connected => "ok",
+        ProviderStatus::RateLimited => "limit hit",
+        ProviderStatus::Stale => "cached",
+        ProviderStatus::NotDetected => "offline",
+        ProviderStatus::Error => "error",
+    }
+}
+
+fn provider_display_label(p: &ProviderSnapshot) -> String {
+    match non_empty(p.account_label.as_deref()) {
+        Some(lbl)
+            if !lbl.eq_ignore_ascii_case(&p.name)
+                && !lbl
+                    .to_lowercase()
+                    .contains(&p.id.short_name().to_lowercase()) =>
+        {
+            format!("{} ({lbl})", p.name)
+        }
+        Some(lbl) => lbl.to_string(),
+        None => p.name.clone(),
+    }
+}
+
+fn ascii_progress_bar(used_percent: f64, width: usize) -> String {
+    let pct = if used_percent.is_nan() {
+        0.0
+    } else {
+        used_percent.clamp(0.0, 100.0)
+    };
+    let filled = ((pct / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    if len >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - len))
+    }
+}
+
+fn pad_left(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    if len >= width {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(width - len))
+    }
+}
+
+/// Filter a usage report by case-insensitive substring match on provider id, display name, or account label.
+pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageReport {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return report.clone();
+    }
+    let providers = report
+        .providers
+        .iter()
+        .filter(|p| {
+            p.id.as_str().to_lowercase().contains(&q)
+                || p.id.display_name().to_lowercase().contains(&q)
+                || p.name.to_lowercase().contains(&q)
+                || p.account_label
+                    .as_deref()
+                    .is_some_and(|lbl| lbl.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect();
+    UsageReport {
+        providers,
+        updated_at: report.updated_at,
+    }
+}
+
+/// Compact plain-text CLI summary of active providers, tightest bars, balances, and token totals.
+pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>) -> String {
+    let active: Vec<&ProviderSnapshot> = report
+        .providers
+        .iter()
+        .filter(|p| is_active_status(p.status))
+        .collect();
+
+    let stamp = now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p");
+    if active.is_empty() {
+        return format!("Hoversage Summary · {stamp}\nNo active providers.");
+    }
+
+    let label_width = active
+        .iter()
+        .filter_map(|p| tightest(p))
+        .map(|b| b.label.chars().count())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 22);
+
+    let mut out = format!("Hoversage Summary · {stamp} ({} active)\n", active.len());
+    let mut total_today = 0u64;
+    let mut total_week = 0u64;
+    let mut total_month = 0u64;
+    let mut has_any_tokens = false;
+
+    for p in &active {
+        out.push('\n');
+        let mut head = provider_display_label(p);
+        if let Some(plan) = non_empty(p.plan.as_deref()) {
+            head.push_str(&format!(" ({plan})"));
+        }
+        head.push_str(&format!(" [{}]", status_tag(p.status)));
+        if let Some(badge) = non_empty(p.badge.as_deref()) {
+            head.push_str(&format!(" · {badge}"));
+        }
+        out.push_str(&head);
+        out.push('\n');
+
+        if let Some(bar) = tightest(p) {
+            let gauge = ascii_progress_bar(bar.used_percent, 10);
+            let pct = format_percent(bar.used_percent);
+            let mut line = format!(
+                "  {}  {gauge}  {:>3}% used",
+                pad_right(&bar.label, label_width),
+                pct
+            );
+            if let Some(detail) = non_empty(bar.detail.as_deref()) {
+                line.push_str(&format!("  ({detail})"));
+            }
+            if let Some(resets_at) = bar.resets_at {
+                line.push_str(&format!(
+                    "  resets in {}",
+                    format_reset_countdown(resets_at, now)
+                ));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+
+        if (p.bars.is_empty() && non_empty(p.badge.as_deref()).is_none())
+            || p.status != ProviderStatus::Connected
+        {
+            if let Some(note) = non_empty(p.note.as_deref()) {
+                out.push_str(&format!("  {note}\n"));
+            }
+        }
+
+        if let Some(t) = &p.local_tokens {
+            if t.has_any() {
+                has_any_tokens = true;
+                total_today = total_today.saturating_add(t.today_tokens);
+                total_week = total_week.saturating_add(t.week_tokens);
+                total_month = total_month.saturating_add(t.month_tokens);
+                out.push_str(&format!(
+                    "  Tokens: {} today · {} 7d · {} 30d\n",
+                    format_tokens(t.today_tokens),
+                    format_tokens(t.week_tokens),
+                    format_tokens(t.month_tokens),
+                ));
+            }
+        }
+    }
+
+    if has_any_tokens {
+        out.push_str(&format!(
+            "\nTotal tokens: {} today · {} 7d · {} 30d",
+            format_tokens(total_today),
+            format_tokens(total_week),
+            format_tokens(total_month),
+        ));
+    }
+
+    out.trim_end().to_string()
+}
+
+fn format_share(value: u64, total: u64) -> String {
+    if total == 0 || value == 0 {
+        return "0.0%".to_string();
+    }
+    let pct = (value as f64 / total as f64) * 100.0;
+    if pct < 0.05 {
+        "<0.1%".to_string()
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// Plain-text token-consumption breakdown table across providers with local token data.
+pub fn format_cli_tokens(report: &UsageReport) -> String {
+    struct TokenRow {
+        label: String,
+        tokens: TokenSummary,
+    }
+
+    let mut rows: Vec<TokenRow> = report
+        .providers
+        .iter()
+        .filter_map(|p| {
+            let t = p.local_tokens.as_ref().filter(|t| t.has_any())?;
+            Some(TokenRow {
+                label: provider_display_label(p),
+                tokens: t.clone(),
+            })
+        })
+        .collect();
+
+    if rows.is_empty() {
+        return "No token usage recorded.".to_string();
+    }
+
+    rows.sort_by(|a, b| {
+        b.tokens
+            .month_tokens
+            .cmp(&a.tokens.month_tokens)
+            .then_with(|| b.tokens.today_tokens.cmp(&a.tokens.today_tokens))
+            .then_with(|| b.tokens.week_tokens.cmp(&a.tokens.week_tokens))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let mut grand_today = 0u64;
+    let mut grand_week = 0u64;
+    let mut grand_month = 0u64;
+    for r in &rows {
+        grand_today = grand_today.saturating_add(r.tokens.today_tokens);
+        grand_week = grand_week.saturating_add(r.tokens.week_tokens);
+        grand_month = grand_month.saturating_add(r.tokens.month_tokens);
+    }
+
+    let share_denom = if grand_month > 0 {
+        grand_month
+    } else if grand_week > 0 {
+        grand_week
+    } else {
+        grand_today
+    };
+
+    let formatted: Vec<(String, String, String, String, String)> = rows
+        .iter()
+        .map(|r| {
+            let share_num = if grand_month > 0 {
+                r.tokens.month_tokens
+            } else if grand_week > 0 {
+                r.tokens.week_tokens
+            } else {
+                r.tokens.today_tokens
+            };
+            (
+                r.label.clone(),
+                format_tokens(r.tokens.today_tokens),
+                format_tokens(r.tokens.week_tokens),
+                format_tokens(r.tokens.month_tokens),
+                format_share(share_num, share_denom),
+            )
+        })
+        .collect();
+
+    let total_row = (
+        "Total".to_string(),
+        format_tokens(grand_today),
+        format_tokens(grand_week),
+        format_tokens(grand_month),
+        format_share(share_denom, share_denom),
+    );
+
+    let name_w = formatted
+        .iter()
+        .map(|r| r.0.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Provider".len())
+        .max(total_row.0.len());
+    let today_w = formatted
+        .iter()
+        .map(|r| r.1.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Today".len())
+        .max(total_row.1.len());
+    let week_w = formatted
+        .iter()
+        .map(|r| r.2.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("7d".len())
+        .max(total_row.2.len());
+    let month_w = formatted
+        .iter()
+        .map(|r| r.3.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("30d".len())
+        .max(total_row.3.len());
+    let share_w = formatted
+        .iter()
+        .map(|r| r.4.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Share".len())
+        .max(total_row.4.len());
+
+    let header = format!(
+        "{}  {}  {}  {}  {}",
+        pad_right("Provider", name_w),
+        pad_left("Today", today_w),
+        pad_left("7d", week_w),
+        pad_left("30d", month_w),
+        pad_left("Share", share_w),
+    );
+    let divider = "-".repeat(header.chars().count());
+
+    let mut out = String::from("Token Usage Breakdown\n");
+    out.push_str(&header);
+    out.push('\n');
+    out.push_str(&divider);
+    out.push('\n');
+
+    for (name, today, week, month, share) in &formatted {
+        out.push_str(&format!(
+            "{}  {}  {}  {}  {}\n",
+            pad_right(name, name_w),
+            pad_left(today, today_w),
+            pad_left(week, week_w),
+            pad_left(month, month_w),
+            pad_left(share, share_w),
+        ));
+    }
+
+    out.push_str(&divider);
+    out.push('\n');
+    out.push_str(&format!(
+        "{}  {}  {}  {}  {}",
+        pad_right(&total_row.0, name_w),
+        pad_left(&total_row.1, today_w),
+        pad_left(&total_row.2, week_w),
+        pad_left(&total_row.3, month_w),
+        pad_left(&total_row.4, share_w),
+    ));
+
+    out
 }
 
 #[cfg(test)]
@@ -434,5 +804,250 @@ mod tests {
         let old = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", 50.0)])]);
         let new = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", f64::NAN)])]);
         assert!(crossings(&old, &new, &HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn filter_report_by_provider_matches_id_name_and_account_label() {
+        let mut ag_work = snap(
+            ProviderId::Antigravity,
+            ProviderStatus::Connected,
+            &[("Pool", 30.0)],
+        );
+        ag_work.account_id = Some("ag_work".into());
+        ag_work.account_label = Some("Work Profile".into());
+
+        let claude = snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", 20.0)]);
+        let gemini = snap(
+            ProviderId::GeminiCli,
+            ProviderStatus::Connected,
+            &[("Daily", 10.0)],
+        );
+
+        let full = report(vec![claude, gemini, ag_work]);
+
+        let by_id = filter_report_by_provider(&full, "GEMINI_CLI");
+        assert_eq!(by_id.providers.len(), 1);
+        assert_eq!(by_id.providers[0].id, ProviderId::GeminiCli);
+        assert_eq!(by_id.updated_at, full.updated_at);
+
+        let by_display = filter_report_by_provider(&full, "claude code");
+        assert_eq!(by_display.providers.len(), 1);
+        assert_eq!(by_display.providers[0].id, ProviderId::Claude);
+
+        let by_label = filter_report_by_provider(&full, "work");
+        assert_eq!(by_label.providers.len(), 1);
+        assert_eq!(by_label.providers[0].id, ProviderId::Antigravity);
+
+        let blank = filter_report_by_provider(&full, "   ");
+        assert_eq!(blank.providers.len(), 3);
+
+        let none = filter_report_by_provider(&full, "nonexistent");
+        assert!(none.providers.is_empty());
+    }
+
+    #[test]
+    fn cli_summary_formats_bars_resets_balances_and_combined_tokens() {
+        let now = Utc::now();
+        let mut claude = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("7d Weekly", 20.0), ("5h Session", 50.0)],
+        );
+        claude.bars[1].resets_at = Some(now + chrono::Duration::minutes(84));
+        claude.local_tokens = Some(TokenSummary {
+            today_tokens: 1_000,
+            week_tokens: 5_000,
+            month_tokens: 20_000,
+            today_sessions: 2,
+        });
+
+        let mut openrouter = snap(
+            ProviderId::OpenRouter,
+            ProviderStatus::Stale,
+            &[("Credits", 80.0)],
+        );
+        openrouter.plan = None;
+        openrouter.badge = Some("$79.40 credits".into());
+        openrouter.bars[0].detail = Some("$79.40 left".into());
+        openrouter.local_tokens = Some(TokenSummary {
+            today_tokens: 2_000,
+            week_tokens: 10_000,
+            month_tokens: 30_000,
+            today_sessions: 1,
+        });
+
+        let mut codex = snap(
+            ProviderId::Codex,
+            ProviderStatus::RateLimited,
+            &[("5h Session", 100.0)],
+        );
+        codex.local_tokens = Some(TokenSummary::default());
+
+        let offline = snap(ProviderId::Kiro, ProviderStatus::NotDetected, &[]);
+        let errored = snap(ProviderId::Cursor, ProviderStatus::Error, &[]);
+
+        let out = format_cli_summary(
+            &report(vec![claude, openrouter, codex, offline, errored]),
+            now,
+        );
+
+        assert!(out.contains("(3 active)"), "{out}");
+        assert!(out.contains("Claude Code (Pro) [ok]"), "{out}");
+        assert!(
+            out.contains("5h Session")
+                && out.contains("[#####-----]")
+                && out.contains("50% used")
+                && out.contains("resets in 1h 24m"),
+            "{out}"
+        );
+        // Picks tightest bar (50% 5h Session), not 20% 7d Weekly
+        assert!(!out.contains("7d Weekly"), "{out}");
+        assert!(
+            out.contains("OpenRouter [cached] · $79.40 credits"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[########--]") && out.contains("80% used") && out.contains("($79.40 left)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Codex (Pro) [limit hit]") && out.contains("[##########]") && out.contains("100% used"),
+            "{out}"
+        );
+        assert!(!out.contains("Kiro"), "{out}");
+        assert!(!out.contains("Cursor"), "{out}");
+        assert!(
+            out.contains("Total tokens: 3.0K today · 15.0K 7d · 50.0K 30d"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn cli_summary_handles_empty_and_zero_token_reports() {
+        let now = Utc::now();
+        let empty_out = format_cli_summary(&report(vec![]), now);
+        assert!(empty_out.contains("No active providers."), "{empty_out}");
+
+        let mut claude = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", f64::NAN)],
+        );
+        claude.local_tokens = Some(TokenSummary::default());
+        let out = format_cli_summary(&report(vec![claude]), now);
+        assert!(out.contains("[----------]") && out.contains("0% used"), "{out}");
+        assert!(!out.contains("Tokens:"), "{out}");
+        assert!(!out.contains("Total tokens:"), "{out}");
+    }
+
+    #[test]
+    fn cli_tokens_sorts_and_computes_percentage_shares_and_totals() {
+        let mut claude = snap(ProviderId::Claude, ProviderStatus::Connected, &[]);
+        claude.local_tokens = Some(TokenSummary {
+            today_tokens: 100_000,
+            week_tokens: 500_000,
+            month_tokens: 3_000_000,
+            today_sessions: 3,
+        });
+
+        let mut codex = snap(ProviderId::Codex, ProviderStatus::Connected, &[]);
+        codex.local_tokens = Some(TokenSummary {
+            today_tokens: 50_000,
+            week_tokens: 250_000,
+            month_tokens: 1_000_000,
+            today_sessions: 2,
+        });
+
+        let mut tiny = snap(ProviderId::RooCode, ProviderStatus::Connected, &[]);
+        tiny.local_tokens = Some(TokenSummary {
+            today_tokens: 500,
+            week_tokens: 500,
+            month_tokens: 500,
+            today_sessions: 1,
+        });
+
+        let mut zero = snap(ProviderId::Kiro, ProviderStatus::Connected, &[]);
+        zero.local_tokens = Some(TokenSummary::default());
+
+        // Pass codex before claude to verify descending 30d sort
+        let table = format_cli_tokens(&report(vec![codex, tiny, zero, claude]));
+        let claude_pos = table.find("Claude Code").unwrap();
+        let codex_pos = table.find("Codex").unwrap();
+        let roo_pos = table.find("Roo Code").unwrap();
+        assert!(claude_pos < codex_pos && codex_pos < roo_pos, "{table}");
+        assert!(!table.contains("Kiro"), "{table}");
+
+        // Shares: 3M / 4.0005M = 75.0%, 1M / 4.0005M = 25.0%, 500 / 4.0005M < 0.05% -> <0.1%
+        assert!(table.contains("75.0%"), "{table}");
+        assert!(table.contains("25.0%"), "{table}");
+        assert!(table.contains("<0.1%"), "{table}");
+        assert!(
+            table.contains("Total")
+                && table.contains("150.5K")
+                && table.contains("750.5K")
+                && table.contains("4.0M")
+                && table.contains("100.0%"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn cli_tokens_handles_zero_and_today_only_edge_cases() {
+        let mut zero = snap(ProviderId::Claude, ProviderStatus::Connected, &[]);
+        zero.local_tokens = Some(TokenSummary::default());
+        let none = snap(ProviderId::Codex, ProviderStatus::Connected, &[]);
+        assert_eq!(
+            format_cli_tokens(&report(vec![zero, none])),
+            "No token usage recorded."
+        );
+
+        // Today-only tokens (month_tokens = 0, week_tokens = 0) should not divide by zero
+        let mut a = snap(ProviderId::Claude, ProviderStatus::Connected, &[]);
+        a.local_tokens = Some(TokenSummary {
+            today_tokens: 300,
+            week_tokens: 0,
+            month_tokens: 0,
+            today_sessions: 1,
+        });
+        let mut b = snap(ProviderId::Codex, ProviderStatus::Connected, &[]);
+        b.local_tokens = Some(TokenSummary {
+            today_tokens: 700,
+            week_tokens: 0,
+            month_tokens: 0,
+            today_sessions: 1,
+        });
+        let table = format_cli_tokens(&report(vec![a, b]));
+        let codex_pos = table.find("Codex").unwrap();
+        let claude_pos = table.find("Claude Code").unwrap();
+        assert!(codex_pos < claude_pos, "{table}");
+        assert!(table.contains("70.0%") && table.contains("30.0%"), "{table}");
+        assert!(table.contains("1.0K") && table.contains("100.0%"), "{table}");
+    }
+
+    #[test]
+    fn clipboard_summary_appends_combined_tokens_only_for_multiple_token_providers() {
+        let now = Utc::now();
+        let mut a = snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", 10.0)]);
+        a.local_tokens = Some(TokenSummary {
+            today_tokens: 1_000,
+            week_tokens: 2_000,
+            month_tokens: 3_000,
+            today_sessions: 1,
+        });
+        let single_out = summary(&report(vec![a.clone()]), &HashSet::new(), &HashSet::new(), now);
+        assert!(!single_out.contains("Total tokens:"), "{single_out}");
+
+        let mut b = snap(ProviderId::Codex, ProviderStatus::Connected, &[("5h", 20.0)]);
+        b.local_tokens = Some(TokenSummary {
+            today_tokens: 500,
+            week_tokens: 1_000,
+            month_tokens: 2_000,
+            today_sessions: 1,
+        });
+        let multi_out = summary(&report(vec![a, b]), &HashSet::new(), &HashSet::new(), now);
+        assert!(
+            multi_out.contains("Total tokens: 1.5K today, 3.0K in 7d, 5.0K in 30d"),
+            "{multi_out}"
+        );
     }
 }

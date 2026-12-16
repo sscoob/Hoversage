@@ -1,4 +1,5 @@
 //! Crisp vector icons rendered via Direct2D with cached device-independent path geometries.
+use crate::types::ProviderId;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -472,4 +473,350 @@ pub unsafe fn draw_search_icon(
         1.4,
         None,
     );
+}
+
+#[allow(dead_code)]
+struct GlyphCtx<'a> {
+    rt: &'a ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    u: f32,
+    stroke: f32,
+    brush: &'a ID2D1SolidColorBrush,
+}
+
+impl<'a> GlyphCtx<'a> {
+    unsafe fn pt(&self, dx: f32, dy: f32) -> D2D_POINT_2F {
+        D2D_POINT_2F {
+            x: self.cx + dx * self.u,
+            y: self.cy + dy * self.u,
+        }
+    }
+
+    unsafe fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.rt
+            .DrawLine(self.pt(x0, y0), self.pt(x1, y1), self.brush, self.stroke, None);
+    }
+
+    unsafe fn polyline(&self, pts: &[(f32, f32)], closed: bool) {
+        for pair in pts.windows(2) {
+            self.line(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        }
+        if closed && pts.len() >= 3 {
+            let first = pts[0];
+            let last = pts[pts.len() - 1];
+            self.line(last.0, last.1, first.0, first.1);
+        }
+    }
+
+    unsafe fn dot(&self, dx: f32, dy: f32, r: f32) {
+        self.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: self.pt(dx, dy),
+                radiusX: r * self.u,
+                radiusY: r * self.u,
+            },
+            self.brush,
+        );
+    }
+
+    unsafe fn ring(&self, dx: f32, dy: f32, rx: f32, ry: f32) {
+        self.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: self.pt(dx, dy),
+                radiusX: rx * self.u,
+                radiusY: ry * self.u,
+            },
+            self.brush,
+            self.stroke,
+            None,
+        );
+    }
+
+    unsafe fn hexagon(&self, r: f32) {
+        let h = r * 0.8660254;
+        let v = r * 0.5;
+        self.polyline(
+            &[
+                (0.0, -r),
+                (h, -v),
+                (h, v),
+                (0.0, r),
+                (-h, v),
+                (-h, -v),
+            ],
+            true,
+        );
+    }
+}
+
+/// Crisp, minimal geometric Direct2D vector brand glyph centered at `(cx, cy)` inside `size` DIPs.
+/// Every `ProviderId` has a dedicated 16px-20px-tuned vector mark (no generic fallback).
+#[allow(dead_code)]
+pub unsafe fn draw_provider_icon(
+    rt: &ID2D1RenderTarget,
+    id: ProviderId,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    if !cx.is_finite() || !cy.is_finite() || !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let clamped = sanitize_range(size, 8.0, 48.0, 16.0);
+    let g = GlyphCtx {
+        rt,
+        cx,
+        cy,
+        u: clamped * 0.42,
+        stroke: (clamped * 0.082).clamp(1.1, 2.0),
+        brush,
+    };
+
+    match id {
+        ProviderId::Claude => {
+            for deg in [0.0f32, 60.0, 120.0] {
+                let rad = deg.to_radians();
+                let (s, c) = (rad.sin() * 0.86, rad.cos() * 0.86);
+                g.line(-c, -s, c, s);
+            }
+            g.dot(0.0, 0.0, 0.18);
+        }
+        ProviderId::Codex => {
+            g.hexagon(0.86);
+            g.polyline(&[(0.0, -0.48), (0.42, 0.24), (-0.42, 0.24)], true);
+        }
+        ProviderId::Antigravity => {
+            g.polyline(&[(-0.72, 0.50), (0.0, -0.78), (0.72, 0.50)], false);
+            g.line(-0.36, 0.72, 0.36, 0.72);
+        }
+        ProviderId::Copilot => {
+            let visor = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 0.84 * g.u,
+                    top: cy - 0.44 * g.u,
+                    right: cx + 0.84 * g.u,
+                    bottom: cy + 0.46 * g.u,
+                },
+                radiusX: 0.34 * g.u,
+                radiusY: 0.34 * g.u,
+            };
+            rt.DrawRoundedRectangle(&visor, brush, g.stroke, None);
+            g.dot(-0.34, 0.02, 0.15);
+            g.dot(0.34, 0.02, 0.15);
+        }
+        ProviderId::GeminiCli => {
+            g.polyline(
+                &[
+                    (0.0, -0.88),
+                    (0.24, -0.24),
+                    (0.88, 0.0),
+                    (0.24, 0.24),
+                    (0.0, 0.88),
+                    (-0.24, 0.24),
+                    (-0.88, 0.0),
+                    (-0.24, -0.24),
+                ],
+                true,
+            );
+        }
+        ProviderId::Kiro => {
+            g.polyline(
+                &[(0.0, -0.84), (0.74, -0.06), (0.0, 0.84), (-0.74, -0.06)],
+                true,
+            );
+            g.line(-0.24, -0.22, -0.24, 0.08);
+            g.line(0.24, -0.22, 0.24, 0.08);
+        }
+        ProviderId::Cline => {
+            let frame = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 0.82 * g.u,
+                    top: cy - 0.72 * g.u,
+                    right: cx + 0.82 * g.u,
+                    bottom: cy + 0.72 * g.u,
+                },
+                radiusX: 0.22 * g.u,
+                radiusY: 0.22 * g.u,
+            };
+            rt.DrawRoundedRectangle(&frame, brush, g.stroke, None);
+            g.polyline(&[(-0.48, -0.24), (-0.12, 0.02), (-0.48, 0.28)], false);
+            g.line(0.04, 0.30, 0.48, 0.30);
+        }
+        ProviderId::MistralVibe => {
+            g.polyline(
+                &[
+                    (-0.72, 0.62),
+                    (-0.72, -0.62),
+                    (-0.24, -0.62),
+                    (-0.24, -0.10),
+                    (0.24, -0.10),
+                    (0.24, -0.62),
+                    (0.72, -0.62),
+                    (0.72, 0.62),
+                ],
+                false,
+            );
+            g.line(0.0, -0.10, 0.0, 0.50);
+        }
+        ProviderId::OpenCode => {
+            g.polyline(&[(-0.34, -0.44), (-0.82, 0.0), (-0.34, 0.44)], false);
+            g.polyline(&[(0.34, -0.44), (0.82, 0.0), (0.34, 0.44)], false);
+            g.line(-0.14, 0.56, 0.14, -0.56);
+        }
+        ProviderId::Kilo => {
+            g.line(-0.56, -0.72, -0.56, 0.72);
+            g.polyline(&[(0.58, -0.72), (-0.40, 0.0), (0.58, 0.72)], false);
+        }
+        ProviderId::Cursor => {
+            let r = 0.84;
+            let h = r * 0.8660254;
+            let v = r * 0.5;
+            g.hexagon(r);
+            g.line(0.0, 0.0, -h, -v);
+            g.line(0.0, 0.0, h, -v);
+            g.line(0.0, 0.0, 0.0, r);
+        }
+        ProviderId::OpenRouter => {
+            let targets = [(0.66, -0.58), (0.76, 0.0), (0.66, 0.58)];
+            g.dot(-0.68, 0.0, 0.17);
+            for (tx, ty) in targets {
+                g.line(-0.52, 0.0, tx, ty);
+                g.dot(tx, ty, 0.15);
+            }
+        }
+        ProviderId::DeepSeek => {
+            g.polyline(
+                &[
+                    (-0.78, 0.24),
+                    (-0.22, -0.64),
+                    (0.12, -0.06),
+                    (0.78, -0.30),
+                    (0.36, 0.54),
+                    (-0.42, 0.54),
+                ],
+                true,
+            );
+            g.dot(-0.22, 0.14, 0.13);
+        }
+        ProviderId::RooCode => {
+            g.polyline(
+                &[(-0.70, 0.42), (0.08, -0.68), (0.74, 0.34), (0.12, -0.18)],
+                true,
+            );
+            g.dot(0.0, 0.54, 0.15);
+        }
+        ProviderId::Moonshot => {
+            g.polyline(
+                &[
+                    (-0.14, -0.74),
+                    (-0.64, -0.34),
+                    (-0.64, 0.34),
+                    (-0.14, 0.74),
+                    (-0.30, 0.0),
+                ],
+                true,
+            );
+            g.dot(0.48, -0.26, 0.16);
+        }
+        ProviderId::SiliconFlow => {
+            let chip = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 0.54 * g.u,
+                    top: cy - 0.54 * g.u,
+                    right: cx + 0.54 * g.u,
+                    bottom: cy + 0.54 * g.u,
+                },
+                radiusX: 0.16 * g.u,
+                radiusY: 0.16 * g.u,
+            };
+            rt.DrawRoundedRectangle(&chip, brush, g.stroke, None);
+            for p in [-0.24, 0.24] {
+                g.line(p, -0.84, p, -0.54);
+                g.line(p, 0.54, p, 0.84);
+                g.line(-0.84, p, -0.54, p);
+                g.line(0.54, p, 0.84, p);
+            }
+            g.dot(0.0, 0.0, 0.16);
+        }
+        ProviderId::Zai => {
+            g.polyline(
+                &[(-0.64, -0.62), (0.64, -0.62), (-0.64, 0.62), (0.64, 0.62)],
+                false,
+            );
+            g.dot(-0.64, -0.62, 0.14);
+            g.dot(0.64, 0.62, 0.14);
+        }
+        ProviderId::Synthetic => {
+            g.hexagon(0.84);
+            g.polyline(&[(0.0, -0.44), (0.44, 0.0), (0.0, 0.44), (-0.44, 0.0)], true);
+            g.dot(0.0, 0.0, 0.14);
+        }
+        ProviderId::Novita => {
+            g.ring(0.0, 0.0, 0.84, 0.84);
+            g.polyline(
+                &[(-0.42, 0.46), (-0.42, -0.46), (0.42, 0.46), (0.42, -0.46)],
+                false,
+            );
+        }
+        ProviderId::Venice => {
+            g.polyline(&[(-0.74, -0.58), (0.0, 0.72), (0.74, -0.58)], false);
+            g.polyline(&[(-0.34, -0.58), (0.0, 0.08), (0.34, -0.58)], false);
+        }
+        ProviderId::NanoGpt => {
+            g.dot(0.0, 0.0, 0.20);
+            for angle in [42.0f32, -42.0] {
+                rt.SetTransform(&Matrix3x2::rotation(angle, cx, cy));
+                g.ring(0.0, 0.0, 0.86, 0.34);
+            }
+            rt.SetTransform(&Matrix3x2::identity());
+        }
+        ProviderId::Chutes => {
+            g.polyline(&[(-0.68, -0.62), (0.0, -0.04), (0.68, -0.62)], false);
+            g.polyline(&[(-0.68, 0.04), (0.0, 0.62), (0.68, 0.04)], false);
+        }
+        ProviderId::MiniMax => {
+            g.polyline(
+                &[
+                    (-0.82, 0.44),
+                    (-0.42, -0.62),
+                    (0.0, 0.14),
+                    (0.42, -0.62),
+                    (0.82, 0.44),
+                ],
+                false,
+            );
+            g.line(-0.82, 0.68, 0.82, 0.68);
+        }
+        ProviderId::Requesty => {
+            g.line(-0.80, 0.0, -0.14, 0.0);
+            g.line(-0.14, 0.0, 0.64, -0.52);
+            g.line(-0.14, 0.0, 0.64, 0.52);
+            g.dot(-0.14, 0.0, 0.16);
+            g.dot(0.64, -0.52, 0.16);
+            g.dot(0.64, 0.52, 0.16);
+        }
+        ProviderId::Hyperbolic => {
+            g.polyline(&[(-0.70, -0.64), (-0.22, 0.0), (-0.70, 0.64)], false);
+            g.polyline(&[(0.70, -0.64), (0.22, 0.0), (0.70, 0.64)], false);
+            g.line(-0.22, 0.0, 0.22, 0.0);
+            g.dot(0.0, -0.52, 0.13);
+            g.dot(0.0, 0.52, 0.13);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_range_clamps_and_handles_non_finite() {
+        assert_eq!(sanitize_range(16.0, 8.0, 48.0, 16.0), 16.0);
+        assert_eq!(sanitize_range(4.0, 8.0, 48.0, 16.0), 8.0);
+        assert_eq!(sanitize_range(99.0, 8.0, 48.0, 16.0), 48.0);
+        assert_eq!(sanitize_range(f32::NAN, 8.0, 48.0, 16.0), 16.0);
+        assert_eq!(sanitize_range(f32::INFINITY, 8.0, 48.0, 16.0), 16.0);
+    }
 }

@@ -159,6 +159,47 @@ impl Palette {
             self.accent
         }
     }
+
+    /// Four graduated accent & monochrome tones for the Total Tokens share bar.
+    pub fn share_bar_tones(&self) -> [D2D1_COLOR_F; 4] {
+        [
+            self.accent,
+            lerp_rgba(self.accent, self.text_secondary, 0.50),
+            self.text_muted,
+            lerp_rgba(self.text_muted, self.track, 0.48),
+        ]
+    }
+
+    /// Subtle amber/accent tint for a hot (`>= 80%`) usage bar resetting within 30 minutes.
+    /// `breath` in `[0.0, 1.0]` gently modulates fill/border alpha when ambient motion is on.
+    pub fn reset_chip_colors(&self, breath: f32) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+        let b = if breath.is_finite() {
+            breath.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tint = lerp_rgba(self.warn, self.accent, 0.35);
+        let bg = D2D1_COLOR_F {
+            a: 0.14 + 0.08 * b,
+            ..tint
+        };
+        let border = D2D1_COLOR_F {
+            a: 0.28 + 0.18 * b,
+            ..tint
+        };
+        let text = lerp_rgba(self.warn_text, self.accent_text, 0.35);
+        (bg, border, text)
+    }
+}
+
+fn lerp_rgba(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +272,40 @@ mod tests {
             assert_eq!(pal.bar_color(94.9).r.to_bits(), pal.warn.r.to_bits());
             assert_eq!(pal.bar_color(95.0).r.to_bits(), pal.danger.r.to_bits());
             assert_eq!(pal.bar_color(f64::NAN).r.to_bits(), pal.accent.r.to_bits());
+        }
+    }
+
+    #[test]
+    fn reset_chip_and_share_bar_tones_meet_contrast_and_distinctness() {
+        let accents = [
+            AccentColor::Sage,
+            AccentColor::Cyan,
+            AccentColor::Cobalt,
+            AccentColor::Amber,
+            AccentColor::Coral,
+            AccentColor::Mono,
+        ];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for accent in accents {
+                let pal = Palette::for_mode(mode, accent);
+                for breath in [0.0f32, 1.0, f32::NAN] {
+                    let (bg, border, text) = pal.reset_chip_colors(breath);
+                    assert!(bg.a > 0.0 && border.a > bg.a);
+                    let ratio = contrast(text, bg, pal.card);
+                    assert!(ratio >= 4.5, "{mode:?} / {accent:?} chip contrast: {ratio}");
+                }
+                let tones = pal.share_bar_tones();
+                for (idx, tone) in tones.iter().enumerate() {
+                    assert!(
+                        tone.r.is_finite() && tone.g.is_finite() && tone.b.is_finite(),
+                        "non-finite tone {idx}"
+                    );
+                    let diff = (tone.r - pal.card.r).abs()
+                        + (tone.g - pal.card.g).abs()
+                        + (tone.b - pal.card.b).abs();
+                    assert!(diff > 0.15, "{mode:?}/{accent:?} tone {idx} too close to card");
+                }
+            }
         }
     }
 }

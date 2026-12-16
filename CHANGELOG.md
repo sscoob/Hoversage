@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-17
+
+### Added
+
+- **3 New Providers (25 Total) & Complete Direct2D Vector Icon Set:**
+  - **MiniMax** (`MINIMAX_API_KEY` / `MINIMAX_CODING_API_KEY`): coding plan quota bar, remaining count, and reset timer via `api.minimax.io` with automatic `api.minimaxi.com` `.cn` fallback on HTTP-200 auth errors.
+  - **Requesty** (`REQUESTY_API_KEY`): USD balance & optional plan tier via `api.requesty.ai/v1/balance`.
+  - **Hyperbolic** (`HYPERBOLIC_API_KEY`): USD credit balance via `api.hyperbolic.xyz/v1/billing/get_current_balance`.
+  - Added zero-alloc Direct2D geometric brand icons (`icons::draw_provider_icon`) covering all 25 providers.
+- **Total Tokens Breakdown Bar & Reset Urgency Polish:**
+  - Added a sleek 4px proportional stacked share bar (top 3 providers + "Other") and a one-line percentage legend inside the Total Tokens summary card for `Today` / `7d` / `30d`.
+  - Added a subtle breathing reset-countdown urgency chip when a usage bar is hot (`>= 80%`) and resets within 30 minutes (WCAG >= 4.5 contrast verified across both themes and all 6 accents).
+- **Customizable Global Hotkey Presets & Sort by Most Tokens:**
+  - Added `HotkeyPreset` (`Ctrl+Alt+H`, `Ctrl+Shift+H`, `Alt+Shift+H`, `Ctrl+Alt+U`, `Off`) configurable live from both Settings -> `Global Hotkey` and the tray right-click menu, with dynamic display in the Shortcuts sheet (`?`) and toast feedback on conflict.
+  - Added `SortOrder::MostTokens` (`Tokens`) sorting providers descending by their active token window (`Today` / `7d` / `30d`) with stable tie-breaking.
+- **Rich CLI Mode (`--summary`, `--tokens`, `--provider`, `--help`):**
+  - `--summary` / `-s`: terminal dashboard with ASCII progress bars, reset countdowns, balances, and combined token totals.
+  - `--tokens` / `-t`: aligned token breakdown table sorted by usage with percentage shares and grand total.
+  - `--provider <query>` / `-p <query>`: case-insensitive filter for `--json`, `--summary`, and `--tokens`.
+  - Clipboard summary now appends a combined `Total tokens:` footer when multiple providers report local tokens.
+- **Mistral Vibe Local Token Tracking:**
+  - Added cached Today / 7d / 30d token & session counting from `~/.vibe/logs/session/` (`unified/*/listing-summary.json`, legacy `meta.json`, and `messages.jsonl`).
+
+### Fixed
+
+- **Kilo Empty `session_message` Fallback:** `localdb.rs` now falls back to the `message` table whenever `session_message` is empty, and uses an index-friendly range scan (`MULTI-INDEX OR`) + bounded `SQLITE_BUSY` / `SQLITE_LOCKED` retries in `sqlite.rs`.
+- **Gemini CLI 401 Refresh & Windows Discovery:** Matched `EXPIRED` alongside `"Account access denied"` so expired OAuth tokens trigger forced refresh; added local token visibility for API-key/Vertex modes and Scoop/Volta/fnm/npm/pnpm/bun discovery roots.
+- **Cline / Roo Code Empty Dir Protection:** Empty VS Code extension `tasks/` directories no longer overwrite Cline CLI session tokens/notes; added Antigravity/Kiro/Trae/Void editor hosts and standalone `~/.cline/tasks` scanning.
+- **Core Providers & Log Scanner Speed:** Added `transcript_full.jsonl` fallback without double-counting in `antigravity.rs`, raw-byte SIMD pre-filtering in `logs.rs`, `read_stable_json` + 401 refresh-race retries in `claude.rs`/`codex.rs`, Claude extra-usage dollar credit bars, and zero-alloc `AnimState::bar` + UTF-16 `draw_text` buffer reuse.
+- **Test Coverage:** Expanded unit test suite from `112` to `151` tests.
+
 ## [0.15.0] - 2026-12-16
 
 ### Fixed

@@ -69,7 +69,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     if !s.bars.iter().any(|b| b.label != "On-demand") && summary["isUnlimited"] != true {
         let legacy = get(a.get("https://cursor.com/api/usage").query("user", &id));
         match legacy {
-            Ok(v) => parse_requests(s, &v, date(&summary["billingCycleEnd"])),
+            Ok(v) => parse_requests(s, &v, parse_reset(&summary["billingCycleEnd"])),
             Err(err) if s.plan.is_none() => return Err(err),
             _ => {}
         }
@@ -77,10 +77,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     if s.bars.is_empty() && s.plan.is_none() {
         return Err(INVALID);
     }
-    s.status = if !s.bars.is_empty()
-        && summary["isUnlimited"] != true
-        && s.bars.iter().all(|b| b.used_percent >= 100.0)
-    {
+    s.status = if is_rate_limited(s, &summary) {
         ProviderStatus::RateLimited
     } else {
         ProviderStatus::Connected
@@ -88,28 +85,51 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     Ok(())
 }
 
+fn is_rate_limited(s: &ProviderSnapshot, summary: &Value) -> bool {
+    !s.bars.is_empty()
+        && summary["isUnlimited"] != true
+        && !has_uncapped_on_demand(summary)
+        && s.bars.iter().all(|b| b.used_percent >= 100.0)
+}
+
+fn has_uncapped_on_demand(summary: &Value) -> bool {
+    let od = &summary["individualUsage"]["onDemand"];
+    od["enabled"] == true && number(&od["limit"]).is_none_or(|l| l <= 0.0)
+}
+
+fn parse_reset(v: &Value) -> Option<DateTime<Utc>> {
+    epoch(v).or_else(|| {
+        chrono::NaiveDate::parse_from_str(v.as_str()?.trim(), "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc())
+    })
+}
+
 fn format_plan(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "free" => "Free".into(),
-        "free_trial" => "Free Trial".into(),
+        "free_trial" | "free-trial" => "Free Trial".into(),
         "pro" => "Pro".into(),
-        "pro_plus" => "Pro+".into(),
+        "pro_plus" | "pro-plus" | "pro+" => "Pro+".into(),
         "ultra" => "Ultra".into(),
         "business" => "Business".into(),
         "enterprise" => "Enterprise".into(),
-        _ => title_case(&raw.trim().replace('_', " ")),
+        _ => title_case(&raw.trim().replace(['_', '-'], " ")),
     }
 }
 
 fn parse_summary(s: &mut ProviderSnapshot, v: &Value) {
-    s.plan = string(&v["membershipType"])
+    s.plan = [&v["membershipType"], &v["plan"]]
+        .into_iter()
+        .find_map(string)
         .filter(|p| {
             p.len() <= 32
                 && p.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b" -_+".contains(&b))
         })
         .map(format_plan);
-    let reset = date(&v["billingCycleEnd"]);
+    let reset = parse_reset(&v["billingCycleEnd"]);
     for (field, label) in [
         ("plan", "Included credits"),
         ("overall", "Personal cap"),
@@ -222,5 +242,25 @@ mod tests {
         );
         assert_eq!(s.bars[1].used_percent, 25.0);
         assert_eq!(s.bars[1].detail.as_deref(), Some("25 / 100"));
+    }
+
+    #[test]
+    fn formats_hyphenated_plans_parses_epoch_reset_and_respects_uncapped_ondemand() {
+        let mut s = snapshot(ProviderId::Cursor);
+        let summary = json!({
+            "membershipType": "pro-plus",
+            "billingCycleEnd": 1798761600_i64,
+            "individualUsage": {
+                "plan": {"used": 2000, "limit": 2000},
+                "onDemand": {"enabled": true, "used": 125}
+            }
+        });
+        parse_summary(&mut s, &summary);
+        assert_eq!(s.plan.as_deref(), Some("Pro+"));
+        assert_eq!(s.bars[0].resets_at.unwrap().timestamp(), 1798761600);
+        assert!(!is_rate_limited(&s, &summary));
+
+        assert_eq!(format_plan("free-trial"), "Free Trial");
+        assert_eq!(format_plan("team-enterprise"), "Team Enterprise");
     }
 }

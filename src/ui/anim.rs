@@ -144,7 +144,7 @@ struct BarAnim {
 /// Per-frame animation memory: tweened bar fills, hover fades, damped springs, kinetic scroll.
 #[derive(Default)]
 pub struct AnimState {
-    bars: HashMap<(AccountKey, String), BarAnim>,
+    bars: HashMap<AccountKey, Vec<(String, BarAnim)>>,
     hover: HashMap<HoverKey, f32>,
     scalars: HashMap<ScalarKey, f32>,
     visual_scroll: Option<f32>,
@@ -159,7 +159,7 @@ impl AnimState {
         // Cap dt so a frame after a long idle gap doesn't skip the whole fade.
         self.dt = self
             .last
-            .map_or(0.0, |l| now.duration_since(l).as_secs_f32().min(0.035));
+            .map_or(0.0, |l| now.saturating_duration_since(l).as_secs_f32().min(0.035));
         self.last = Some(now);
         self.now = Some(now);
         self.busy = false;
@@ -245,24 +245,38 @@ impl AnimState {
     ) -> f32 {
         let target = clamp01(target);
         let now = self.now.unwrap_or_else(Instant::now);
-        let key = (account, label.to_owned());
+        let list = self.bars.entry(account).or_default();
         if reduced_motion {
-            self.bars.insert(
-                key,
+            if let Some((_, existing)) = list.iter_mut().find(|(l, _)| l == label) {
+                existing.from = target;
+                existing.to = target;
+                existing.start = now;
+            } else {
+                list.push((
+                    label.to_owned(),
+                    BarAnim {
+                        from: target,
+                        to: target,
+                        start: now,
+                    },
+                ));
+            }
+            return target;
+        }
+        let e = if let Some((_, existing)) = list.iter_mut().find(|(l, _)| l == label) {
+            existing
+        } else {
+            list.push((
+                label.to_owned(),
                 BarAnim {
-                    from: target,
+                    from: 0.0,
                     to: target,
                     start: now,
                 },
-            );
-            return target;
-        }
-        let e = self.bars.entry(key).or_insert(BarAnim {
-            from: 0.0,
-            to: target,
-            start: now,
-        });
-        let progress = |e: &BarAnim| now.duration_since(e.start).as_secs_f32() / BAR_ANIM_SECS;
+            ));
+            &mut list.last_mut().unwrap().1
+        };
+        let progress = |e: &BarAnim| now.saturating_duration_since(e.start).as_secs_f32() / BAR_ANIM_SECS;
         if (e.to - target).abs() > 1e-4 {
             let p = progress(e);
             e.from = if p >= 1.0 {
@@ -408,6 +422,28 @@ mod tests {
         assert_eq!(a.bar(key, "5h", f32::NAN, false), 0.0);
         assert_eq!(a.scalar(ScalarKey::HeaderGauge, f32::NAN, 10.0, false), 0.0);
         assert_eq!(a.scroll(f32::INFINITY, false), 0.0);
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn multiple_bars_per_account_track_independently_and_settle() {
+        let mut a = AnimState::default();
+        let t0 = Instant::now();
+        a.begin(t0);
+        let key = AccountKey::from_key("claude");
+        assert_eq!(a.bar(key, "5h Session", 0.5, false), 0.0);
+        assert_eq!(a.bar(key, "7d Weekly", 0.8, false), 0.0);
+        assert!(a.busy);
+
+        a.begin(t0 + std::time::Duration::from_millis(360));
+        let v5 = a.bar(key, "5h Session", 0.5, false);
+        let v7 = a.bar(key, "7d Weekly", 0.8, false);
+        assert!(v5 > 0.0 && v5 < 0.5);
+        assert!(v7 > v5 && v7 < 0.8);
+
+        a.begin(t0 + std::time::Duration::from_secs(1));
+        assert_eq!(a.bar(key, "5h Session", 0.5, false), 0.5);
+        assert_eq!(a.bar(key, "7d Weekly", 0.8, false), 0.8);
         assert!(!a.busy);
     }
 }

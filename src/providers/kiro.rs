@@ -63,6 +63,42 @@ pub(super) fn clear_backoff() {
     *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+fn kiro_exe_candidates(
+    dir: &Path,
+    home: Option<&Path>,
+    env_fn: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![dir.join("kiro-cli.exe")];
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(path) = env_fn("PATH").filter(|v| !v.is_empty()) {
+        for pdir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+            push(pdir.join("kiro-cli.exe"));
+        }
+    }
+    if let Some(h) = home {
+        push(h.join(".cargo/bin/kiro-cli.exe"));
+    }
+    if let Some(scoop) = env_fn("SCOOP")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join("scoop")))
+    {
+        push(scoop.join("shims/kiro-cli.exe"));
+    }
+    candidates
+}
+
+fn find_kiro_exe(dir: &Path) -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    kiro_exe_candidates(dir, home.as_deref(), |k| std::env::var_os(k))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
 /// Let kiro-cli refresh its own expired login (it owns and rewrites the token).
 fn refresh(dir: &Path) {
     {
@@ -72,10 +108,9 @@ fn refresh(dir: &Path) {
         }
         *last = Some(Instant::now());
     }
-    let exe = dir.join("kiro-cli.exe");
-    if !exe.is_file() {
+    let Some(exe) = find_kiro_exe(dir) else {
         return;
-    }
+    };
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
@@ -190,10 +225,17 @@ fn credit_bar(label: &str, used: f64, limit: f64, reset: Option<DateTime<Utc>>) 
 
 fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
     let list = v["usageBreakdownList"].as_array().ok_or(INVALID)?;
-    s.plan = string(&v["subscriptionInfo"]["subscriptionTitle"]).map(|t| {
-        let t = t.trim();
-        title_case(t.strip_prefix("KIRO ").unwrap_or(t))
-    });
+    s.plan = string(&v["subscriptionInfo"]["subscriptionTitle"])
+        .filter(|t| t.len() <= 48 && t.chars().all(|c| !c.is_control()))
+        .map(|t| {
+            let normalized = t.trim().replace('_', " ");
+            let stripped = normalized
+                .strip_prefix("KIRO ")
+                .or_else(|| normalized.strip_prefix("Kiro "))
+                .or_else(|| normalized.strip_prefix("kiro "))
+                .unwrap_or(&normalized);
+            title_case(stripped)
+        });
     let mut main_bars: Vec<UsageBar> = Vec::new();
     let mut extra_bars: Vec<UsageBar> = Vec::new();
     let mut bonus_idx = 0usize;
@@ -405,5 +447,37 @@ mod tests {
         assert_eq!(s.bars[2].used_percent, 0.0);
         assert_eq!(s.bars[2].detail.as_deref(), Some("0/100 credits"));
         assert_eq!(s.bars[3].label, "Bonus 2");
+    }
+
+    #[test]
+    fn formats_mixed_case_plans_and_discovers_windows_cli_fallbacks() {
+        let mut s = snapshot(ProviderId::Kiro);
+        parse(
+            &json!({
+                "subscriptionInfo": {"subscriptionTitle": "Kiro_Pro_Plus"},
+                "usageBreakdownList": []
+            }),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.plan.as_deref(), Some("Pro Plus"));
+        assert_eq!(s.note.as_deref(), Some("No active credit pools"));
+
+        let cands = kiro_exe_candidates(
+            Path::new(r"C:\Users\u\AppData\Local\Kiro-Cli"),
+            Some(Path::new(r"C:\Users\u")),
+            |k| match k {
+                "PATH" => Some(r"C:\Tools\bin".into()),
+                "SCOOP" => Some(r"D:\Scoop".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            cands[0],
+            PathBuf::from(r"C:\Users\u\AppData\Local\Kiro-Cli\kiro-cli.exe")
+        );
+        assert!(cands.contains(&PathBuf::from(r"C:\Tools\bin\kiro-cli.exe")));
+        assert!(cands.contains(&PathBuf::from(r"C:\Users\u\.cargo/bin/kiro-cli.exe")));
+        assert!(cands.contains(&PathBuf::from(r"D:\Scoop\shims/kiro-cli.exe")));
     }
 }

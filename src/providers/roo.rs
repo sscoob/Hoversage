@@ -241,20 +241,68 @@ pub(super) fn fetch_extension(
     name: &'static str,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTask>>> = OnceLock::new();
     let Some(root) = dirs::config_dir() else {
         return Ok(());
     };
+    let roots: Vec<PathBuf> = [
+        "Code",
+        "Code - Insiders",
+        "Cursor",
+        "Windsurf",
+        "VSCodium",
+        "Antigravity",
+        "Kiro",
+        "Trae",
+        "Void",
+    ]
+    .into_iter()
+    .map(|host| root.join(host).join("User/globalStorage").join(ext_id).join("tasks"))
+    .collect();
+    scan_task_roots(&roots, name, Local::now().date_naive(), s)
+}
+
+pub(super) fn scan_task_roots(
+    roots: &[PathBuf],
+    name: &'static str,
+    today: NaiveDate,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTask>>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    scan(&root, ext_id, name, Local::now().date_naive(), &mut cache, s)
+    scan_roots(roots, name, today, &mut cache, s)
 }
 
+#[cfg(test)]
 fn scan(
     root: &Path,
     ext_id: &str,
+    name: &'static str,
+    today: NaiveDate,
+    cache: &mut HashMap<PathBuf, CachedTask>,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
+    let roots: Vec<PathBuf> = [
+        "Code",
+        "Code - Insiders",
+        "Cursor",
+        "Windsurf",
+        "VSCodium",
+        "Antigravity",
+        "Kiro",
+        "Trae",
+        "Void",
+    ]
+    .into_iter()
+    .map(|host| root.join(host).join("User/globalStorage").join(ext_id).join("tasks"))
+    .collect();
+    scan_roots(&roots, name, today, cache, s)
+}
+
+fn scan_roots(
+    roots: &[PathBuf],
     name: &'static str,
     today: NaiveDate,
     cache: &mut HashMap<PathBuf, CachedTask>,
@@ -268,14 +316,7 @@ fn scan(
     // An editor migration can leave two copies of a task. Use the newest (tie-break largest) copy.
     let mut files = HashMap::new();
     let mut unreadable = 0u32;
-    let mut ext_roots = Vec::new();
-    for host in ["Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium"] {
-        let dir = root
-            .join(host)
-            .join("User/globalStorage")
-            .join(ext_id)
-            .join("tasks");
-        ext_roots.push(dir.clone());
+    for dir in roots {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -355,7 +396,9 @@ fn scan(
         let mut this_week = false;
         for (&date, day) in &cache[&path].task.0 {
             if logs::add_date(&mut summary, today, date, day.tokens) {
-                summary.today_sessions = summary.today_sessions.saturating_add(1);
+                if day.tokens > 0 || day.spend > 0.0 {
+                    summary.today_sessions = summary.today_sessions.saturating_add(1);
+                }
                 if (today_spend + day.spend).is_finite() {
                     today_spend += day.spend;
                 }
@@ -364,13 +407,15 @@ fn scan(
                 if (spend + day.spend).is_finite() {
                     spend += day.spend;
                 }
-                this_week = true;
+                if day.tokens > 0 || day.spend > 0.0 {
+                    this_week = true;
+                }
             }
         }
         week_sessions += u64::from(this_week);
         active.insert(path);
     }
-    cache.retain(|p, _| !ext_roots.iter().any(|r| p.starts_with(r)) || active.contains(p));
+    cache.retain(|p, _| !roots.iter().any(|r| p.starts_with(r)) || active.contains(p));
     if detected {
         if unreadable > 0 && active.is_empty() {
             return Err(match name {
@@ -381,24 +426,28 @@ fn scan(
         }
         let today_spend = clean_usd(today_spend);
         let spend = clean_usd(spend);
+        let has_existing_cli_tokens = s.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
+        let ext_is_empty = !summary.has_any() && spend == 0.0 && unreadable == 0;
         let partial = if unreadable > 0 {
             format!(" · {unreadable} unreadable")
         } else {
             String::new()
         };
-        if s.note.is_none() {
-            s.note = Some(format!(
-                "Tasks {} today / {week_sessions} in 7d · ${today_spend:.2} today{partial}",
-                summary.today_sessions
-            ));
+        if !(ext_is_empty && has_existing_cli_tokens) {
+            if s.note.is_none() {
+                s.note = Some(format!(
+                    "Tasks {} today / {week_sessions} in 7d · ${today_spend:.2} today{partial}",
+                    summary.today_sessions
+                ));
+            }
+            if s.badge.is_none() {
+                s.badge = Some(format!("${spend:.2} this week"));
+            }
         }
         if s.local_tokens.is_none() {
             s.local_tokens = Some(summary);
         } else {
             merge_tokens(&mut s.local_tokens, summary);
-        }
-        if s.badge.is_none() {
-            s.badge = Some(format!("${spend:.2} this week"));
         }
         if s.status == ProviderStatus::NotDetected {
             s.status = ProviderStatus::Connected;
@@ -533,6 +582,59 @@ mod tests {
         .unwrap();
         let t = s.local_tokens.unwrap();
         assert_eq!((t.today_tokens, t.today_sessions), (110, 3));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_extension_dir_preserves_existing_cli_tokens_and_skips_zero_token_sessions() {
+        let ts = Utc::now();
+        let today = logs::local_date(ts);
+        let root = std::env::temp_dir().join(format!(
+            "hs-roo-cli-preserve-{}-{}",
+            std::process::id(),
+            ts.timestamp_nanos_opt().unwrap()
+        ));
+        let empty_ext = root.join("Antigravity/User/globalStorage/saoudrizwan.claude-dev/tasks");
+        let zero_task = root.join("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/zero");
+        fs::create_dir_all(&empty_ext).unwrap();
+        fs::create_dir_all(&zero_task).unwrap();
+        fs::write(
+            zero_task.join("ui_messages.json"),
+            json!([{"ts": ts.timestamp_millis(), "say": "api_req_started", "text": "{\"tokensIn\":0,\"cost\":0}"}]).to_string(),
+        )
+        .unwrap();
+
+        let mut cache = HashMap::new();
+        let mut cline = snapshot(ProviderId::Cline);
+        cline.local_tokens = Some(TokenSummary {
+            today_tokens: 55,
+            week_tokens: 55,
+            month_tokens: 55,
+            today_sessions: 1,
+        });
+        scan(
+            &root,
+            "saoudrizwan.claude-dev",
+            "Cline",
+            today,
+            &mut cache,
+            &mut cline,
+        )
+        .unwrap();
+        assert_eq!(cline.note, None);
+        assert_eq!(cline.badge, None);
+
+        let mut roo = snapshot(ProviderId::RooCode);
+        scan(
+            &root,
+            "rooveterinaryinc.roo-cline",
+            "Roo Code",
+            today,
+            &mut cache,
+            &mut roo,
+        )
+        .unwrap();
+        assert_eq!(roo.local_tokens.unwrap().today_sessions, 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

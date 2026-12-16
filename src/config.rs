@@ -69,11 +69,57 @@ impl AccentColor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum HotkeyPreset {
+    #[default]
+    CtrlAltH,
+    CtrlShiftH,
+    AltShiftH,
+    CtrlAltU,
+    Off,
+}
+
+impl HotkeyPreset {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::CtrlAltH => Self::CtrlShiftH,
+            Self::CtrlShiftH => Self::AltShiftH,
+            Self::AltShiftH => Self::CtrlAltU,
+            Self::CtrlAltU => Self::Off,
+            Self::Off => Self::CtrlAltH,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltH => "Ctrl+Alt+H",
+            Self::CtrlShiftH => "Ctrl+Shift+H",
+            Self::AltShiftH => "Alt+Shift+H",
+            Self::CtrlAltU => "Ctrl+Alt+U",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Win32 `(modifiers, vk)` pair for `RegisterHotKey`, or `None` when `Off`.
+    pub fn win32_combo(self) -> Option<(u32, u32)> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        match self {
+            Self::CtrlAltH => Some((MOD_CONTROL.0 | MOD_ALT.0, u32::from(b'H'))),
+            Self::CtrlShiftH => Some((MOD_CONTROL.0 | MOD_SHIFT.0, u32::from(b'H'))),
+            Self::AltShiftH => Some((MOD_ALT.0 | MOD_SHIFT.0, u32::from(b'H'))),
+            Self::CtrlAltU => Some((MOD_CONTROL.0 | MOD_ALT.0, u32::from(b'U'))),
+            Self::Off => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SortOrder {
     #[default]
     Default,
     Tightest,
     SoonestReset,
+    MostTokens,
 }
 
 impl SortOrder {
@@ -81,7 +127,8 @@ impl SortOrder {
         match self {
             Self::Default => Self::Tightest,
             Self::Tightest => Self::SoonestReset,
-            Self::SoonestReset => Self::Default,
+            Self::SoonestReset => Self::MostTokens,
+            Self::MostTokens => Self::Default,
         }
     }
 
@@ -90,6 +137,7 @@ impl SortOrder {
             Self::Default => "Default",
             Self::Tightest => "Tightest",
             Self::SoonestReset => "Soonest",
+            Self::MostTokens => "Tokens",
         }
     }
 }
@@ -173,9 +221,12 @@ pub struct AppConfig {
     /// Window opacity percentage (75, 85, 92, or 100). Snaps to 100% while hovered.
     #[serde(default = "default_opacity")]
     pub window_opacity: u8,
-    /// Register Ctrl+Alt+H to toggle Hoversage from anywhere.
+    /// Register global toggle hotkey (kept in sync with `hotkey_preset` for legacy configs).
     #[serde(default = "yes")]
     pub global_hotkey: bool,
+    /// Global hotkey preset to toggle Hoversage from anywhere.
+    #[serde(default)]
+    pub hotkey_preset: HotkeyPreset,
     /// Per-account hide list (keyed by `ProviderSnapshot::key()`) for multi-account providers.
     #[serde(default)]
     pub hidden_accounts: HashSet<String>,
@@ -220,6 +271,7 @@ impl Default for AppConfig {
             accent: AccentColor::Sage,
             window_opacity: 100,
             global_hotkey: true,
+            hotkey_preset: HotkeyPreset::CtrlAltH,
             hidden_accounts: HashSet::new(),
             hidden_profile_aliases: HashMap::new(),
             collapsed_providers: HashSet::new(),
@@ -304,6 +356,13 @@ impl AppConfig {
             Ok(cfg) => cfg,
             Err(_) => Self::recover_partial_json(raw).unwrap_or_default(),
         };
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
+            if !map.contains_key("hotkey_preset") && !cfg.global_hotkey {
+                cfg.hotkey_preset = HotkeyPreset::Off;
+            } else if map.contains_key("hotkey_preset") && !map.contains_key("global_hotkey") {
+                cfg.global_hotkey = cfg.hotkey_preset != HotkeyPreset::Off;
+            }
+        }
         cfg.sanitize();
         cfg
     }
@@ -414,6 +473,25 @@ impl AppConfig {
     pub fn opacity_label(&self) -> String {
         format!("{}%", normalize_opacity(self.window_opacity))
     }
+
+    pub fn effective_hotkey_preset(&self) -> HotkeyPreset {
+        if self.global_hotkey {
+            self.hotkey_preset
+        } else {
+            HotkeyPreset::Off
+        }
+    }
+
+    pub fn set_hotkey_preset(&mut self, preset: HotkeyPreset) {
+        self.hotkey_preset = preset;
+        self.global_hotkey = preset != HotkeyPreset::Off;
+    }
+
+    pub fn cycle_hotkey_preset(&mut self) -> HotkeyPreset {
+        let next = self.effective_hotkey_preset().cycle();
+        self.set_hotkey_preset(next);
+        next
+    }
     pub fn is_snapshot_hidden(&self, p: &crate::types::ProviderSnapshot) -> bool {
         self.hidden_providers.contains(&p.id) || self.hidden_accounts.contains(&p.key())
     }
@@ -480,6 +558,9 @@ mod tests {
         cfg.sort_order = cfg.sort_order.cycle();
         assert_eq!(cfg.sort_order, SortOrder::SoonestReset);
         cfg.sort_order = cfg.sort_order.cycle();
+        assert_eq!(cfg.sort_order, SortOrder::MostTokens);
+        assert_eq!(cfg.sort_order.label(), "Tokens");
+        cfg.sort_order = cfg.sort_order.cycle();
         assert_eq!(cfg.sort_order, SortOrder::Default);
 
         assert_eq!(cfg.window_opacity, 100);
@@ -527,5 +608,89 @@ mod tests {
         let garbage = AppConfig::from_json_str("{not valid json");
         assert!(garbage.theme_follows_system);
         assert_eq!(garbage.refresh_interval_secs, 120);
+    }
+
+    #[test]
+    fn hotkey_preset_cycle_labels_serde_and_win32_combo() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+
+        let expected = [
+            (
+                HotkeyPreset::CtrlAltH,
+                "Ctrl+Alt+H",
+                "\"ctrl_alt_h\"",
+                Some((MOD_CONTROL.0 | MOD_ALT.0, u32::from(b'H'))),
+            ),
+            (
+                HotkeyPreset::CtrlShiftH,
+                "Ctrl+Shift+H",
+                "\"ctrl_shift_h\"",
+                Some((MOD_CONTROL.0 | MOD_SHIFT.0, u32::from(b'H'))),
+            ),
+            (
+                HotkeyPreset::AltShiftH,
+                "Alt+Shift+H",
+                "\"alt_shift_h\"",
+                Some((MOD_ALT.0 | MOD_SHIFT.0, u32::from(b'H'))),
+            ),
+            (
+                HotkeyPreset::CtrlAltU,
+                "Ctrl+Alt+U",
+                "\"ctrl_alt_u\"",
+                Some((MOD_CONTROL.0 | MOD_ALT.0, u32::from(b'U'))),
+            ),
+            (HotkeyPreset::Off, "Off", "\"off\"", None),
+        ];
+
+        let mut cur = HotkeyPreset::default();
+        assert_eq!(cur, HotkeyPreset::CtrlAltH);
+        for (preset, label, json, combo) in expected {
+            assert_eq!(cur, preset);
+            assert_eq!(preset.label(), label);
+            assert_eq!(serde_json::to_string(&preset).unwrap(), json);
+            assert_eq!(serde_json::from_str::<HotkeyPreset>(json).unwrap(), preset);
+            assert_eq!(preset.win32_combo(), combo);
+            cur = cur.cycle();
+        }
+        assert_eq!(cur, HotkeyPreset::CtrlAltH);
+    }
+
+    #[test]
+    fn hotkey_preset_backward_compat_with_legacy_config() {
+        let legacy_off = AppConfig::from_json_str(r#"{"global_hotkey": false}"#);
+        assert!(!legacy_off.global_hotkey);
+        assert_eq!(legacy_off.hotkey_preset, HotkeyPreset::Off);
+        assert_eq!(legacy_off.effective_hotkey_preset(), HotkeyPreset::Off);
+
+        let preset_only = AppConfig::from_json_str(r#"{"hotkey_preset": "off"}"#);
+        assert!(!preset_only.global_hotkey);
+        assert_eq!(preset_only.effective_hotkey_preset(), HotkeyPreset::Off);
+
+        let preset_shift = AppConfig::from_json_str(r#"{"hotkey_preset": "ctrl_shift_h"}"#);
+        assert!(preset_shift.global_hotkey);
+        assert_eq!(preset_shift.hotkey_preset, HotkeyPreset::CtrlShiftH);
+        assert_eq!(preset_shift.effective_hotkey_preset(), HotkeyPreset::CtrlShiftH);
+
+        let future = AppConfig::from_json_str(r#"{"theme":"light","hotkey_preset":"future_v9"}"#);
+        assert_eq!(future.theme, ThemeMode::Light);
+        assert_eq!(future.effective_hotkey_preset(), HotkeyPreset::CtrlAltH);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::CtrlShiftH);
+        assert!(cfg.global_hotkey);
+        assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::AltShiftH);
+        assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::CtrlAltU);
+        assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::Off);
+        assert!(!cfg.global_hotkey);
+        assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::CtrlAltH);
+        assert!(cfg.global_hotkey);
+    }
+
+    #[test]
+    fn sort_order_most_tokens_serde_and_label() {
+        let json = serde_json::to_string(&SortOrder::MostTokens).unwrap();
+        assert_eq!(json, "\"most_tokens\"");
+        assert_eq!(serde_json::from_str::<SortOrder>(&json).unwrap(), SortOrder::MostTokens);
+        assert_eq!(SortOrder::MostTokens.label(), "Tokens");
     }
 }

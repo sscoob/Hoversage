@@ -41,11 +41,17 @@ impl<T: Clone> LogCache<T> {
         mut parse: impl FnMut(&Path) -> Option<T>,
     ) -> Vec<T> {
         let cache_lock = self.0.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut seen_roots = HashSet::new();
         let mut seen_paths = HashSet::new();
         let mut stamps = Vec::new();
         for root in roots {
             if !root.is_dir() {
                 continue;
+            }
+            if let Ok(canon) = fs::canonicalize(root) {
+                if !seen_roots.insert(canon) {
+                    continue;
+                }
             }
             for stamp in recent(root, depth) {
                 if filter(&stamp.path) && seen_paths.insert(stamp.path.clone()) {
@@ -128,7 +134,12 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
             let path = entry.path();
             if kind.is_dir() && levels > 0 {
                 dirs.push((path, levels - 1));
-            } else if kind.is_file() && path.extension().is_some_and(|v| v == "jsonl") {
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("jsonl"))
+            {
                 if let Ok(meta) = entry.metadata() {
                     if let Ok(modified) = meta.modified() {
                         if modified >= cutoff {
@@ -188,6 +199,41 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let len = needle.len();
+    if len == 0 {
+        return true;
+    }
+    if haystack.len() < len {
+        return false;
+    }
+    if len == 1 {
+        return haystack.contains(&needle[0]);
+    }
+    // Anchor on a non-structural byte so JSON quotes/whitespace don't trigger inner compares.
+    let anchor = needle
+        .iter()
+        .position(|&b| !matches!(b, b'"' | b' ' | b':' | b',' | b'{' | b'}'))
+        .unwrap_or(0);
+    let target = needle[anchor];
+    let max_start = haystack.len() - len;
+    let mut start = 0;
+    while start <= max_start {
+        let Some(rel) = haystack[start + anchor..=max_start + anchor]
+            .iter()
+            .position(|&b| b == target)
+        else {
+            return false;
+        };
+        let cand = start + rel;
+        if &haystack[cand..cand + len] == needle {
+            return true;
+        }
+        start = cand + 1;
+    }
+    false
+}
+
 fn scan_with_limit(
     path: &Path,
     needle: &str,
@@ -197,8 +243,9 @@ fn scan_with_limit(
     let Ok(file) = File::open(path) else {
         return false;
     };
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::with_capacity(4096);
+    let needle = needle.as_bytes();
     let mut first = true;
     loop {
         let within_limit = match read_bounded_line(&mut reader, &mut line, limit) {
@@ -216,7 +263,7 @@ fn scan_with_limit(
         } else {
             &line
         };
-        if std::str::from_utf8(slice).is_ok_and(|s| s.contains(needle)) {
+        if bytes_contains(slice, needle) {
             if let Ok(row) = serde_json::from_slice(slice) {
                 accept(row)
             }
@@ -385,5 +432,33 @@ mod tests {
         assert_eq!(s.today_tokens, u64::MAX);
         assert_eq!(s.week_tokens, u64::MAX);
         assert_eq!(s.month_tokens, u64::MAX);
+    }
+
+    #[test]
+    fn bytes_contains_and_duplicate_roots_work_accurately() {
+        assert!(bytes_contains(b"hello", b""));
+        assert!(bytes_contains(b"x\"usage\":1", b"\"usage\""));
+        assert!(!bytes_contains(b"\"usag", b"\"usage\""));
+        assert!(!bytes_contains(b"\"usage", b"\"usage\""));
+        assert!(bytes_contains(b"\xFF\"_tokens\":5", b"_tokens\""));
+        assert!(!bytes_contains(b"ab", b"abc"));
+
+        let root = std::env::temp_dir().join(format!(
+            "hoversage-duproots-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.jsonl"), b"{\"usage\":7}\n").unwrap();
+
+        let cache: LogCache<u64> = LogCache::new();
+        let dup_roots = [root.clone(), root.join(".")];
+        let vals = cache.collect(&dup_roots, 1, |_| true, |p| {
+            let mut sum = 0u64;
+            scan(p, "\"usage\"", |v| sum = sum.saturating_add(v["usage"].as_u64().unwrap_or(0)))
+                .then_some(sum)
+        });
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(vals, [7]);
     }
 }

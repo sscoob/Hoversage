@@ -26,7 +26,7 @@ static TRANSCRIPT_CACHE: logs::LogCache<TranscriptCounts> = logs::LogCache::new(
 fn parse_transcript(path: &Path) -> Option<TranscriptCounts> {
     let mut counts = TranscriptCounts::default();
     let ok = logs::scan(path, "_tokens\"", |row| {
-        let Some(ts) = date(&row["created_at"]) else {
+        let Some(ts) = epoch(&row["created_at"]).or_else(|| epoch(&row["timestamp"])) else {
             return;
         };
         let total = [
@@ -50,13 +50,24 @@ fn parse_transcript(path: &Path) -> Option<TranscriptCounts> {
     ok.then_some(counts)
 }
 
+fn has_nonempty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn is_selected_transcript(path: &Path) -> bool {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("transcript.jsonl") => {
+            has_nonempty_file(path) || !path.with_file_name("transcript_full.jsonl").is_file()
+        }
+        Some("transcript_full.jsonl") => {
+            !has_nonempty_file(&path.with_file_name("transcript.jsonl"))
+        }
+        _ => false,
+    }
+}
+
 fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
-    let all_counts = TRANSCRIPT_CACHE.collect(
-        roots,
-        4,
-        |path| path.file_name().is_some_and(|n| n == "transcript.jsonl"),
-        parse_transcript,
-    );
+    let all_counts = TRANSCRIPT_CACHE.collect(roots, 4, is_selected_transcript, parse_transcript);
     if all_counts.is_empty() {
         return TokenSummary::default();
     }
@@ -337,16 +348,21 @@ pub(super) fn fetch_all(
     }
 }
 
+fn profile_brain_roots(home: &Path, profile: &t3::T3Profile) -> Vec<PathBuf> {
+    let mut roots = vec![profile.dir.join("antigravity-acp/brain")];
+    if profile.is_primary {
+        roots.push(home.join(".gemini/antigravity/brain"));
+    }
+    roots
+}
+
 fn fetch_t3_profile(
     a: &Agent,
     home: &Path,
     profile: &t3::T3Profile,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
-    let mut brain_roots = vec![profile.dir.join("antigravity-acp/brain")];
-    if profile.is_primary {
-        brain_roots.push(home.join(".gemini/antigravity/brain"));
-    }
+    let brain_roots = profile_brain_roots(home, profile);
     let tok = scan_antigravity_logs(&brain_roots, Local::now().date_naive());
     if tok.has_any() {
         s.local_tokens = Some(tok);
@@ -462,10 +478,11 @@ fn jwt_email(jwt: &str) -> Option<String> {
 }
 
 fn profile_expected_email(profile_dir: &Path) -> Option<String> {
-    let raw = read(&profile_dir.join("antigravity-acp/antigravity-oauth-token"))?;
+    let raw = t3::read_stable_json(&profile_dir.join("antigravity-acp/antigravity-oauth-token"))?;
     string(&raw["id_token_email"])
         .map(|e| e.trim().to_owned())
         .or_else(|| string(&raw["id_token"]).and_then(jwt_email))
+        .or_else(|| string(&raw["token"]["id_token"]).and_then(jwt_email))
 }
 
 fn email_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
@@ -1294,5 +1311,97 @@ mod tests {
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
         let huge = ureq::Response::new(200, "OK", &big).unwrap();
         assert_eq!(capped_response(Ok(huge)), Err(INVALID));
+    }
+
+    #[test]
+    fn transcript_full_fallback_avoids_double_counting_and_tracks_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-ag-transcripts-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let now = Utc::now();
+        let today = logs::local_date(now);
+        let line = |n: u64| {
+            json!({
+                "created_at": now,
+                "input_tokens": n,
+                "output_tokens": 1
+            })
+            .to_string()
+        };
+
+        // Case 1: Only transcript_full.jsonl exists -> fallback counts it.
+        let logs_a = root.join("conv-a/.system_generated/logs");
+        fs::create_dir_all(&logs_a).unwrap();
+        let full_a = logs_a.join("transcript_full.jsonl");
+        fs::write(&full_a, format!("{}\n", line(10))).unwrap();
+        let sum1 = scan_antigravity_logs(std::slice::from_ref(&root), today);
+        assert_eq!((sum1.today_tokens, sum1.today_sessions), (11, 1));
+
+        // Case 2: Both transcript.jsonl and transcript_full.jsonl exist -> only transcript.jsonl counts.
+        let trans_a = logs_a.join("transcript.jsonl");
+        fs::write(&trans_a, format!("{}\n", line(10))).unwrap();
+        let sum2 = scan_antigravity_logs(std::slice::from_ref(&root), today);
+        assert_eq!((sum2.today_tokens, sum2.today_sessions), (11, 1));
+
+        // Case 3: Duplicate root in slice does not double-count.
+        let sum3 = scan_antigravity_logs(&[root.clone(), root.join(".")], today);
+        assert_eq!((sum3.today_tokens, sum3.today_sessions), (11, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_brain_roots_only_includes_standalone_for_primary() {
+        let home = PathBuf::from("home");
+        let primary = t3::T3Profile {
+            id: "antigravity".into(),
+            display_name: Some("Antigravity ME".into()),
+            dir: PathBuf::from("p1"),
+            is_primary: true,
+        };
+        let secondary = t3::T3Profile {
+            id: "antigravity_antigravity_divy".into(),
+            display_name: Some("Antigravity DIVY".into()),
+            dir: PathBuf::from("p2"),
+            is_primary: false,
+        };
+        assert_eq!(
+            profile_brain_roots(&home, &primary),
+            vec![
+                PathBuf::from("p1/antigravity-acp/brain"),
+                PathBuf::from("home/.gemini/antigravity/brain")
+            ]
+        );
+        assert_eq!(
+            profile_brain_roots(&home, &secondary),
+            vec![PathBuf::from("p2/antigravity-acp/brain")]
+        );
+    }
+
+    #[test]
+    fn profile_expected_email_reads_nested_token_id_token() {
+        use base64::Engine;
+        let root = std::env::temp_dir().join(format!(
+            "hs-ag-email-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let acp = root.join("antigravity-acp");
+        fs::create_dir_all(&acp).unwrap();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"email":"divy@example.com"}"#);
+        let jwt = format!("h.{payload}.s");
+        fs::write(
+            acp.join("antigravity-oauth-token"),
+            json!({"token": {"id_token": jwt}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            profile_expected_email(&root).as_deref(),
+            Some("divy@example.com")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

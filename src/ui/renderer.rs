@@ -2,7 +2,7 @@ use crate::config::{AccentColor, AppConfig, PercentDisplay, SortOrder, ThemeMode
 use crate::report_text;
 use crate::types::{
     format_percent, format_reset_at, format_reset_countdown, format_tokens, AccountKey, ProviderId,
-    ProviderSnapshot, ProviderStatus, UsageReport,
+    ProviderSnapshot, ProviderStatus, TokenSummary, UsageReport,
 };
 use crate::ui::anim::{
     ease_out_cubic, flash_envelope, mix, reveal, settle, with_alpha, AnimState, HoverKey,
@@ -57,6 +57,8 @@ const CARD_GAP: f32 = 10.0;
 const COMPACT_CARD_GAP: f32 = 7.0;
 const FILTER_BAR_H: f32 = 36.0;
 const TOTAL_TOKENS_CARD_H: f32 = 54.0;
+const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
+const SHARE_BAR_GAP_DIP: f32 = 1.5;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
 const DISPLAY_PREFS_COUNT: usize = 10;
@@ -240,6 +242,7 @@ pub struct D2dRenderer {
     surface: Option<OffscreenSurface>,
     anim: RefCell<AnimState>,
     width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    utf16_buf: RefCell<Vec<u16>>,
     // Text formats
     fmt_brand: IDWriteTextFormat,
     fmt_card_title: IDWriteTextFormat,
@@ -547,6 +550,7 @@ impl D2dRenderer {
                 surface: None,
                 anim: RefCell::new(AnimState::default()),
                 width_cache: RefCell::new(HashMap::with_capacity(12)),
+                utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_brand,
                 fmt_card_title,
                 fmt_label,
@@ -703,31 +707,7 @@ impl D2dRenderer {
             })
             .collect();
 
-        match config.sort_order {
-            SortOrder::Default => {}
-            SortOrder::Tightest => {
-                list.sort_by(|a, b| {
-                    let pa = report_text::tightest(a)
-                        .map(|bar| bar.used_percent)
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(-1.0);
-                    let pb = report_text::tightest(b)
-                        .map(|bar| bar.used_percent)
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(-1.0);
-                    pb.total_cmp(&pa)
-                });
-            }
-            SortOrder::SoonestReset => {
-                list.sort_by_key(|p| {
-                    p.bars
-                        .iter()
-                        .filter_map(|b| b.resets_at)
-                        .min()
-                        .map_or(i64::MAX, |dt| dt.timestamp())
-                });
-            }
-        }
+        crate::tray::sort_providers(&mut list, config);
         list
     }
 
@@ -746,8 +726,10 @@ impl D2dRenderer {
             CARD_GAP
         };
         let mut h = 10.0 + filter_h;
-        if config.show_total_tokens && total_tokens_summary(visible).is_some() {
-            h += TOTAL_TOKENS_CARD_H + gap;
+        if config.show_total_tokens {
+            if let Some(card_h) = total_tokens_card_height(visible, config.token_period) {
+                h += card_h + gap;
+            }
         }
         for (idx, p) in visible.iter().enumerate() {
             if idx > 0 {
@@ -1271,7 +1253,7 @@ impl D2dRenderer {
             right: PAD_X + 24.0 + brand_w + 4.0,
             bottom: HEADER_H,
         };
-        draw_text(rt, "Hoversage", &self.fmt_brand, title_rect, &b.text_pri);
+        self.draw_text(rt, "Hoversage", &self.fmt_brand, title_rect, &b.text_pri);
 
         // Live status pill (breathing dot while syncing, one-shot confirmation ring on sync finish)
         let connected = state
@@ -1331,7 +1313,7 @@ impl D2dRenderer {
                 dot_b,
             );
         }
-        draw_text(
+        self.draw_text(
             rt,
             &pill_text,
             &self.fmt_pill,
@@ -1493,7 +1475,7 @@ impl D2dRenderer {
             } else {
                 (format!("{}{caret}", state.filter_query), &b.text_pri)
             };
-            draw_text(
+            self.draw_text(
                 rt,
                 &display,
                 &self.fmt_label,
@@ -1574,7 +1556,7 @@ impl D2dRenderer {
                     ghost,
                 );
             }
-            draw_text(
+            self.draw_text(
                 rt,
                 "Checking connected AI subscriptions...",
                 &self.fmt_center_muted,
@@ -1604,7 +1586,7 @@ impl D2dRenderer {
                     "No AI tools detected yet.\nSign into one (Claude Code, Codex, Copilot, Kiro...) or turn on Show Offline in Settings.",
                 )
             };
-            draw_text(
+            self.draw_text(
                 rt,
                 title,
                 &self.fmt_center_title,
@@ -1616,7 +1598,7 @@ impl D2dRenderer {
                 },
                 &b.text_pri,
             );
-            draw_text(
+            self.draw_text(
                 rt,
                 msg,
                 &self.fmt_center_muted,
@@ -1640,12 +1622,15 @@ impl D2dRenderer {
         let mut reveal_busy = false;
 
         if state.config.show_total_tokens {
-            if let Some((today_tok, week_tok, month_tok, count)) = total_tokens_summary(visible) {
+            let active_period = state.config.token_period;
+            if let Some(breakdown) = total_tokens_breakdown(visible, active_period) {
+                let card_h = total_tokens_card_height(visible, active_period)
+                    .unwrap_or(TOTAL_TOKENS_CARD_H);
                 let card_rect = D2D_RECT_F {
                     left: PAD_X,
                     top: y,
                     right: w - PAD_X,
-                    bottom: y + TOTAL_TOKENS_CARD_H,
+                    bottom: y + card_h,
                 };
                 let tok_hovered = is_hovered(body_hover, card_rect);
                 let tok_hv = self.anim.borrow_mut().hover(
@@ -1655,12 +1640,7 @@ impl D2dRenderer {
                 );
                 draw_card_shell(rt, b, pal, card_rect, tok_hv, body_hover, 0.0);
 
-                let active_period = state.config.token_period;
-                let active_total = match active_period {
-                    TokenPeriod::Today => today_tok,
-                    TokenPeriod::Week => week_tok,
-                    TokenPeriod::Month => month_tok,
-                };
+                let active_total = breakdown.active_total;
                 let displayed_total = self.anim.borrow_mut().scalar(
                     ScalarKey::TotalTokensVal,
                     active_total as f32,
@@ -1764,7 +1744,7 @@ impl D2dRenderer {
                             rt.DrawRoundedRectangle(&srr, &b.accent, 1.0, None);
                         }
                     }
-                    draw_text(
+                    self.draw_text(
                         rt,
                         period.label(),
                         &self.fmt_pill,
@@ -1783,7 +1763,7 @@ impl D2dRenderer {
 
                 // Left side: label + rolling total count + contributing provider count
                 let left_r = group_rect.left - 8.0;
-                draw_text(
+                self.draw_text(
                     rt,
                     "TOTAL TOKENS",
                     &self.fmt_section,
@@ -1802,7 +1782,7 @@ impl D2dRenderer {
                 } else {
                     &b.text_pri
                 };
-                draw_text(
+                self.draw_text(
                     rt,
                     &total_label,
                     &self.fmt_card_title,
@@ -1818,10 +1798,10 @@ impl D2dRenderer {
                 if sub_left + 36.0 < left_r {
                     let sub = format!(
                         "· {} {}",
-                        count,
-                        if count == 1 { "tool" } else { "tools" }
+                        breakdown.count,
+                        if breakdown.count == 1 { "tool" } else { "tools" }
                     );
-                    draw_text(
+                    self.draw_text(
                         rt,
                         &sub,
                         &self.fmt_small,
@@ -1835,7 +1815,59 @@ impl D2dRenderer {
                     );
                 }
 
-                y += TOTAL_TOKENS_CARD_H + gap;
+                // 4px proportional stacked share bar + 1-line contributor legend (omitted when 0)
+                if active_total > 0 && !breakdown.segments.is_empty() {
+                    let bar_l = card_rect.left + 13.0;
+                    let bar_r = card_rect.right - 13.0;
+                    let bar_w = (bar_r - bar_l).max(0.0);
+                    let bar_top = card_rect.top + 50.0;
+                    let bar_h = 4.0;
+                    let counts: [u64; 4] = [
+                        breakdown.segments.first().map_or(0, |s| s.tokens),
+                        breakdown.segments.get(1).map_or(0, |s| s.tokens),
+                        breakdown.segments.get(2).map_or(0, |s| s.tokens),
+                        breakdown.segments.get(3).map_or(0, |s| s.tokens),
+                    ];
+                    let n_segs = breakdown.segments.len().min(4);
+                    let tones = pal.share_bar_tones();
+                    let segs = share_bar_segments(bar_l, bar_w, SHARE_BAR_GAP_DIP, &counts[..n_segs]);
+                    for (seg_idx, (sl, sr)) in segs.into_iter().enumerate() {
+                        let sw = (sr - sl).max(0.0);
+                        if sw > 0.2 {
+                            let rad = (sw * 0.5).min(bar_h * 0.5);
+                            let seg_brush = b.set_scratch(tones[seg_idx.min(3)]);
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: sl,
+                                        top: bar_top,
+                                        right: sr,
+                                        bottom: bar_top + bar_h,
+                                    },
+                                    radiusX: rad,
+                                    radiusY: rad,
+                                },
+                                seg_brush,
+                            );
+                        }
+                    }
+
+                    let legend = format_share_legend(&breakdown);
+                    self.draw_text(
+                        rt,
+                        &legend,
+                        &self.fmt_small,
+                        D2D_RECT_F {
+                            left: bar_l,
+                            top: bar_top + bar_h + 5.0,
+                            right: bar_r,
+                            bottom: card_rect.top + card_h - 7.0,
+                        },
+                        &b.text_sec,
+                    );
+                }
+
+                y += card_h + gap;
             }
         }
 
@@ -2011,7 +2043,7 @@ impl D2dRenderer {
                     },
                     bg_b,
                 );
-                draw_text(rt, &btext, &self.fmt_pill, br, fg_b);
+                self.draw_text(rt, &btext, &self.fmt_pill, br, fg_b);
                 inner_r - bw - 6.0
             } else {
                 inner_r
@@ -2085,7 +2117,7 @@ impl D2dRenderer {
                     action: UiAction::OpenUsagePage(akey),
                 });
             }
-            draw_text(
+            self.draw_text(
                 rt,
                 &provider.name,
                 &self.fmt_card_title,
@@ -2132,7 +2164,7 @@ impl D2dRenderer {
                         },
                         &b.pill_bg,
                     );
-                    draw_text(rt, plan, &self.fmt_pill, pr, &b.text_sec);
+                    self.draw_text(rt, plan, &self.fmt_pill, pr, &b.text_sec);
                 }
             }
 
@@ -2140,7 +2172,7 @@ impl D2dRenderer {
                 let body_clip_r = D2D_RECT_F {
                     left: card_rect.left + 1.0,
                     top: hdr_bot + 1.0,
-                    right: card_rect.right - 1.0,
+                    right: (card_rect.right - 1.0).max(card_rect.left + 1.0),
                     bottom: (card_rect.bottom - 1.0).max(hdr_bot + 1.0),
                 };
                 let folding = collapse_t > 0.01;
@@ -2209,41 +2241,21 @@ impl D2dRenderer {
                             tint,
                         );
                     }
-                    let meta_str = if let Some(resets) = bar.resets_at {
-                        let when = if row_hover && resets > now {
-                            format!("resets {}", format_reset_at(resets, now))
-                        } else {
-                            format_reset_countdown(resets, now)
-                        };
-                        format!("{pct_str} · {when}")
-                    } else if let Some(detail) = &bar.detail {
-                        format!("{pct_str} · {detail}")
+                    let urgent_reset_when = if bar.used_percent.is_finite() && bar.used_percent >= 80.0
+                    {
+                        bar.resets_at.and_then(|resets| {
+                            let secs = (resets - now).num_seconds();
+                            (0..=30 * 60).contains(&secs).then(|| {
+                                if row_hover && resets > now {
+                                    format!("resets {}", format_reset_at(resets, now))
+                                } else {
+                                    format_reset_countdown(resets, now)
+                                }
+                            })
+                        })
                     } else {
-                        pct_str
+                        None
                     };
-
-                    let meta_w = self
-                        .measure_text_width(&meta_str, &self.fmt_mono_right)
-                        .ceil();
-                    let val_left = (inner_r - meta_w - 4.0).max(inner_l + 96.0);
-                    let label_right = (val_left - 8.0).max(inner_l + 48.0);
-                    let label_brush = if row_hv > 0.01 {
-                        b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
-                    } else {
-                        &b.text_sec
-                    };
-                    draw_text(
-                        rt,
-                        &label_text,
-                        &self.fmt_label,
-                        D2D_RECT_F {
-                            left: inner_l,
-                            top: row_y,
-                            right: label_right,
-                            bottom: row_y + 15.0,
-                        },
-                        label_brush,
-                    );
 
                     let meta_brush = if bar.used_percent >= 95.0 {
                         &b.danger_text
@@ -2252,18 +2264,122 @@ impl D2dRenderer {
                     } else {
                         &b.text_pri
                     };
-                    draw_text(
-                        rt,
-                        &meta_str,
-                        &self.fmt_mono_right,
-                        D2D_RECT_F {
-                            left: val_left,
+
+                    let label_right = if let Some(when) = urgent_reset_when {
+                        let chip_w =
+                            (self.measure_text_width(&when, &self.fmt_pill) + 12.0).clamp(30.0, 132.0);
+                        let chip_left = (inner_r - chip_w).max(inner_l + 120.0);
+                        let chip_rect = D2D_RECT_F {
+                            left: chip_left,
                             top: row_y,
                             right: inner_r,
                             bottom: row_y + 15.0,
-                        },
-                        meta_brush,
-                    );
+                        };
+                        let pct_right = (chip_left - 5.0).max(inner_l + 48.0);
+                        let pct_w = self
+                            .measure_text_width(&pct_str, &self.fmt_mono_right)
+                            .ceil();
+                        let val_left = (pct_right - pct_w).max(inner_l + 88.0).min(pct_right);
+                        let label_r = (val_left - 8.0).max(inner_l + 48.0);
+                        let label_brush = if row_hv > 0.01 {
+                            b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
+                        } else {
+                            &b.text_sec
+                        };
+                        self.draw_text(
+                            rt,
+                            &label_text,
+                            &self.fmt_label,
+                            D2D_RECT_F {
+                                left: inner_l,
+                                top: row_y,
+                                right: label_r,
+                                bottom: row_y + 15.0,
+                            },
+                            label_brush,
+                        );
+                        self.draw_text(
+                            rt,
+                            &pct_str,
+                            &self.fmt_mono_right,
+                            D2D_RECT_F {
+                                left: val_left,
+                                top: row_y,
+                                right: pct_right,
+                                bottom: row_y + 15.0,
+                            },
+                            meta_brush,
+                        );
+
+                        let breath = if !state.reduced_motion && state.config.ambient_motion {
+                            0.5 + 0.5 * (state.time * 2.4 + bar_idx as f32 * 0.7).sin()
+                        } else {
+                            0.0
+                        };
+                        let (chip_bg, chip_border, chip_text) = pal.reset_chip_colors(breath);
+                        let chip_rr = D2D1_ROUNDED_RECT {
+                            rect: chip_rect,
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        };
+                        let chip_bg_b = b.set_scratch(chip_bg);
+                        rt.FillRoundedRectangle(&chip_rr, chip_bg_b);
+                        let chip_border_b = b.set_scratch(chip_border);
+                        rt.DrawRoundedRectangle(&chip_rr, chip_border_b, 0.9, None);
+                        let chip_text_b = b.set_scratch(chip_text);
+                        self.draw_text(rt, &when, &self.fmt_pill, chip_rect, chip_text_b);
+                        label_r
+                    } else {
+                        let meta_str = if let Some(resets) = bar.resets_at {
+                            let when = if row_hover && resets > now {
+                                format!("resets {}", format_reset_at(resets, now))
+                            } else {
+                                format_reset_countdown(resets, now)
+                            };
+                            format!("{pct_str} · {when}")
+                        } else if let Some(detail) = &bar.detail {
+                            format!("{pct_str} · {detail}")
+                        } else {
+                            pct_str
+                        };
+
+                        let meta_w = self
+                            .measure_text_width(&meta_str, &self.fmt_mono_right)
+                            .ceil();
+                        let val_left = (inner_r - meta_w - 4.0).max(inner_l + 96.0);
+                        let label_r = (val_left - 8.0).max(inner_l + 48.0);
+                        let label_brush = if row_hv > 0.01 {
+                            b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
+                        } else {
+                            &b.text_sec
+                        };
+                        self.draw_text(
+                            rt,
+                            &label_text,
+                            &self.fmt_label,
+                            D2D_RECT_F {
+                                left: inner_l,
+                                top: row_y,
+                                right: label_r,
+                                bottom: row_y + 15.0,
+                            },
+                            label_brush,
+                        );
+                        self.draw_text(
+                            rt,
+                            &meta_str,
+                            &self.fmt_mono_right,
+                            D2D_RECT_F {
+                                left: val_left,
+                                top: row_y,
+                                right: inner_r,
+                                bottom: row_y + 15.0,
+                            },
+                            meta_brush,
+                        );
+                        label_r
+                    };
+                    let _ = label_right;
 
                     let bar_h = base_bar_h + row_hv * 1.1;
                     let bar_top = row_y + bar_offset - row_hv * 0.55;
@@ -2428,12 +2544,16 @@ impl D2dRenderer {
                                     a: sweep_alpha,
                                 });
                                 rt.PushAxisAlignedClip(&fill_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                                rt.FillRectangle(
-                                    &D2D_RECT_F {
-                                        left: inner_l + sweep,
-                                        top: bar_top,
-                                        right: inner_l + sweep + 36.0,
-                                        bottom: bar_bot,
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: inner_l + sweep,
+                                            top: bar_top,
+                                            right: inner_l + sweep + 36.0,
+                                            bottom: bar_bot,
+                                        },
+                                        radiusX: rad,
+                                        radiusY: rad,
                                     },
                                     shine,
                                 );
@@ -2477,7 +2597,7 @@ impl D2dRenderer {
                     } else {
                         &b.text_muted
                     };
-                    draw_text(rt, &foot_text, &self.fmt_small, foot_r, brush);
+                    self.draw_text(rt, &foot_text, &self.fmt_small, foot_r, brush);
                 }
 
                 if folding {
@@ -2545,8 +2665,13 @@ impl D2dRenderer {
                 UiAction::CycleOpacity,
             ),
             (
-                "Global Hotkey (Ctrl+Alt+H)",
-                PrefControl::Toggle(state.config.global_hotkey),
+                "Global Hotkey",
+                PrefControl::Pill {
+                    text: state.config.effective_hotkey_preset().label().to_string(),
+                    accent: state.config.effective_hotkey_preset()
+                        != crate::config::HotkeyPreset::Off,
+                    swatch: false,
+                },
                 UiAction::ToggleGlobalHotkey,
             ),
             (
@@ -2726,7 +2851,7 @@ impl D2dRenderer {
         let off = (1.0 - shown) * 12.0;
         let sec_y = y + off;
 
-        draw_text(
+        self.draw_text(
             rt,
             title,
             &self.fmt_section,
@@ -2790,7 +2915,7 @@ impl D2dRenderer {
             }
             match control {
                 PrefControl::Toggle(is_on) => {
-                    draw_text(
+                    self.draw_text(
                         rt,
                         label,
                         &self.fmt_label,
@@ -2841,7 +2966,7 @@ impl D2dRenderer {
                             &b.text_muted
                         },
                     );
-                    draw_text(
+                    self.draw_text(
                         rt,
                         label,
                         &self.fmt_label,
@@ -2874,7 +2999,7 @@ impl D2dRenderer {
                     let swatch_pad = if *swatch { 11.0 } else { 0.0 };
                     let pw = (self.measure_text_width(text, &self.fmt_pill) + 18.0 + swatch_pad)
                         .clamp(48.0, 124.0);
-                    draw_text(
+                    self.draw_text(
                         rt,
                         label,
                         &self.fmt_label,
@@ -2913,7 +3038,7 @@ impl D2dRenderer {
                             &b.accent,
                         );
                     }
-                    draw_text(
+                    self.draw_text(
                         rt,
                         text,
                         &self.fmt_pill,
@@ -2951,7 +3076,7 @@ impl D2dRenderer {
         let shown = reveal(state.intro_t, 0, state.reduced_motion);
         let y = start_y + 12.0 + (1.0 - shown) * 10.0;
 
-        draw_text(
+        self.draw_text(
             rt,
             "KEYBOARD SHORTCUTS",
             &self.fmt_section,
@@ -2995,9 +3120,14 @@ impl D2dRenderer {
                     None,
                 );
             }
-            draw_text(
+            let key_label = if i == 0 {
+                state.config.effective_hotkey_preset().label()
+            } else {
+                key
+            };
+            self.draw_text(
                 rt,
-                key,
+                key_label,
                 &self.fmt_mono_left,
                 D2D_RECT_F {
                     left: PAD_X + 12.0,
@@ -3007,7 +3137,7 @@ impl D2dRenderer {
                 },
                 &b.accent_text,
             );
-            draw_text(
+            self.draw_text(
                 rt,
                 desc,
                 &self.fmt_small,
@@ -3103,7 +3233,7 @@ impl D2dRenderer {
                 },
                 fill,
             );
-            draw_text(
+            self.draw_text(
                 rt,
                 label,
                 &self.fmt_pill,
@@ -3144,6 +3274,7 @@ impl D2dRenderer {
                     SortOrder::Default => "Sort",
                     SortOrder::Tightest => "Tightest",
                     SortOrder::SoonestReset => "Soonest",
+                    SortOrder::MostTokens => "Tokens",
                 };
                 push_pill(
                     sort_label,
@@ -3163,7 +3294,7 @@ impl D2dRenderer {
         let base_alpha = flash_state.map_or(1.0, |(_, a, _)| (1.0 - a).clamp(0.0, 1.0));
         if base_alpha > 0.02 {
             let base_b = b.set_scratch(with_alpha(pal.text_muted, base_alpha));
-            draw_text(
+            self.draw_text(
                 rt,
                 &base_left_text,
                 &self.fmt_small,
@@ -3191,7 +3322,7 @@ impl D2dRenderer {
                 dot_b,
             );
             let txt_b = b.set_scratch(with_alpha(pal.accent_text, alpha));
-            draw_text(
+            self.draw_text(
                 rt,
                 text,
                 &self.fmt_small,
@@ -3229,6 +3360,27 @@ impl D2dRenderer {
         (hv, pv)
     }
 
+    unsafe fn draw_text(
+        &self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        rt.DrawText(
+            &wide,
+            fmt,
+            &rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
     unsafe fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -3243,19 +3395,23 @@ impl D2dRenderer {
         {
             return hit;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let width = if let Ok(layout) =
-            self.dwrite_factory
+        let width = {
+            let mut wide = self.utf16_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
+            if let Ok(layout) = self
+                .dwrite_factory
                 .CreateTextLayout(&wide, fmt, 1000.0, 40.0)
-        {
-            let mut metrics = Default::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                metrics.widthIncludingTrailingWhitespace
+            {
+                let mut metrics = Default::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.widthIncludingTrailingWhitespace
+                } else {
+                    text.chars().count() as f32 * 7.2
+                }
             } else {
                 text.chars().count() as f32 * 7.2
             }
-        } else {
-            text.chars().count() as f32 * 7.2
         };
         let mut cache = self.width_cache.borrow_mut();
         let total: usize = cache.values().map(HashMap::len).sum();
@@ -3452,6 +3608,27 @@ unsafe fn veil_section(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenShareSegment {
+    label: String,
+    tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TotalTokensBreakdown {
+    count: usize,
+    active_total: u64,
+    segments: Vec<TokenShareSegment>,
+}
+
+fn tokens_for_period(tok: &TokenSummary, period: TokenPeriod) -> u64 {
+    match period {
+        TokenPeriod::Today => tok.today_tokens,
+        TokenPeriod::Week => tok.week_tokens,
+        TokenPeriod::Month => tok.month_tokens,
+    }
+}
+
 fn total_tokens_summary(visible: &[&ProviderSnapshot]) -> Option<(u64, u64, u64, usize)> {
     let mut today = 0u64;
     let mut week = 0u64;
@@ -3466,6 +3643,154 @@ fn total_tokens_summary(visible: &[&ProviderSnapshot]) -> Option<(u64, u64, u64,
         }
     }
     (count > 0).then_some((today, week, month, count))
+}
+
+fn total_tokens_card_height(visible: &[&ProviderSnapshot], period: TokenPeriod) -> Option<f32> {
+    let (today, week, month, _) = total_tokens_summary(visible)?;
+    let active_total = match period {
+        TokenPeriod::Today => today,
+        TokenPeriod::Week => week,
+        TokenPeriod::Month => month,
+    };
+    Some(if active_total > 0 {
+        TOTAL_TOKENS_INSIGHT_CARD_H
+    } else {
+        TOTAL_TOKENS_CARD_H
+    })
+}
+
+fn total_tokens_breakdown(
+    visible: &[&ProviderSnapshot],
+    period: TokenPeriod,
+) -> Option<TotalTokensBreakdown> {
+    let (today, week, month, count) = total_tokens_summary(visible)?;
+    let active_total = match period {
+        TokenPeriod::Today => today,
+        TokenPeriod::Week => week,
+        TokenPeriod::Month => month,
+    };
+    if active_total == 0 {
+        return Some(TotalTokensBreakdown {
+            count,
+            active_total: 0,
+            segments: Vec::new(),
+        });
+    }
+    let mut contributors: Vec<TokenShareSegment> = visible
+        .iter()
+        .filter_map(|p| {
+            let tok = p.local_tokens.as_ref()?;
+            let amount = tokens_for_period(tok, period);
+            (amount > 0).then(|| TokenShareSegment {
+                label: p.tooltip_label(),
+                tokens: amount,
+            })
+        })
+        .collect();
+    contributors.sort_by_key(|a| std::cmp::Reverse(a.tokens));
+    if contributors.len() > 3 {
+        let other: u64 = contributors[3..]
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.tokens));
+        contributors.truncate(3);
+        if other > 0 {
+            contributors.push(TokenShareSegment {
+                label: "Other".to_string(),
+                tokens: other,
+            });
+        }
+    }
+    Some(TotalTokensBreakdown {
+        count,
+        active_total,
+        segments: contributors,
+    })
+}
+
+fn share_bar_segments(left: f32, width: f32, gap: f32, counts: &[u64]) -> Vec<(f32, f32)> {
+    let n = counts.len();
+    if n == 0 || !left.is_finite() || !width.is_finite() || width <= 0.0 {
+        return Vec::new();
+    }
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let total: u64 = counts.iter().fold(0u64, |acc, v| acc.saturating_add(*v));
+    if total == 0 {
+        return Vec::new();
+    }
+    let total_gap = gap * (n.saturating_sub(1)) as f32;
+    let avail = (width - total_gap).max(0.0);
+    if avail <= 0.0 {
+        return Vec::new();
+    }
+    let min_w = if n > 1 {
+        3.0f32.min(avail / n as f32)
+    } else {
+        0.0
+    };
+    let mut widths = vec![0.0f32; n];
+    let mut locked = vec![false; n];
+    let mut remaining_avail = avail;
+    let mut remaining_sum = total as f64;
+    for _ in 0..n {
+        if remaining_sum <= 0.0 {
+            break;
+        }
+        let mut newly_locked = false;
+        for i in 0..n {
+            if locked[i] {
+                continue;
+            }
+            let w = (counts[i] as f64 / remaining_sum) as f32 * remaining_avail;
+            if w < min_w {
+                widths[i] = min_w;
+                locked[i] = true;
+                remaining_avail = (remaining_avail - min_w).max(0.0);
+                remaining_sum -= counts[i] as f64;
+                newly_locked = true;
+            }
+        }
+        if !newly_locked {
+            break;
+        }
+    }
+    for i in 0..n {
+        if !locked[i] && remaining_sum > 0.0 {
+            widths[i] = (counts[i] as f64 / remaining_sum) as f32 * remaining_avail;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut x = left;
+    let max_right = left + width;
+    for (i, w) in widths.into_iter().enumerate() {
+        let seg_l = x;
+        let seg_r = if i + 1 == n {
+            max_right
+        } else {
+            (seg_l + w).min(max_right)
+        };
+        out.push((seg_l, seg_r));
+        x = seg_r + gap;
+    }
+    out
+}
+
+fn format_share_legend(breakdown: &TotalTokensBreakdown) -> String {
+    if breakdown.active_total == 0 || breakdown.segments.is_empty() {
+        return String::new();
+    }
+    let total = breakdown.active_total as f64;
+    let mut out = String::with_capacity(64);
+    for (idx, seg) in breakdown.segments.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" · ");
+        }
+        let pct = (seg.tokens as f64 / total) * 100.0;
+        out.push_str(&seg.label);
+        out.push(' ');
+        out.push_str(&format_percent(pct));
+        out.push('%');
+    }
+    out
 }
 
 fn card_footer_lines(
@@ -3541,24 +3866,6 @@ fn is_hovered(pt: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
         Some((x, y)) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom,
         None => false,
     }
-}
-
-unsafe fn draw_text(
-    rt: &ID2D1RenderTarget,
-    text: &str,
-    fmt: &IDWriteTextFormat,
-    rect: D2D_RECT_F,
-    brush: &ID2D1SolidColorBrush,
-) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    rt.DrawText(
-        &wide,
-        fmt,
-        &rect,
-        brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        DWRITE_MEASURING_MODE_NATURAL,
-    );
 }
 
 #[cfg(test)]
@@ -3703,7 +4010,7 @@ mod tests {
         assert!(
             (outcome.content_height - settings_body_height_dip(&report)).abs() < 0.01
         );
-        let last = UiAction::ToggleProviderVisibility(ProviderId::SiliconFlow);
+        let last = UiAction::ToggleProviderVisibility(*ProviderId::all().last().unwrap());
         assert!(outcome.hit_zones.iter().all(|z| z.action != last));
         let bottom = UiState { scroll_y: f32::MAX, ..state };
         let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
@@ -4136,6 +4443,256 @@ mod tests {
             }
             let total: usize = r.width_cache.borrow().values().map(HashMap::len).sum();
             assert!(total < 512);
+        }
+    }
+
+    #[test]
+    fn total_tokens_breakdown_and_share_bar_segments_handle_top_three_other_and_zero() {
+        let now = Utc::now();
+        let mk = |id: ProviderId, today: u64, week: u64, month: u64| ProviderSnapshot {
+            id,
+            account_id: None,
+            account_label: None,
+            profile_aliases: None,
+            name: id.display_name().into(),
+            status: ProviderStatus::Connected,
+            plan: None,
+            badge: None,
+            bars: Vec::new(),
+            local_tokens: Some(TokenSummary {
+                today_tokens: today,
+                week_tokens: week,
+                month_tokens: month,
+                today_sessions: 1,
+            }),
+            note: None,
+            fetched_at: now,
+        };
+        let p_claude = mk(ProviderId::Claude, 480, 100, 1000);
+        let p_ag = mk(ProviderId::Antigravity, 390, 50, 2000);
+        let p_codex = mk(ProviderId::Codex, 80, 30, 500);
+        let p_kiro = mk(ProviderId::Kiro, 30, 20, 400);
+        let p_cline = mk(ProviderId::Cline, 20, 0, 100);
+        let p_zero = mk(ProviderId::Copilot, 0, 0, 0);
+        let visible = vec![&p_claude, &p_ag, &p_codex, &p_kiro, &p_cline, &p_zero];
+
+        let bd_today = total_tokens_breakdown(&visible, TokenPeriod::Today).unwrap();
+        assert_eq!(bd_today.count, 6);
+        assert_eq!(bd_today.active_total, 1000);
+        assert_eq!(
+            bd_today.segments,
+            vec![
+                TokenShareSegment {
+                    label: "Claude".into(),
+                    tokens: 480
+                },
+                TokenShareSegment {
+                    label: "Antigravity".into(),
+                    tokens: 390
+                },
+                TokenShareSegment {
+                    label: "Codex".into(),
+                    tokens: 80
+                },
+                TokenShareSegment {
+                    label: "Other".into(),
+                    tokens: 50
+                },
+            ]
+        );
+        assert_eq!(
+            format_share_legend(&bd_today),
+            "Claude 48% · Antigravity 39% · Codex 8% · Other 5%"
+        );
+
+        let bd_month = total_tokens_breakdown(&visible, TokenPeriod::Month).unwrap();
+        assert_eq!(bd_month.segments[0].label, "Antigravity");
+        assert_eq!(bd_month.segments[0].tokens, 2000);
+
+        let zero_only = vec![&p_zero];
+        let bd_zero = total_tokens_breakdown(&zero_only, TokenPeriod::Today).unwrap();
+        assert_eq!(bd_zero.active_total, 0);
+        assert!(bd_zero.segments.is_empty());
+        assert_eq!(
+            total_tokens_card_height(&zero_only, TokenPeriod::Today),
+            Some(TOTAL_TOKENS_CARD_H)
+        );
+        assert_eq!(
+            total_tokens_card_height(&visible, TokenPeriod::Today),
+            Some(TOTAL_TOKENS_INSIGHT_CARD_H)
+        );
+
+        // Share bar segments preserve exact width, 1.5px gaps, and min width for tiny slices
+        let segs = share_bar_segments(10.0, 358.0, 1.5, &[10_000, 500, 10, 5]);
+        assert_eq!(segs.len(), 4);
+        assert!((segs[0].0 - 10.0).abs() < 1e-4);
+        assert!((segs[3].1 - 368.0).abs() < 1e-4);
+        for i in 0..segs.len() {
+            assert!(segs[i].1 - segs[i].0 >= 3.0 - 1e-4);
+            if i + 1 < segs.len() {
+                assert!((segs[i + 1].0 - segs[i].1 - 1.5).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn total_tokens_height_symmetry_and_reset_urgency_render_in_dark_and_light() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let (width, height) = (416, 700);
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), width, height) }.unwrap();
+        let now = Utc::now();
+        let mk_tok = |id: ProviderId, today: u64, week: u64, pct: f64, reset_mins: Option<i64>| {
+            ProviderSnapshot {
+                id,
+                account_id: None,
+                account_label: None,
+                profile_aliases: None,
+                name: id.display_name().into(),
+                status: ProviderStatus::Connected,
+                plan: Some("Pro".into()),
+                badge: None,
+                bars: vec![crate::types::UsageBar {
+                    label: "5h Session".into(),
+                    used_percent: pct,
+                    resets_at: reset_mins.map(|m| now + chrono::Duration::minutes(m)),
+                    detail: None,
+                }],
+                local_tokens: Some(TokenSummary {
+                    today_tokens: today,
+                    week_tokens: week,
+                    month_tokens: week * 2,
+                    today_sessions: 1,
+                }),
+                note: None,
+                fetched_at: now,
+            }
+        };
+
+        let zero_report = UsageReport {
+            providers: vec![mk_tok(ProviderId::Claude, 0, 500, 86.0, Some(15))],
+            updated_at: now,
+        };
+        let multi_report = UsageReport {
+            providers: vec![
+                mk_tok(ProviderId::Claude, 480_000, 2_000_000, 88.0, Some(14)),
+                mk_tok(ProviderId::Antigravity, 390_000, 1_500_000, 96.0, Some(5)),
+                mk_tok(ProviderId::Codex, 80_000, 400_000, 45.0, Some(120)),
+                mk_tok(ProviderId::Kiro, 50_000, 250_000, 20.0, None),
+            ],
+            updated_at: now,
+        };
+
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for (rep, period, expected_tok_h) in [
+                (&zero_report, TokenPeriod::Today, TOTAL_TOKENS_CARD_H),
+                (&zero_report, TokenPeriod::Week, TOTAL_TOKENS_INSIGHT_CARD_H),
+                (&multi_report, TokenPeriod::Today, TOTAL_TOKENS_INSIGHT_CARD_H),
+                (&multi_report, TokenPeriod::Month, TOTAL_TOKENS_INSIGHT_CARD_H),
+            ] {
+                let config = AppConfig {
+                    theme,
+                    token_period: period,
+                    show_total_tokens: true,
+                    ambient_motion: false,
+                    ..AppConfig::default()
+                };
+                let visible = D2dRenderer::visible_providers(rep, &config, "");
+                assert_eq!(
+                    total_tokens_card_height(&visible, period),
+                    Some(expected_tok_h)
+                );
+                let measured = D2dRenderer::dashboard_height_dip(&visible, &config, false);
+                let desired =
+                    D2dRenderer::desired_height_dip(rep, &config, ViewMode::Dashboard, false, "");
+                assert_eq!(
+                    desired,
+                    (HEADER_H + measured + FOOTER_H).clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP)
+                );
+
+                // First render with reduced_motion=true snaps bar tweens; second with reduced_motion=false
+                // verifies settled 0% idle CPU.
+                renderer.restart_intro();
+                let base_state = UiState {
+                    report: rep,
+                    config: &config,
+                    view: ViewMode::Dashboard,
+                    is_refreshing: false,
+                    autostart_enabled: false,
+                    shortcut_enabled: false,
+                    scroll_y: 0.0,
+                    hover_point: None,
+                    pressed_action: None,
+                    focused_action: None,
+                    filter_active: false,
+                    filter_query: "",
+                    open_t: 5.0,
+                    intro_t: 5.0,
+                    time: 5.0,
+                    sync_pulse_t: None,
+                    reduced_motion: true,
+                    flash: None,
+                };
+                let _ = renderer
+                    .render(surface.mem_dc, width, height, 96.0, &base_state)
+                    .unwrap();
+                let outcome = renderer
+                    .render(
+                        surface.mem_dc,
+                        width,
+                        height,
+                        96.0,
+                        &UiState {
+                            reduced_motion: false,
+                            ..base_state
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    (outcome.content_height - measured).abs() < 0.01,
+                    "height mismatch for {theme:?}/{period:?}: drawn={} measured={measured}",
+                    outcome.content_height
+                );
+                assert!(!outcome.animating && !outcome.ambient);
+                let unique: std::collections::HashSet<_> =
+                    outcome.hit_zones.iter().map(|z| z.action).collect();
+                assert_eq!(unique.len(), outcome.hit_zones.len());
+            }
+
+            // Ambient motion on activates ambient timer cleanly for breathing reset chips
+            let ambient_cfg = AppConfig {
+                theme,
+                ambient_motion: true,
+                ..AppConfig::default()
+            };
+            let ambient_out = renderer
+                .render(
+                    surface.mem_dc,
+                    width,
+                    height,
+                    96.0,
+                    &UiState {
+                        report: &multi_report,
+                        config: &ambient_cfg,
+                        view: ViewMode::Dashboard,
+                        is_refreshing: false,
+                        autostart_enabled: false,
+                        shortcut_enabled: false,
+                        scroll_y: 0.0,
+                        hover_point: None,
+                        pressed_action: None,
+                        focused_action: None,
+                        filter_active: false,
+                        filter_query: "",
+                        open_t: 5.0,
+                        intro_t: 5.0,
+                        time: 5.0,
+                        sync_pulse_t: None,
+                        reduced_motion: false,
+                        flash: None,
+                    },
+                )
+                .unwrap();
+            assert!(ambient_out.ambient);
         }
     }
 }

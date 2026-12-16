@@ -1,10 +1,10 @@
 use crate::autostart;
-use crate::config::{AppConfig, PercentDisplay, ThemeMode};
+use crate::config::{AppConfig, HotkeyPreset, PercentDisplay, SortOrder, ThemeMode, TokenPeriod};
 use crate::icon::{create_tray_icon, create_window_icon, fill_for, IconFrame};
 use crate::providers;
 use crate::report_text;
 use crate::shortcut;
-use crate::types::{AccountKey, ProviderStatus, UsageReport};
+use crate::types::{AccountKey, ProviderSnapshot, ProviderStatus, UsageReport};
 use crate::ui::anim::ease_out_cubic;
 use crate::ui::renderer::{
     D2dRenderer, HitZone, UiAction, UiState, ViewMode, HEADER_H, MAX_POPUP_HEIGHT_DIP,
@@ -41,13 +41,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6,
-    VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -125,6 +125,7 @@ const MENU_SHORTCUT: usize = 1011;
 const MENU_SNAP_BR: usize = 1012;
 const MENU_SNAP_TR: usize = 1013;
 const MENU_SNAP_CENTER: usize = 1014;
+const MENU_HOTKEY: usize = 1015;
 
 pub struct RunOptions {
     pub open_on_start: bool,
@@ -411,20 +412,33 @@ impl AppState {
         }
     }
 
-    fn sync_hotkey(&mut self, notify_on_fail: bool) {
-        unsafe {
-            if self.hotkey_registered {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID);
+    fn sync_hotkey(&mut self, notify_on_fail: bool) -> bool {
+        let preset = self.config.effective_hotkey_preset();
+        match sync_global_hotkey(self.hwnd, preset) {
+            Ok(registered) => {
+                self.hotkey_registered = registered;
+                true
+            }
+            Err(()) => {
                 self.hotkey_registered = false;
-            }
-            if self.config.global_hotkey {
-                let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
-                if RegisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID, mods, u32::from(b'H')).is_ok() {
-                    self.hotkey_registered = true;
-                } else if notify_on_fail {
-                    self.show_flash("Ctrl+Alt+H already used by another app");
+                if notify_on_fail {
+                    self.show_toast(
+                        format!("{} already used by another app", preset.label()),
+                        true,
+                    );
                 }
+                false
             }
+        }
+    }
+
+    fn cycle_hotkey_preset(&mut self) {
+        let next = self.config.cycle_hotkey_preset();
+        self.config.save();
+        if self.sync_hotkey(true) {
+            self.show_toast(format!("Global Hotkey: {}", next.label()), false);
+        } else {
+            self.request_repaint();
         }
     }
 
@@ -476,6 +490,27 @@ impl AppState {
             SetTimer(self.hwnd, TIMER_FLASH_ID, 2200, None);
         }
         self.request_repaint();
+    }
+
+    /// Show the in-app footer flash, plus a tray balloon toast when the window is hidden.
+    fn show_toast(&mut self, text: impl Into<String>, warning: bool) {
+        let msg: String = text.into();
+        self.show_flash(msg.clone());
+        if !self.is_visible_unminimized() && self.tray_added {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_INFO,
+                dwInfoFlags: if warning { NIIF_WARNING } else { NIIF_INFO },
+                ..Default::default()
+            };
+            crate::win_util::copy_wide(&mut nid.szInfoTitle, "Hoversage");
+            crate::win_util::copy_wide(&mut nid.szInfo, &msg);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
     }
 
     fn copy_summary(&mut self) {
@@ -1071,6 +1106,11 @@ impl AppState {
                 MENU_ALERTS,
                 w!("Limit Alerts"),
             );
+            let hotkey_label = windows::core::HSTRING::from(format!(
+                "Global Hotkey: {}",
+                self.config.effective_hotkey_preset().label()
+            ));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_HOTKEY, &hotkey_label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, w!("Check for Updates"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -1329,10 +1369,7 @@ impl AppState {
                 self.show_flash(format!("Opacity: {}", self.config.opacity_label()));
             }
             UiAction::ToggleGlobalHotkey => {
-                self.config.global_hotkey = !self.config.global_hotkey;
-                self.config.save();
-                self.sync_hotkey(true);
-                self.request_repaint();
+                self.cycle_hotkey_preset();
             }
             UiAction::ToggleProviderVisibility(pid) => {
                 let mut needs_fetch = false;
@@ -1911,6 +1948,7 @@ unsafe extern "system" fn wnd_proc(
                 MENU_AUTOSTART => state.handle_action(UiAction::ToggleAutostart),
                 MENU_SHORTCUT => state.handle_action(UiAction::ToggleShortcut),
                 MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
+                MENU_HOTKEY => state.cycle_hotkey_preset(),
                 MENU_COPY => state.copy_summary(),
                 MENU_UPDATES => open_url(hwnd, RELEASES_URL),
                 MENU_SNAP_BR => {
@@ -2377,6 +2415,82 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Unregisters any previous toggle hotkey on `hwnd` and registers `preset` if enabled.
+/// Returns `Ok(true)` if registered, `Ok(false)` for `HotkeyPreset::Off`, or `Err(())` when
+/// Windows rejects the shortcut (e.g. another app holds that binding).
+pub(crate) fn sync_global_hotkey(hwnd: HWND, preset: HotkeyPreset) -> Result<bool, ()> {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+        let Some((mods, vk)) = preset.win32_combo() else {
+            return Ok(false);
+        };
+        if RegisterHotKey(
+            hwnd,
+            HOTKEY_TOGGLE_ID,
+            HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0),
+            vk,
+        )
+        .is_ok()
+        {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+}
+
+/// Token count for `p` in the active `period` (`0` when unavailable).
+pub(crate) fn tokens_for_period(p: &ProviderSnapshot, period: TokenPeriod) -> u64 {
+    p.local_tokens.as_ref().map_or(0, |t| match period {
+        TokenPeriod::Today => t.today_tokens,
+        TokenPeriod::Week => t.week_tokens,
+        TokenPeriod::Month => t.month_tokens,
+    })
+}
+
+/// Sort visible provider/account snapshots according to `config.sort_order`,
+/// preserving incoming order on ties.
+pub(crate) fn sort_providers(list: &mut [&ProviderSnapshot], config: &AppConfig) {
+    match config.sort_order {
+        SortOrder::Default => {}
+        SortOrder::Tightest => {
+            list.sort_by(|a, b| {
+                let pa = report_text::tightest(a)
+                    .map(|bar| bar.used_percent)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(-1.0);
+                let pb = report_text::tightest(b)
+                    .map(|bar| bar.used_percent)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(-1.0);
+                pb.total_cmp(&pa)
+            });
+        }
+        SortOrder::SoonestReset => {
+            list.sort_by_key(|p| {
+                p.bars
+                    .iter()
+                    .filter_map(|b| b.resets_at)
+                    .min()
+                    .map_or(i64::MAX, |dt| dt.timestamp())
+            });
+        }
+        SortOrder::MostTokens => {
+            list.sort_by(|a, b| {
+                let ka = (
+                    a.local_tokens.is_some(),
+                    tokens_for_period(a, config.token_period),
+                );
+                let kb = (
+                    b.local_tokens.is_some(),
+                    tokens_for_period(b, config.token_period),
+                );
+                kb.cmp(&ka)
+            });
+        }
+    }
+}
+
 fn next_reset_refresh_delay_ms(
     report: &UsageReport,
     config: &AppConfig,
@@ -2459,5 +2573,63 @@ mod tests {
             updated_at: now,
         };
         assert_eq!(next_reset_refresh_delay_ms(&later, &cfg, now), None);
+    }
+
+    fn snap_with_tokens(
+        id: ProviderId,
+        account_id: Option<&str>,
+        tokens: Option<(u64, u64, u64)>,
+    ) -> ProviderSnapshot {
+        let mut s = snap_with_reset(id, None);
+        s.account_id = account_id.map(str::to_string);
+        s.local_tokens = tokens.map(|(today, week, month)| crate::types::TokenSummary {
+            today_tokens: today,
+            week_tokens: week,
+            month_tokens: month,
+            today_sessions: 1,
+        });
+        s
+    }
+
+    #[test]
+    fn sort_providers_most_tokens_respects_period_and_stable_tie_breaker() {
+        let a = snap_with_tokens(ProviderId::Claude, Some("a"), Some((100, 900, 1200)));
+        let b = snap_with_tokens(ProviderId::Codex, Some("b"), Some((500, 600, 700)));
+        let c = snap_with_tokens(ProviderId::Antigravity, Some("c"), Some((500, 1200, 1500)));
+        let d = snap_with_tokens(ProviderId::Kiro, Some("d"), Some((0, 0, 5000)));
+        let e = snap_with_tokens(ProviderId::Cursor, None, None);
+
+        let mut cfg = AppConfig {
+            sort_order: SortOrder::MostTokens,
+            token_period: TokenPeriod::Today,
+            ..AppConfig::default()
+        };
+
+        let mut list = vec![&a, &b, &c, &d, &e];
+        sort_providers(&mut list, &cfg);
+        let keys = |v: &[&ProviderSnapshot]| v.iter().map(|s| s.key()).collect::<Vec<_>>();
+        // Today: b (500) ties with c (500) -> preserves incoming b before c; then a (100), d (Some(0)), e (None)
+        assert_eq!(
+            keys(&list),
+            vec!["codex:b", "antigravity:c", "claude:a", "kiro:d", "cursor"]
+        );
+
+        // 7d (Week): c (1200) > a (900) > b (600) > d (0) > e (None)
+        cfg.token_period = TokenPeriod::Week;
+        let mut list = vec![&a, &b, &c, &d, &e];
+        sort_providers(&mut list, &cfg);
+        assert_eq!(
+            keys(&list),
+            vec!["antigravity:c", "claude:a", "codex:b", "kiro:d", "cursor"]
+        );
+
+        // 30d (Month): d (5000) > c (1500) > a (1200) > b (700) > e (None)
+        cfg.token_period = TokenPeriod::Month;
+        let mut list = vec![&a, &b, &c, &d, &e];
+        sort_providers(&mut list, &cfg);
+        assert_eq!(
+            keys(&list),
+            vec!["kiro:d", "antigravity:c", "claude:a", "codex:b", "cursor"]
+        );
     }
 }

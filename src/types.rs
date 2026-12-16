@@ -42,6 +42,9 @@ providers! {
     Venice("venice", "Venice AI", "Venice", Some("https://venice.ai/settings/api")),
     NanoGpt("nanogpt", "NanoGPT", "NanoGPT", Some("https://nano-gpt.com/balance")),
     Chutes("chutes", "Chutes AI", "Chutes", Some("https://chutes.ai/app")),
+    MiniMax("minimax", "MiniMax", "MiniMax", Some("https://platform.minimax.io")),
+    Requesty("requesty", "Requesty", "Requesty", Some("https://app.requesty.ai/billing")),
+    Hyperbolic("hyperbolic", "Hyperbolic", "Hyperbolic", Some("https://app.hyperbolic.xyz/billing")),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

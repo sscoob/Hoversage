@@ -29,25 +29,46 @@ fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64, i64)> {
 }
 
 fn sql(table: &str, today: i64, week: i64, month: i64, tomorrow: i64) -> String {
-    let tok_field = |p: &str| format!("max(0,cast(coalesce(json_extract(data,'$.{p}'),0) as integer))");
-    let cost_field = "max(0.0,cast(coalesce(json_extract(data,'$.cost'),0) as real))";
-    let ts_ms = "case when time_created>=1000000000000000 then time_created/1000 \
-                 when time_created<1000000000000 then time_created*1000 \
-                 else time_created end";
-    format!(
-        "select coalesce(sum(case when t>={today} then tok end),0)||'|'||\
-         coalesce(sum(case when t>={week} then tok end),0)||'|'||coalesce(sum(tok),0)||'|'||\
-         count(distinct case when t>={today} then sid end)||'|'||\
-         coalesce(sum(case when t>={week} then cost end),0) from \
-         (select ({ts_ms}) t,session_id sid,{}+{}+{}+{}+{} tok,{cost_field} cost from {table} \
-         where typeof(time_created) in ('integer','real') \
-         and ({ts_ms})>={month} and ({ts_ms})<{tomorrow} \
-         and json_valid(data) and json_type(data,'$.tokens')='object')",
+    let tok_field =
+        |p: &str| format!("max(0,cast(coalesce(json_extract(data,'$.{p}'),0) as integer))");
+    let parts = format!(
+        "{}+{}+{}+{}+{}",
         tok_field("tokens.input"),
         tok_field("tokens.output"),
         tok_field("tokens.reasoning"),
         tok_field("tokens.cache.read"),
         tok_field("tokens.cache.write"),
+    );
+    let total_tok = tok_field("tokens.total");
+    let tok_expr = format!("case when ({parts})>0 then ({parts}) else ({total_tok}) end");
+    let cost_field = "max(0.0,cast(coalesce(json_extract(data,'$.cost'),0) as real))";
+    let ts_ms = "case when time_created>=1000000000000000 then time_created/1000 \
+                 when time_created<1000000000000 then time_created*1000 \
+                 else time_created end";
+    // Disjoint range bounds on the raw column allow SQLite to use any index on `time_created`
+    // (seconds, ms, or us) instead of scanning the full table.
+    let range_hint = if month >= 1_000_000_000_000 {
+        let month_s = month / 1000;
+        let tomorrow_s = tomorrow.saturating_add(999) / 1000;
+        let month_us = month.saturating_mul(1000);
+        let tomorrow_us = tomorrow.saturating_mul(1000);
+        format!(
+            "((time_created>={month} and time_created<{tomorrow}) \
+             or (time_created>={month_s} and time_created<{tomorrow_s}) \
+             or (time_created>={month_us} and time_created<{tomorrow_us})) and "
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "select coalesce(sum(case when t>={today} then tok end),0)||'|'||\
+         coalesce(sum(case when t>={week} then tok end),0)||'|'||coalesce(sum(tok),0)||'|'||\
+         count(distinct case when t>={today} and tok>0 then sid end)||'|'||\
+         coalesce(sum(case when t>={week} then cost end),0) from \
+         (select ({ts_ms}) t,session_id sid,{tok_expr} tok,{cost_field} cost from {table} \
+         where {range_hint}typeof(time_created) in ('integer','real') \
+         and ({ts_ms})>={month} and ({ts_ms})<{tomorrow} \
+         and json_valid(data) and json_type(data,'$.tokens')='object')"
     )
 }
 
@@ -92,6 +113,36 @@ fn parse(row: &str, s: &mut ProviderSnapshot) -> Result<()> {
     Ok(())
 }
 
+fn query_usage_with(
+    s: &mut ProviderSnapshot,
+    mut run_table: impl FnMut(&str) -> Option<String>,
+) -> Result<()> {
+    let mut fallback: Option<ProviderSnapshot> = None;
+    for table in ["session_message", "message"] {
+        let Some(row) = run_table(table) else {
+            continue;
+        };
+        let mut probe = s.clone();
+        if parse(&row, &mut probe).is_err() {
+            continue;
+        }
+        let has_usage = probe.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
+            || probe.badge.is_some();
+        if has_usage {
+            *s = probe;
+            return Ok(());
+        }
+        if fallback.is_none() {
+            fallback = Some(probe);
+        }
+    }
+    if let Some(empty) = fallback {
+        *s = empty;
+        return Ok(());
+    }
+    Err("Usage database unavailable")
+}
+
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let real_home = dirs::home_dir().is_some_and(|h| h == home);
     let db = data_dir(home, real_home).join(app).join(format!("{app}.db"));
@@ -102,11 +153,7 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         return Ok(());
     }
     let (today, week, month, tomorrow) = windows(Local::now()).ok_or(INVALID)?;
-    let row = ["session_message", "message"]
-        .iter()
-        .find_map(|t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))
-        .ok_or("Usage database unavailable")?;
-    parse(&row, s)?;
+    query_usage_with(s, |t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))?;
     if app == "kilo" && real_home {
         let mut ext = snapshot(ProviderId::Kilo);
         if roo::fetch_extension("kilocode.kilo-code", "Kilo", &mut ext).is_ok()
@@ -212,5 +259,35 @@ mod tests {
         assert_eq!(bt.today_tokens, 9_007_199_254_740_993);
         assert_eq!(bt.today_sessions, u32::MAX);
         assert_eq!(big.badge, None);
+    }
+
+    #[test]
+    fn falls_back_from_empty_session_message_and_handles_zero_tokens_and_total() {
+        let mut s = snapshot(ProviderId::Kilo);
+        query_usage_with(&mut s, |table| match table {
+            "session_message" => Some("0|0|0|0|0".into()),
+            "message" => Some("42|42|100|1|0.10".into()),
+            _ => None,
+        })
+        .unwrap();
+        let t = s.local_tokens.unwrap();
+        assert_eq!((t.today_tokens, t.month_tokens, t.today_sessions), (42, 100, 1));
+        assert_eq!(s.badge.as_deref(), Some("$0.10 this week"));
+
+        let (today, week, month, tomorrow) = windows(Local::now()).unwrap();
+        let q = sql("session_message", today, week, month, tomorrow);
+        assert!(q.contains("time_created>="));
+
+        let now = Utc::now().timestamp_millis();
+        let rows = format!(
+            "with message(time_created,session_id,data) as (values \
+             ({now},'zero','{{\"tokens\":{{\"input\":0,\"output\":0}}}}'),\
+             ({now},'tot','{{\"tokens\":{{\"total\":77}}}}')) "
+        );
+        let row = sqlite::query_one(Path::new(":memory:"), &(rows + &sql("message", today, week, month, tomorrow))).unwrap();
+        let mut s2 = snapshot(ProviderId::OpenCode);
+        parse(&row, &mut s2).unwrap();
+        let t2 = s2.local_tokens.unwrap();
+        assert_eq!((t2.today_tokens, t2.today_sessions), (77, 1));
     }
 }

@@ -33,14 +33,7 @@ fn token_count(v: &Value) -> Option<u64> {
         .or_else(|| number(v).filter(|n| *n >= 0.).map(|n| n as u64))
 }
 
-fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
-    let ts = epoch(&v["ended_at"]).or_else(|| epoch(&v["started_at"]))?;
-    let meta = &v["metadata"];
-    let usage = if meta["aggregateUsage"].is_object() {
-        &meta["aggregateUsage"]
-    } else {
-        &meta["usage"]
-    };
+fn sum_usage(usage: &Value) -> Option<u64> {
     if !usage.is_object() {
         return None;
     }
@@ -60,6 +53,17 @@ fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
     if !saw_part {
         total = token_count(&usage["totalTokens"]).unwrap_or(0);
     }
+    Some(total)
+}
+
+fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
+    let ts = epoch(&v["ended_at"])
+        .or_else(|| epoch(&v["updated_at"]))
+        .or_else(|| epoch(&v["started_at"]))?;
+    let meta = &v["metadata"];
+    let total = sum_usage(&meta["aggregateUsage"])
+        .filter(|&n| n > 0)
+        .or_else(|| sum_usage(&meta["usage"]))?;
     Some((logs::local_date(ts), total))
 }
 
@@ -146,9 +150,38 @@ fn is_expired(login: &Value, now: DateTime<Utc>) -> bool {
     epoch(&login["expiresAt"]).is_some_and(|exp| exp <= now + chrono::Duration::seconds(30))
 }
 
-fn finish_local_only(real_home: bool, s: &mut ProviderSnapshot) -> Result<()> {
+fn scan_standalone_tasks(dir: &Path, today: NaiveDate) -> Option<ProviderSnapshot> {
+    let mut probe = snapshot(ProviderId::Cline);
+    let roots = [dir.join("data/tasks"), dir.join("tasks")];
+    if roo::scan_task_roots(&roots, "Cline", today, &mut probe).is_err() {
+        return None;
+    }
+    let has_data = probe.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
+        || probe
+            .badge
+            .as_deref()
+            .is_some_and(|b| b != "$0.00 this week");
+    has_data.then_some(probe)
+}
+
+fn finish_local_only(
+    real_home: bool,
+    standalone: Option<ProviderSnapshot>,
+    s: &mut ProviderSnapshot,
+) -> Result<()> {
     if real_home {
         roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)?;
+    }
+    if let Some(st) = standalone {
+        if s.note.is_none() {
+            s.note = st.note;
+        }
+        if s.badge.is_none() {
+            s.badge = st.badge;
+        }
+        if s.status == ProviderStatus::NotDetected && st.status == ProviderStatus::Connected {
+            s.status = ProviderStatus::Connected;
+        }
     }
     if s.status == ProviderStatus::NotDetected
         && s.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
@@ -163,16 +196,21 @@ fn finish_local_only(real_home: bool, s: &mut ProviderSnapshot) -> Result<()> {
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let real_home = dirs::home_dir().is_some_and(|h| h == home);
     let dir = cline_dir(home, real_home);
-    let cli_tokens = scan_cline_sessions(&dir, Local::now().date_naive());
+    let today = Local::now().date_naive();
+    let cli_tokens = scan_cline_sessions(&dir, today);
     // Attach CLI tokens before any auth/network checks so error/stale fallbacks preserve them.
     roo::merge_tokens(&mut s.local_tokens, cli_tokens);
+    let mut standalone = scan_standalone_tasks(&dir, today);
+    if let Some(st) = standalone.as_mut().and_then(|st| st.local_tokens.take()) {
+        roo::merge_tokens(&mut s.local_tokens, st);
+    }
 
     let Some(v) = settings(&dir) else {
-        return finish_local_only(real_home, s);
+        return finish_local_only(real_home, standalone, s);
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
     let Some(token) = string(&login["accessToken"]) else {
-        return finish_local_only(real_home, s);
+        return finish_local_only(real_home, standalone, s);
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
     if is_expired(login, Utc::now()) {
@@ -297,6 +335,43 @@ mod tests {
         assert_eq!(s.status, ProviderStatus::Connected);
         let t = s.local_tokens.unwrap();
         assert_eq!((t.today_tokens, t.today_sessions), (55, 1));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn falls_back_from_zero_aggregate_usage_and_ignores_empty_standalone_tasks() {
+        let now = Utc::now();
+        let v = json!({
+            "updated_at": now.to_rfc3339(),
+            "metadata": {
+                "aggregateUsage": {"inputTokens": 0, "outputTokens": 0},
+                "usage": {"inputTokens": 30, "outputTokens": 12}
+            }
+        });
+        assert_eq!(session_tokens(&v), Some((logs::local_date(now), 42)));
+
+        let home = std::env::temp_dir().join(format!(
+            "hs-cline-empty-tasks-{}-{}",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(home.join(".cline/tasks")).unwrap();
+        let mut s = snapshot(ProviderId::Cline);
+        fetch(&agent(), &home, &mut s).unwrap();
+        assert_eq!(s.status, ProviderStatus::NotDetected);
+
+        let task_dir = home.join(".cline/tasks/t1");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(
+            task_dir.join("ui_messages.json"),
+            json!([{"ts": now.timestamp_millis(), "say": "api_req_started", "text": "{\"tokensIn\": 25, \"cost\": 0.15}"}]).to_string(),
+        )
+        .unwrap();
+        let mut s2 = snapshot(ProviderId::Cline);
+        fetch(&agent(), &home, &mut s2).unwrap();
+        assert_eq!(s2.status, ProviderStatus::Connected);
+        assert_eq!(s2.local_tokens.unwrap().today_tokens, 25);
+        assert_eq!(s2.badge.as_deref(), Some("$0.15 this week"));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

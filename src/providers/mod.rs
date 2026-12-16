@@ -213,7 +213,10 @@ fn probe(
                 | ProviderId::Novita
                 | ProviderId::Venice
                 | ProviderId::NanoGpt
-                | ProviderId::Chutes => balance::fetch(a, &mut s),
+                | ProviderId::Chutes
+                | ProviderId::MiniMax
+                | ProviderId::Requesty
+                | ProviderId::Hyperbolic => balance::fetch(a, &mut s),
                 ProviderId::Cline => cline::fetch(a, home, &mut s),
                 ProviderId::MistralVibe => vibe::fetch(a, home, &mut s),
                 ProviderId::OpenCode => localdb::fetch(home, "opencode", &mut s),
