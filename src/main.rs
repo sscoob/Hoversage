@@ -2,6 +2,7 @@
 
 mod autostart;
 mod config;
+mod history;
 mod icon;
 mod providers;
 mod report_text;
@@ -25,6 +26,8 @@ struct CliArgs {
     watch: Option<u64>,
     summary: bool,
     tokens: bool,
+    history: bool,
+    out: Option<String>,
     provider: Option<String>,
     install_shortcut: bool,
     uninstall_shortcut: bool,
@@ -61,7 +64,24 @@ impl CliArgs {
                 parsed.watch = Some(watch_interval(value)?);
                 continue;
             }
+            if let Some(path) = arg
+                .strip_prefix("--out=")
+                .or_else(|| arg.strip_prefix("-o="))
+            {
+                if path.trim().is_empty() {
+                    return Err("Missing value for --out <PATH>.".into());
+                }
+                parsed.out = Some(path.to_owned());
+                continue;
+            }
             match arg {
+                "--history" | "-H" => parsed.history = true,
+                "--out" | "-o" => {
+                    let path = iter
+                        .next_if(|s| !s.as_ref().starts_with('-') && !s.as_ref().trim().is_empty())
+                        .ok_or("Missing value for --out <PATH>.")?;
+                    parsed.out = Some(path.as_ref().to_owned());
+                }
                 "--csv" => parsed.csv = true,
                 "--watch" | "-w" => {
                     let value = iter.next_if(|next| {
@@ -107,6 +127,18 @@ impl CliArgs {
                 }
             }
         }
+        if parsed.out.is_some() && parsed.watch.is_some() {
+            return Err("--out cannot be combined with --watch.".into());
+        }
+        if parsed.history
+            && (parsed.json
+                || parsed.csv
+                || parsed.tokens
+                || parsed.summary
+                || parsed.provider.is_some())
+        {
+            return Err("--history shows all providers and cannot be combined with another report format or --provider.".into());
+        }
         if (parsed.csv && parsed.json)
             || ((parsed.csv || parsed.json) && (parsed.summary || parsed.tokens))
         {
@@ -116,7 +148,9 @@ impl CliArgs {
     }
 
     fn wants_cli_report(&self) -> bool {
-        self.csv
+        self.history
+            || self.out.is_some()
+            || self.csv
             || self.watch.is_some()
             || self.json
             || self.summary
@@ -164,6 +198,8 @@ USAGE:
 CLI OUTPUT:
   -s, --summary              Print compact active-provider summary
   -t, --tokens               Print token-consumption breakdown table
+  -H, --history              Print the last 7 local days of token usage
+  -o, --out <PATH>           Save report atomically (also --out=PATH, incompatible with --watch)
       --csv                  Export provider accounts as RFC-4180 CSV
   -w, --watch [SECS]         Refresh until Ctrl+C (default 30s, range 5-3600)
                              Also accepts --watch=SECS
@@ -209,7 +245,13 @@ fn write_cli_report(
     first: bool,
     terminal: bool,
 ) -> io::Result<()> {
-    if cli.csv {
+    if cli.history {
+        writeln!(
+            out,
+            "{}",
+            report_text::format_history_report(&report.daily_tokens)
+        )?;
+    } else if cli.csv {
         let csv = report_text::format_csv_report(report);
         let rows = if first || terminal {
             &csv
@@ -347,6 +389,16 @@ fn main() {
             if cli.watch.is_some() && !first && terminal {
                 clear_watch_screen();
             }
+            if let Some(path) = &cli.out {
+                let mut bytes = Vec::new();
+                if let Err(err) = write_cli_report(&mut bytes, &cli, &report, true, false)
+                    .and_then(|()| config::write_atomic(std::path::Path::new(path), &bytes))
+                {
+                    eprintln!("Could not write report to '{path}': {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             if let Err(err) = write_cli_report(io::stdout().lock(), &cli, &report, first, terminal)
             {
                 if err.kind() == io::ErrorKind::BrokenPipe {
@@ -469,9 +521,34 @@ mod tests {
     }
 
     #[test]
+    fn history_and_export_flags() {
+        for flag in ["--history", "-H"] {
+            assert!(CliArgs::parse([flag]).unwrap().wants_cli_report());
+            for opt in ["--out", "-o"] {
+                let args = CliArgs::parse([flag, opt, "my trend.txt"]).unwrap();
+                assert!(args.history);
+                assert_eq!(args.out.as_deref(), Some("my trend.txt"));
+                assert_eq!(
+                    CliArgs::parse([flag, &format!("{opt}=my trend.txt")]).unwrap(),
+                    args
+                );
+                assert!(CliArgs::parse([opt]).is_err());
+                assert!(CliArgs::parse([&format!("{opt}=")]).is_err());
+                assert!(CliArgs::parse([opt, "--csv"]).is_err());
+            }
+        }
+        assert!(CliArgs::parse(["--watch", "-o=file"])
+            .unwrap_err()
+            .contains("--watch"));
+        assert!(CliArgs::parse(["--history", "-j"]).is_err());
+    }
+
+    #[test]
     fn help_text_lists_all_documented_flags() {
         let help = help_text();
         for flag in [
+            "--history",
+            "--out",
             "--csv",
             "--watch",
             "--json",

@@ -126,6 +126,7 @@ const MENU_SHORTCUT: usize = 1011;
 const MENU_SNAP_BR: usize = 1012;
 const MENU_SNAP_TR: usize = 1013;
 const MENU_SNAP_CENTER: usize = 1014;
+const MENU_EXPORT: usize = 1016;
 const MENU_HOTKEY: usize = 1015;
 
 pub struct RunOptions {
@@ -511,6 +512,13 @@ impl AppState {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
+        }
+    }
+
+    fn export_snapshot(&mut self) {
+        match report_text::save_csv_snapshot(&self.report) {
+            Ok(name) => self.show_toast(format!("Saved {name}"), false),
+            Err(err) => self.show_toast(format!("CSV export failed: {err}"), true),
         }
     }
 
@@ -1071,6 +1079,7 @@ impl AppState {
             );
             let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh Now"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_COPY, w!("Copy Usage Summary"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_EXPORT, w!("Export CSV Snapshot"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
@@ -2002,6 +2011,7 @@ unsafe extern "system" fn wnd_proc(
                 MENU_SHORTCUT => state.handle_action(UiAction::ToggleShortcut),
                 MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
                 MENU_HOTKEY => state.cycle_hotkey_preset(),
+                MENU_EXPORT => state.export_snapshot(),
                 MENU_COPY => state.copy_summary(),
                 MENU_UPDATES => open_url(hwnd, RELEASES_URL),
                 MENU_SNAP_BR => {
@@ -2113,6 +2123,13 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let vk = wparam.0 as u16;
+
+            if ctrl && vk == u16::from(b'S') {
+                if first {
+                    state.export_snapshot();
+                }
+                return LRESULT(0);
+            }
 
             if ctrl && vk == u16::from(b'Q') && first {
                 let _ = DestroyWindow(hwnd);
@@ -2628,6 +2645,7 @@ mod tests {
                 snap_with_reset(ProviderId::Kiro, Some(now + Duration::seconds(45))),
                 snap_with_reset(ProviderId::Cursor, Some(now + Duration::days(3650))),
             ],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         assert_eq!(next_reset_refresh_delay_ms(&report, &cfg, now), Some(65_000));
@@ -2635,6 +2653,7 @@ mod tests {
         // Very imminent reset is clamped to at least 5 seconds.
         let imminent = UsageReport {
             providers: vec![snap_with_reset(ProviderId::Codex, Some(now + Duration::seconds(1)))],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         assert_eq!(next_reset_refresh_delay_ms(&imminent, &cfg, now), Some(21_000));
@@ -2642,6 +2661,7 @@ mod tests {
         // Reset beyond regular interval returns None.
         let later = UsageReport {
             providers: vec![snap_with_reset(ProviderId::Codex, Some(now + Duration::seconds(110)))],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         assert_eq!(next_reset_refresh_delay_ms(&later, &cfg, now), None);

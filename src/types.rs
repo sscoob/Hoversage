@@ -236,6 +236,8 @@ impl ProviderSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageReport {
+    #[serde(skip)]
+    pub daily_tokens: Vec<(String, u64)>,
     pub providers: Vec<ProviderSnapshot>,
     pub updated_at: DateTime<Utc>,
 }
@@ -243,6 +245,7 @@ pub struct UsageReport {
 impl UsageReport {
     pub fn empty() -> Self {
         Self {
+            daily_tokens: Vec::new(),
             providers: Vec::new(),
             updated_at: Utc::now(),
         }

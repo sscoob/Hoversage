@@ -335,6 +335,7 @@ pub fn cached_report(
     }
     let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
     Some(UsageReport {
+        daily_tokens: crate::history::week(chrono::Local::now().date_naive(), None),
         providers,
         updated_at,
     })
@@ -502,9 +503,17 @@ pub fn fetch_all(
     if cache_changed {
         persist_last_good();
     }
+    let updated_at = Utc::now();
+    let today = updated_at.with_timezone(&chrono::Local).date_naive();
+    let total = providers
+        .iter()
+        .filter(|p| p.fetched_at.with_timezone(&chrono::Local).date_naive() == today)
+        .filter_map(|p| p.local_tokens.as_ref())
+        .fold(0u64, |sum, t| sum.saturating_add(t.today_tokens));
     UsageReport {
+        daily_tokens: crate::history::week(today, Some(total)),
         providers,
-        updated_at: Utc::now(),
+        updated_at,
     }
 }
 #[cfg(test)]

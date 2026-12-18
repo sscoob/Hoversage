@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-19
+
+### Added
+
+- **Rolling 30-Day Daily Token History (`src/history.rs`, `providers/mod.rs`, `types.rs`):**
+  - Persists monotonic per-day combined token totals (`YYYY-MM-DD -> u64`) to `daily_tokens.json` with atomic writes, 30-day automatic retention pruning, corruption recovery, unchanged-write skipping, and a lock guarding concurrent CLI and tray refreshes.
+- **7-Day Daily Token Sparkline in Total Tokens Card (`src/ui/renderer.rs`):**
+  - Renders a crisp 7-bar mini sparkline inside the Total Tokens card (today's bar highlighted in the active accent color, prior 6 days in minimal monochrome, hidden cleanly when all 7 days are zero) with exact height symmetry in both Standard and Compact modes across Dark & Light themes.
+- **CLI `--history` Trend Chart & `--out <PATH>` Atomic Export (`src/main.rs`, `src/report_text.rs`):**
+  - Added `--history` / `-H` to print a 7-day ASCII daily token trend chart with 7-day total and daily average.
+  - Added `--out <PATH>` / `-o <PATH>` (and `--out=<PATH>`) to write `--json`, `--csv`, `--summary`, `--tokens`, or `--history` atomically to a file (rejecting invalid `--out` + `--watch` combinations with exit code `1`).
+- **GUI Quick CSV Snapshot (`Ctrl+S` + Tray Menu) (`src/tray.rs`, `src/ui/renderer.rs`):**
+  - Press `Ctrl+S` (or click **Export CSV Snapshot** in the tray right-click menu) to atomically save a timestamped `hoversage-YYYYMMDD-HHMMSS.csv` snapshot to Downloads (fallback Desktop) with toast feedback; documented in the `?` Shortcuts sheet.
+- **Test Coverage:** Expanded test suite to `164` unit tests + `1` CLI capture integration test (`165` total).
+
 ## [0.17.1] - 2026-12-18
 
 ### Fixed

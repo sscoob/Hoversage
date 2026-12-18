@@ -342,8 +342,54 @@ pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageRepo
         .collect();
     UsageReport {
         providers,
+        daily_tokens: report.daily_tokens.clone(),
         updated_at: report.updated_at,
     }
+}
+
+pub fn format_history_report(days: &[(String, u64)]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("Daily tokens (7 days)\n");
+    let max = days.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+    let mut total = 0u128;
+    for (date, tokens) in days {
+        total += u128::from(*tokens);
+        let width = (u128::from(*tokens) * 24).div_ceil(u128::from(max)) as usize;
+        writeln!(
+            out,
+            "{date}  {:<24}  {}",
+            "#".repeat(width),
+            format_tokens(*tokens)
+        )
+        .unwrap();
+    }
+    let average = total.checked_div(days.len() as u128).unwrap_or(0);
+    write!(out, "7-day total: {total}  |  Daily average: {average}").unwrap();
+    out
+}
+
+pub fn save_csv_snapshot(report: &UsageReport) -> std::io::Result<String> {
+    let dir = dirs::download_dir()
+        .or_else(dirs::desktop_dir)
+        .ok_or_else(|| std::io::Error::other("Downloads and Desktop unavailable"))?;
+    write_csv_snapshot(report, &dir, Local::now())
+}
+
+fn write_csv_snapshot(
+    report: &UsageReport,
+    dir: &std::path::Path,
+    now: DateTime<Local>,
+) -> std::io::Result<String> {
+    let name = format!("hoversage-{}.csv", now.format("%Y%m%d-%H%M%S"));
+    let path = dir.join(&name);
+    if path.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "A snapshot already exists for this second",
+        ));
+    }
+    crate::config::write_atomic(&path, format_csv_report(report).as_bytes())?;
+    Ok(name)
 }
 
 /// Export one row per account. Primary quota is the provider's first ordered bar.
@@ -703,8 +749,48 @@ mod tests {
     fn report(p: Vec<ProviderSnapshot>) -> UsageReport {
         UsageReport {
             providers: p,
+            daily_tokens: Vec::new(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn history_chart_scales_bars_and_counts_missing_days_in_average() {
+        let days = [0, 1, 0, 1200, 0, 0, 2].map(|v| ("2026-01-01".to_string(), v));
+        let chart = format_history_report(&days);
+        assert!(chart.is_ascii());
+        let lines: Vec<_> = chart.lines().collect();
+        assert!(!lines[1].contains('#'));
+        assert_eq!(lines[2].matches('#').count(), 1);
+        assert!(lines[4].ends_with("########################  1.2K"));
+        assert_eq!(lines[8], "7-day total: 1203  |  Daily average: 171");
+        assert!(format_history_report(&[]).ends_with("Daily average: 0"));
+    }
+
+    #[test]
+    fn snapshot_uses_local_timestamp_and_csv_report_bytes() {
+        let dir = std::env::temp_dir().join(format!("hs-csv-{}", std::process::id()));
+        let now = "2026-01-02T03:04:05Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .with_timezone(&Local);
+        let report = UsageReport::empty();
+        let name = write_csv_snapshot(&report, &dir, now).unwrap();
+        assert_eq!(
+            name,
+            format!("hoversage-{}.csv", now.format("%Y%m%d-%H%M%S"))
+        );
+        let file = dir.join(name);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format_csv_report(&report)
+        );
+        assert_eq!(
+            write_csv_snapshot(&report, &dir, now).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(write_csv_snapshot(&report, &file, now).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

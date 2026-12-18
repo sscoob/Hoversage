@@ -56,6 +56,7 @@ const PAD_X: f32 = 16.0;
 const CARD_GAP: f32 = 10.0;
 const COMPACT_CARD_GAP: f32 = 7.0;
 const FILTER_BAR_H: f32 = 36.0;
+const TREND_ROW_H: f32 = 24.0;
 const TOTAL_TOKENS_CARD_H: f32 = 54.0;
 const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
 const SHARE_BAR_GAP_DIP: f32 = 1.5;
@@ -410,6 +411,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("K", "Switch token window (Today / 7d / 30d)"),
     ("[  /  ]", "Adjust window opacity"),
     ("/  or  Ctrl + F", "Filter providers"),
+    ("Ctrl + S", "Export CSV snapshot"),
     ("Ctrl + C", "Copy full usage summary"),
     ("Ctrl + 1 / 2 / 3", "Snap bottom-right, top-right, center"),
     ("S", "Open or close Settings"),
@@ -728,6 +730,7 @@ impl D2dRenderer {
     }
 
     fn dashboard_height_dip(
+        daily_tokens: &[(String, u64)],
         visible: &[&ProviderSnapshot],
         config: &AppConfig,
         show_filter: bool,
@@ -743,7 +746,11 @@ impl D2dRenderer {
         };
         let mut h = 10.0 + filter_h;
         if config.show_total_tokens {
-            if let Some(card_h) = total_tokens_card_height(visible, config.token_period) {
+            if let Some(card_h) = total_tokens_card_height(
+                visible,
+                config.token_period,
+                sparkline(daily_tokens).is_some(),
+            ) {
                 h += card_h + gap;
             }
         }
@@ -780,6 +787,7 @@ impl D2dRenderer {
             ViewMode::Dashboard => {
                 let visible = Self::visible_providers(report, config, filter_query);
                 Self::dashboard_height_dip(
+                    &report.daily_tokens,
                     &visible,
                     config,
                     filter_active || !filter_query.is_empty(),
@@ -920,7 +928,12 @@ impl D2dRenderer {
         let expected_height = match state.view {
             ViewMode::Settings => settings_body_height_dip(state.report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
-            ViewMode::Dashboard => Self::dashboard_height_dip(&visible, state.config, show_filter),
+            ViewMode::Dashboard => Self::dashboard_height_dip(
+                &state.report.daily_tokens,
+                &visible,
+                state.config,
+                show_filter,
+            ),
         };
         let viewport_height = (h - HEADER_H - FOOTER_H).max(0.0);
         let scroll_target = if state.scroll_y.is_finite() {
@@ -1647,8 +1660,10 @@ impl D2dRenderer {
 
         if state.config.show_total_tokens {
             let active_period = state.config.token_period;
-            if let Some(breakdown) = total_tokens_breakdown(visible, active_period) {
-                let card_h = total_tokens_card_height(visible, active_period)
+            let bars = sparkline(&state.report.daily_tokens);
+            if let Some(breakdown) = total_tokens_breakdown(visible, active_period, bars.is_some())
+            {
+                let card_h = total_tokens_card_height(visible, active_period, bars.is_some())
                     .unwrap_or(TOTAL_TOKENS_CARD_H);
                 let card_rect = D2D_RECT_F {
                     left: PAD_X,
@@ -1885,12 +1900,45 @@ impl D2dRenderer {
                             left: bar_l,
                             top: bar_top + bar_h + 5.0,
                             right: bar_r,
-                            bottom: card_rect.top + card_h - 7.0,
+                            bottom: card_rect.top + TOTAL_TOKENS_INSIGHT_CARD_H - 7.0,
                         },
                         &b.text_sec,
                     );
                 }
 
+                if let Some(bars) = bars {
+                    let bottom = card_rect.bottom - 7.0;
+                    let start = card_rect.left + 13.0;
+                    for (idx, height) in bars.into_iter().enumerate() {
+                        let left = start + idx as f32 * 9.0;
+                        let bar = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left,
+                                right: left + 6.0,
+                                top: bottom - height,
+                                bottom,
+                            },
+                            radiusX: 1.0,
+                            radiusY: 1.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &bar,
+                            if idx == 6 { &b.accent } else { &b.text_muted },
+                        );
+                    }
+                    self.draw_text(
+                        rt,
+                        "7d trend",
+                        &self.fmt_small,
+                        D2D_RECT_F {
+                            left: start + 69.0,
+                            right: card_rect.right - 13.0,
+                            top: bottom - 16.0,
+                            bottom,
+                        },
+                        &b.text_muted,
+                    );
+                }
                 y += card_h + gap;
             }
         }
@@ -3725,7 +3773,10 @@ fn tokens_for_period(tok: &TokenSummary, period: TokenPeriod) -> u64 {
     }
 }
 
-fn total_tokens_summary(visible: &[&ProviderSnapshot]) -> Option<(u64, u64, u64, usize)> {
+fn total_tokens_summary(
+    visible: &[&ProviderSnapshot],
+    trend: bool,
+) -> Option<(u64, u64, u64, usize)> {
     let mut today = 0u64;
     let mut week = 0u64;
     let mut month = 0u64;
@@ -3738,28 +3789,50 @@ fn total_tokens_summary(visible: &[&ProviderSnapshot]) -> Option<(u64, u64, u64,
             count += 1;
         }
     }
-    (count > 0).then_some((today, week, month, count))
+    (count > 0 || trend).then_some((today, week, month, count))
 }
 
-fn total_tokens_card_height(visible: &[&ProviderSnapshot], period: TokenPeriod) -> Option<f32> {
-    let (today, week, month, _) = total_tokens_summary(visible)?;
+fn sparkline(days: &[(String, u64)]) -> Option<[f32; 7]> {
+    let week: &[(String, u64); 7] = days.try_into().ok()?;
+    let peak = week.iter().map(|(_, v)| *v).max()?;
+    (peak > 0).then(|| {
+        std::array::from_fn(|i| {
+            let count = week[i].1;
+            if count == 0 {
+                2.0
+            } else {
+                (16.0 * count as f32 / peak as f32).round().max(4.0)
+            }
+        })
+    })
+}
+
+fn total_tokens_card_height(
+    visible: &[&ProviderSnapshot],
+    period: TokenPeriod,
+    trend: bool,
+) -> Option<f32> {
+    let (today, week, month, _) = total_tokens_summary(visible, trend)?;
     let active_total = match period {
         TokenPeriod::Today => today,
         TokenPeriod::Week => week,
         TokenPeriod::Month => month,
     };
-    Some(if active_total > 0 {
-        TOTAL_TOKENS_INSIGHT_CARD_H
-    } else {
-        TOTAL_TOKENS_CARD_H
-    })
+    Some(
+        if active_total > 0 {
+            TOTAL_TOKENS_INSIGHT_CARD_H
+        } else {
+            TOTAL_TOKENS_CARD_H
+        } + if trend { TREND_ROW_H } else { 0.0 },
+    )
 }
 
 fn total_tokens_breakdown(
     visible: &[&ProviderSnapshot],
     period: TokenPeriod,
+    trend: bool,
 ) -> Option<TotalTokensBreakdown> {
-    let (today, week, month, count) = total_tokens_summary(visible)?;
+    let (today, week, month, count) = total_tokens_summary(visible, trend)?;
     let active_total = match period {
         TokenPeriod::Today => today,
         TokenPeriod::Week => week,
@@ -4025,6 +4098,7 @@ mod tests {
                 mk("antigravity", "Antigravity Personal", 15.0),
                 mk("antigravity_work", "Antigravity ALEXIS", 5.0),
             ],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let config = AppConfig {
@@ -4169,6 +4243,7 @@ mod tests {
                 mk(ProviderId::Codex, 90.0, 60),
                 mk(ProviderId::Kiro, 60.0, 10),
             ],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let mut cfg = AppConfig {
@@ -4415,6 +4490,7 @@ mod tests {
                 note: None,
                 fetched_at: now,
             }],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let config = AppConfig {
@@ -4552,6 +4628,7 @@ mod tests {
         };
         let report = UsageReport {
             providers: vec![mk(ProviderId::Claude, f64::NAN), mk(ProviderId::Codex, 80.0)],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let cfg = AppConfig {
@@ -4594,6 +4671,7 @@ mod tests {
                 note: None,
                 fetched_at: now,
             }],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let cfg = AppConfig {
@@ -4678,7 +4756,7 @@ mod tests {
         let p_zero = mk(ProviderId::Copilot, 0, 0, 0);
         let visible = vec![&p_claude, &p_ag, &p_codex, &p_kiro, &p_cline, &p_zero];
 
-        let bd_today = total_tokens_breakdown(&visible, TokenPeriod::Today).unwrap();
+        let bd_today = total_tokens_breakdown(&visible, TokenPeriod::Today, false).unwrap();
         assert_eq!(bd_today.count, 6);
         assert_eq!(bd_today.active_total, 1000);
         assert_eq!(
@@ -4707,20 +4785,20 @@ mod tests {
             "Claude 48% · Antigravity 39% · Codex 8% · Other 5%"
         );
 
-        let bd_month = total_tokens_breakdown(&visible, TokenPeriod::Month).unwrap();
+        let bd_month = total_tokens_breakdown(&visible, TokenPeriod::Month, false).unwrap();
         assert_eq!(bd_month.segments[0].label, "Antigravity");
         assert_eq!(bd_month.segments[0].tokens, 2000);
 
         let zero_only = vec![&p_zero];
-        let bd_zero = total_tokens_breakdown(&zero_only, TokenPeriod::Today).unwrap();
+        let bd_zero = total_tokens_breakdown(&zero_only, TokenPeriod::Today, false).unwrap();
         assert_eq!(bd_zero.active_total, 0);
         assert!(bd_zero.segments.is_empty());
         assert_eq!(
-            total_tokens_card_height(&zero_only, TokenPeriod::Today),
+            total_tokens_card_height(&zero_only, TokenPeriod::Today, false),
             Some(TOTAL_TOKENS_CARD_H)
         );
         assert_eq!(
-            total_tokens_card_height(&visible, TokenPeriod::Today),
+            total_tokens_card_height(&visible, TokenPeriod::Today, false),
             Some(TOTAL_TOKENS_INSIGHT_CARD_H)
         );
 
@@ -4735,6 +4813,16 @@ mod tests {
                 assert!((segs[i + 1].0 - segs[i].1 - 1.5).abs() < 1e-4);
             }
         }
+    }
+
+    #[test]
+    fn trend_bars_have_a_baseline_floor_and_scaled_peak() {
+        let days = [0, 1, 50, 25, 100, 0, 75].map(|v| (String::new(), v));
+        assert_eq!(
+            sparkline(&days),
+            Some([2.0, 4.0, 8.0, 4.0, 16.0, 2.0, 12.0])
+        );
+        assert_eq!(sparkline(&[0; 7].map(|v| (String::new(), v))), None);
     }
 
     #[test]
@@ -4773,6 +4861,7 @@ mod tests {
 
         let zero_report = UsageReport {
             providers: vec![mk_tok(ProviderId::Claude, 0, 500, 86.0, Some(15))],
+            daily_tokens: Vec::new(),
             updated_at: now,
         };
         let multi_report = UsageReport {
@@ -4782,83 +4871,135 @@ mod tests {
                 mk_tok(ProviderId::Codex, 80_000, 400_000, 45.0, Some(120)),
                 mk_tok(ProviderId::Kiro, 50_000, 250_000, 20.0, None),
             ],
+            daily_tokens: [1, 2, 0, 0, 0, 5, 10].map(|v| (String::new(), v)).to_vec(),
             updated_at: now,
         };
 
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
-            for (rep, period, expected_tok_h) in [
-                (&zero_report, TokenPeriod::Today, TOTAL_TOKENS_CARD_H),
-                (&zero_report, TokenPeriod::Week, TOTAL_TOKENS_INSIGHT_CARD_H),
-                (&multi_report, TokenPeriod::Today, TOTAL_TOKENS_INSIGHT_CARD_H),
-                (&multi_report, TokenPeriod::Month, TOTAL_TOKENS_INSIGHT_CARD_H),
-            ] {
-                let config = AppConfig {
-                    theme,
-                    token_period: period,
-                    show_total_tokens: true,
-                    ambient_motion: false,
-                    ..AppConfig::default()
-                };
-                let visible = D2dRenderer::visible_providers(rep, &config, "");
-                assert_eq!(
-                    total_tokens_card_height(&visible, period),
-                    Some(expected_tok_h)
-                );
-                let measured = D2dRenderer::dashboard_height_dip(&visible, &config, false);
-                let desired =
-                    D2dRenderer::desired_height_dip(rep, &config, ViewMode::Dashboard, false, "");
-                assert_eq!(
-                    desired,
-                    (HEADER_H + measured + FOOTER_H).clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP)
-                );
+            for compact_mode in [false, true] {
+                for (rep, period, expected_tok_h) in [
+                    (&zero_report, TokenPeriod::Today, TOTAL_TOKENS_CARD_H),
+                    (&zero_report, TokenPeriod::Week, TOTAL_TOKENS_INSIGHT_CARD_H),
+                    (
+                        &multi_report,
+                        TokenPeriod::Today,
+                        TOTAL_TOKENS_INSIGHT_CARD_H,
+                    ),
+                    (
+                        &multi_report,
+                        TokenPeriod::Month,
+                        TOTAL_TOKENS_INSIGHT_CARD_H,
+                    ),
+                ] {
+                    let config = AppConfig {
+                        theme,
+                        compact_mode,
+                        token_period: period,
+                        show_total_tokens: true,
+                        ambient_motion: false,
+                        ..AppConfig::default()
+                    };
+                    let visible = D2dRenderer::visible_providers(rep, &config, "");
+                    assert_eq!(
+                        total_tokens_card_height(
+                            &visible,
+                            period,
+                            sparkline(&rep.daily_tokens).is_some()
+                        ),
+                        Some(
+                            expected_tok_h
+                                + if rep.daily_tokens.is_empty() {
+                                    0.0
+                                } else {
+                                    TREND_ROW_H
+                                }
+                        )
+                    );
+                    let measured = D2dRenderer::dashboard_height_dip(
+                        &rep.daily_tokens,
+                        &visible,
+                        &config,
+                        false,
+                    );
+                    let desired = D2dRenderer::desired_height_dip(
+                        rep,
+                        &config,
+                        ViewMode::Dashboard,
+                        false,
+                        "",
+                    );
+                    assert_eq!(
+                        desired,
+                        (HEADER_H + measured + FOOTER_H)
+                            .clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP)
+                    );
 
-                // First render with reduced_motion=true snaps bar tweens; second with reduced_motion=false
-                // verifies settled 0% idle CPU.
-                renderer.restart_intro();
-                let base_state = UiState {
-                    report: rep,
-                    config: &config,
-                    view: ViewMode::Dashboard,
-                    is_refreshing: false,
-                    autostart_enabled: false,
-                    shortcut_enabled: false,
-                    scroll_y: 0.0,
-                    hover_point: None,
-                    pressed_action: None,
-                    focused_action: None,
-                    filter_active: false,
-                    filter_query: "",
-                    open_t: 5.0,
-                    intro_t: 5.0,
-                    time: 5.0,
-                    sync_pulse_t: None,
-                    reduced_motion: true,
-                    flash: None,
-                };
-                let _ = renderer
-                    .render(surface.mem_dc, width, height, 96.0, &base_state)
-                    .unwrap();
-                let outcome = renderer
-                    .render(
-                        surface.mem_dc,
-                        width,
-                        height,
-                        96.0,
-                        &UiState {
-                            reduced_motion: false,
-                            ..base_state
-                        },
-                    )
-                    .unwrap();
-                assert!(
-                    (outcome.content_height - measured).abs() < 0.01,
-                    "height mismatch for {theme:?}/{period:?}: drawn={} measured={measured}",
-                    outcome.content_height
-                );
-                assert!(!outcome.animating && !outcome.ambient);
-                let unique: std::collections::HashSet<_> =
-                    outcome.hit_zones.iter().map(|z| z.action).collect();
-                assert_eq!(unique.len(), outcome.hit_zones.len());
+                    // First render with reduced_motion=true snaps bar tweens; second with reduced_motion=false
+                    // verifies settled 0% idle CPU.
+                    renderer.restart_intro();
+                    let base_state = UiState {
+                        report: rep,
+                        config: &config,
+                        view: ViewMode::Dashboard,
+                        is_refreshing: false,
+                        autostart_enabled: false,
+                        shortcut_enabled: false,
+                        scroll_y: 0.0,
+                        hover_point: None,
+                        pressed_action: None,
+                        focused_action: None,
+                        filter_active: false,
+                        filter_query: "",
+                        open_t: 5.0,
+                        intro_t: 5.0,
+                        time: 5.0,
+                        sync_pulse_t: None,
+                        reduced_motion: true,
+                        flash: None,
+                    };
+                    let _ = renderer
+                        .render(surface.mem_dc, width, height, 96.0, &base_state)
+                        .unwrap();
+                    let outcome = renderer
+                        .render(
+                            surface.mem_dc,
+                            width,
+                            height,
+                            96.0,
+                            &UiState {
+                                reduced_motion: false,
+                                ..base_state
+                            },
+                        )
+                        .unwrap();
+                    assert!(
+                        (outcome.content_height - measured).abs() < 0.01,
+                        "height mismatch for {theme:?}/{period:?}: drawn={} measured={measured}",
+                        outcome.content_height
+                    );
+                    if !rep.daily_tokens.is_empty() {
+                        let baseline =
+                            (HEADER_H + 10.0 + expected_tok_h + TREND_ROW_H - 7.0) as usize;
+                        let start = PAD_X as usize + 13;
+                        let pixel = |x, y| {
+                            let offset = 4 * (y * width as usize + x);
+                            unsafe { std::slice::from_raw_parts(surface.bits.add(offset), 3) }
+                        };
+                        for i in 0..7 {
+                            let x = start + i * 9;
+                            assert_ne!(pixel(x + 2, baseline - 1), pixel(x + 7, baseline - 1));
+                        }
+                        assert_ne!(
+                            pixel(start + 2, baseline - 1),
+                            pixel(start + 56, baseline - 1)
+                        );
+                        capture_frame(&surface, &format!("trend-{theme:?}-{compact_mode}"));
+                    }
+                    assert!(!outcome.animating && !outcome.ambient);
+                    let unique: std::collections::HashSet<_> =
+                        outcome.hit_zones.iter().map(|z| z.action).collect();
+                    assert_eq!(unique.len(), outcome.hit_zones.len());
+                }
             }
 
             // Ambient motion on activates ambient timer cleanly for breathing reset chips
