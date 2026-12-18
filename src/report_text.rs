@@ -346,6 +346,66 @@ pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageRepo
     }
 }
 
+/// Export one row per account. Primary quota is the provider's first ordered bar.
+pub fn format_csv_report(report: &UsageReport) -> String {
+    let mut out = String::from("provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens\r\n");
+    for p in &report.providers {
+        let primary = p.bars.first();
+        let pct = primary
+            .map(|b| b.used_percent)
+            .filter(|v| v.is_finite())
+            .map(|v| v.to_string());
+        let reset = primary.and_then(|b| b.resets_at).map(|dt| dt.to_rfc3339());
+        let tokens = p.local_tokens.as_ref();
+        let today = tokens.map(|t| t.today_tokens.to_string());
+        let week = tokens.map(|t| t.week_tokens.to_string());
+        let month = tokens.map(|t| t.month_tokens.to_string());
+        let balance = match p.id {
+            ProviderId::OpenRouter => p.badge.as_deref().filter(|s| !s.ends_with(" spent")),
+            ProviderId::DeepSeek
+            | ProviderId::Moonshot
+            | ProviderId::SiliconFlow
+            | ProviderId::Novita
+            | ProviderId::Venice
+            | ProviderId::NanoGpt
+            | ProviderId::Chutes
+            | ProviderId::Requesty
+            | ProviderId::Hyperbolic
+            | ProviderId::Cline => p.badge.as_deref(),
+            _ => None,
+        };
+        let fields = [
+            p.id.as_str(),
+            &p.name,
+            p.account_label
+                .as_deref()
+                .or(p.account_id.as_deref())
+                .unwrap_or(""),
+            status_tag(p.status),
+            pct.as_deref().unwrap_or(""),
+            reset.as_deref().unwrap_or(""),
+            balance.unwrap_or(""),
+            today.as_deref().unwrap_or(""),
+            week.as_deref().unwrap_or(""),
+            month.as_deref().unwrap_or(""),
+        ];
+        for (index, field) in fields.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            if field.contains([',', '"', '\r', '\n']) {
+                out.push('"');
+                out.push_str(&field.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// Compact plain-text CLI summary of active providers, tightest bars, balances, and token totals.
 pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>) -> String {
     let active: Vec<&ProviderSnapshot> = report
@@ -643,6 +703,29 @@ mod tests {
             providers: p,
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn csv_escapes_account_fields_and_preserves_raw_values() {
+        let header = "provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens\r\n";
+        assert_eq!(format_csv_report(&report(vec![])), header);
+        let mut p = snap(
+            ProviderId::OpenRouter,
+            ProviderStatus::Connected,
+            &[("primary", 8.25), ("other", 99.0)],
+        );
+        p.account_label = Some("Lab, \"A\"\r\nB".into());
+        p.badge = Some("$8.42 credits".into());
+        p.bars[0].resets_at = Some(DateTime::from_timestamp(0, 0).unwrap());
+        p.local_tokens = Some(TokenSummary {
+            week_tokens: 50,
+            month_tokens: 200,
+            ..Default::default()
+        });
+        let offline = snap(ProviderId::Kiro, ProviderStatus::NotDetected, &[]);
+        assert_eq!(format_csv_report(&report(vec![p, offline])), format!(
+            "{header}openrouter,OpenRouter,\"Lab, \"\"A\"\"\r\nB\",ok,8.25,1970-01-01T00:00:00+00:00,$8.42 credits,0,50,200\r\nkiro,Kiro,,offline,,,,,,\r\n"
+        ));
     }
 
     #[test]

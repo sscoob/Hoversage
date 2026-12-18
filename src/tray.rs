@@ -1281,6 +1281,25 @@ impl AppState {
                 self.config.save();
                 self.show_flash(format!("Tokens: {}", self.config.token_period.label()));
             }
+            UiAction::ToggleProviderIcons => {
+                self.config.show_provider_icons = !self.config.show_provider_icons;
+                self.config.save();
+                self.request_repaint();
+            }
+            UiAction::ToggleFavorite(akey) => {
+                if let Some(p) = self
+                    .report
+                    .providers
+                    .iter()
+                    .find(|p| p.account_key() == akey)
+                {
+                    let pinned = self.config.toggle_pinned_account(&p.key());
+                    let verb = if pinned { "Pinned" } else { "Unpinned" };
+                    let message = format!("{verb} {}", p.alert_label());
+                    self.config.save();
+                    self.show_toast(message, false);
+                }
+            }
             UiAction::ToggleShowTotalTokens => {
                 self.config.show_total_tokens = !self.config.show_total_tokens;
                 self.config.save();
@@ -2123,6 +2142,20 @@ unsafe extern "system" fn wnd_proc(
                 k if (k == u16::from(b'R') || k == VK_F5.0) && first => {
                     state.handle_action(UiAction::Refresh);
                 }
+                k if k == u16::from(b'F')
+                    && !ctrl
+                    && !shift
+                    && first
+                    && state.view == ViewMode::Dashboard =>
+                {
+                    if let Some(key) = state
+                        .focused_action
+                        .filter(|a| state.hit_zones.iter().any(|z| z.action == *a))
+                        .and_then(UiAction::card_account)
+                    {
+                        state.handle_action(UiAction::ToggleFavorite(key));
+                    }
+                }
                 k if k == u16::from(b'A') && !ctrl && first => {
                     state.handle_action(UiAction::ToggleAlwaysOnTop);
                 }
@@ -2489,6 +2522,10 @@ pub(crate) fn sort_providers(list: &mut [&ProviderSnapshot], config: &AppConfig)
             });
         }
     }
+    if !config.pinned_accounts.is_empty() {
+        // Stable partition preserves the selected order and its tie breakers.
+        list.sort_by_cached_key(|p| !config.pinned_accounts.contains(&p.key()));
+    }
 }
 
 fn next_reset_refresh_delay_ms(
@@ -2589,6 +2626,34 @@ mod tests {
             today_sessions: 1,
         });
         s
+    }
+
+    #[test]
+    fn favorites_group_accounts_without_losing_sort_order() {
+        let rows: Vec<_> = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(i, account)| {
+                snap_with_tokens(ProviderId::Codex, Some(account), Some((i as u64, 0, 0)))
+            })
+            .collect();
+        let mut cfg = AppConfig::default();
+        cfg.toggle_pinned_account(&rows[1].key());
+        cfg.toggle_pinned_account(&rows[3].key());
+        for (order, expected) in [
+            (SortOrder::Default, ["b", "d", "a", "c"]),
+            (SortOrder::MostTokens, ["d", "b", "c", "a"]),
+        ] {
+            cfg.sort_order = order;
+            let mut list: Vec<_> = rows.iter().collect();
+            sort_providers(&mut list, &cfg);
+            assert_eq!(
+                list.iter()
+                    .map(|p| p.account_id.as_deref().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

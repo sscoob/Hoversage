@@ -200,7 +200,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme_follows_system: bool,
     /// Windows notification when a limit passes 80%, 95%, or runs out.
-    #[serde(default = "yes")]
+    #[serde(default = "default_true")]
     pub limit_alerts: bool,
     /// Keep the Hoversage window floating above other windows.
     #[serde(default)]
@@ -212,6 +212,10 @@ pub struct AppConfig {
     /// Dense card layout so more providers fit without scrolling.
     #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default = "default_true")]
+    pub show_provider_icons: bool,
+    #[serde(default)]
+    pub pinned_accounts: HashSet<String>,
     /// Card ordering on the dashboard.
     #[serde(default)]
     pub sort_order: SortOrder,
@@ -222,7 +226,7 @@ pub struct AppConfig {
     #[serde(default = "default_opacity")]
     pub window_opacity: u8,
     /// Register global toggle hotkey (kept in sync with `hotkey_preset` for legacy configs).
-    #[serde(default = "yes")]
+    #[serde(default = "default_true")]
     pub global_hotkey: bool,
     /// Global hotkey preset to toggle Hoversage from anywhere.
     #[serde(default)]
@@ -239,17 +243,17 @@ pub struct AppConfig {
     #[serde(default)]
     pub custom_height_dip: Option<f32>,
     /// Show aggregated Total Tokens summary card at top of dashboard.
-    #[serde(default = "yes")]
+    #[serde(default = "default_true")]
     pub show_total_tokens: bool,
     /// Active token time window (Today / 7d / 30d) for total & per-provider readouts.
     #[serde(default)]
     pub token_period: TokenPeriod,
     /// Subtle living animations (breathing dots, gauge aura, periodic bar sheen) while open.
-    #[serde(default = "yes")]
+    #[serde(default = "default_true")]
     pub ambient_motion: bool,
 }
 
-fn yes() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -267,6 +271,8 @@ impl Default for AppConfig {
             always_on_top: false,
             auto_hide_on_blur: false,
             compact_mode: false,
+            show_provider_icons: true,
+            pinned_accounts: HashSet::new(),
             sort_order: SortOrder::Default,
             accent: AccentColor::Sage,
             window_opacity: 100,
@@ -324,6 +330,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppConfig {
+    pub fn toggle_pinned_account(&mut self, key: &str) -> bool {
+        if self.pinned_accounts.remove(key) {
+            false
+        } else {
+            self.pinned_accounts.insert(key.to_owned())
+        }
+    }
+
     pub fn hide_account(&mut self, row: &crate::types::ProviderSnapshot) {
         let key = row.key();
         self.hidden_accounts.insert(key.clone());
@@ -513,6 +527,20 @@ pub fn normalize_opacity(v: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_header_preferences_round_trip() {
+        for mut cfg in [AppConfig::default(), AppConfig::from_json_str("{}")] {
+            assert!(cfg.show_provider_icons);
+            assert!(cfg.pinned_accounts.is_empty());
+            cfg.show_provider_icons = false;
+            assert!(cfg.toggle_pinned_account("codex:work"));
+            let mut restored = AppConfig::from_json_str(&serde_json::to_string(&cfg).unwrap());
+            assert!(!restored.show_provider_icons);
+            assert!(!restored.toggle_pinned_account("codex:work"));
+            assert!(restored.pinned_accounts.is_empty());
+        }
+    }
 
     #[test]
     fn partial_and_future_provider_config_preserves_user_settings() {

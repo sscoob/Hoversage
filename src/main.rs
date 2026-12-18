@@ -20,6 +20,8 @@ struct CliArgs {
     version: bool,
     quit: bool,
     json: bool,
+    csv: bool,
+    watch: Option<u64>,
     summary: bool,
     tokens: bool,
     provider: Option<String>,
@@ -38,7 +40,7 @@ impl CliArgs {
         S: AsRef<str>,
     {
         let mut parsed = Self::default();
-        let mut iter = args.into_iter();
+        let mut iter = args.into_iter().peekable();
         while let Some(raw) = iter.next() {
             let arg = raw.as_ref();
             if let Some(val) = arg
@@ -51,7 +53,22 @@ impl CliArgs {
                 parsed.provider = Some(val.to_string());
                 continue;
             }
+            if let Some(value) = arg.strip_prefix("--watch=") {
+                let seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid --watch interval.")?;
+                parsed.watch = Some(seconds.clamp(5, 3600));
+                continue;
+            }
             match arg {
+                "--csv" => parsed.csv = true,
+                "--watch" | "-w" => {
+                    let seconds = iter
+                        .next_if(|next| next.as_ref().parse::<u64>().is_ok())
+                        .and_then(|next| next.as_ref().parse::<u64>().ok())
+                        .unwrap_or(30);
+                    parsed.watch = Some(seconds.clamp(5, 3600));
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" | "-V" => parsed.version = true,
                 "--quit" => parsed.quit = true,
@@ -90,7 +107,12 @@ impl CliArgs {
     }
 
     fn wants_cli_report(&self) -> bool {
-        self.json || self.summary || self.tokens || self.provider.is_some()
+        self.csv
+            || self.watch.is_some()
+            || self.json
+            || self.summary
+            || self.tokens
+            || self.provider.is_some()
     }
 }
 
@@ -112,6 +134,9 @@ USAGE:
 CLI OUTPUT:
   -s, --summary              Print compact active-provider summary
   -t, --tokens               Print token-consumption breakdown table
+      --csv                  Export provider accounts as RFC-4180 CSV
+  -w, --watch [SECS]         Refresh until Ctrl+C (default 30s, range 5-3600)
+                             Also accepts --watch=SECS
   -j, --json                 Print full usage report as JSON
   -p, --provider <QUERY>     Filter CLI output by id, name, or account label
                              (also supports --provider=<QUERY>)
@@ -144,6 +169,53 @@ fn fetch_cli_report(provider_filter: Option<&str>) -> types::UsageReport {
         report_text::filter_report_by_provider(&report, query)
     } else {
         report
+    }
+}
+
+fn print_cli_report(cli: &CliArgs, report: &types::UsageReport) {
+    if cli.csv {
+        print!("{}", report_text::format_csv_report(report));
+    } else if cli.json {
+        match serde_json::to_string_pretty(report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("Failed to serialize usage report: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let show_summary = cli.summary || !cli.tokens;
+        if show_summary {
+            println!("{}", report_text::format_cli_summary(report, Utc::now()));
+        }
+        if cli.tokens {
+            if show_summary {
+                println!();
+            }
+            println!("{}", report_text::format_cli_tokens(report));
+        }
+    }
+}
+
+fn clear_watch_screen() {
+    use std::io::Write;
+    use windows::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+    };
+    // Classic Windows consoles need VT processing while consuming the escape sequence.
+    unsafe {
+        let mut previous = CONSOLE_MODE::default();
+        let changed = GetStdHandle(STD_OUTPUT_HANDLE).ok().filter(|&handle| {
+            GetConsoleMode(handle, &mut previous).is_ok()
+                && !previous.contains(ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+                && SetConsoleMode(handle, previous | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok()
+        });
+        print!("\x1b[2J\x1b[H");
+        let _ = std::io::stdout().flush();
+        if let Some(handle) = changed {
+            let _ = SetConsoleMode(handle, previous);
+        }
     }
 }
 
@@ -206,28 +278,24 @@ fn main() {
 
     if cli.wants_cli_report() {
         attach_parent_console();
-        let report = fetch_cli_report(cli.provider.as_deref());
-        if cli.json {
-            match serde_json::to_string_pretty(&report) {
-                Ok(s) => println!("{s}"),
-                Err(e) => {
-                    eprintln!("Failed to serialize usage report: {e}");
-                    std::process::exit(1);
+        let mut first = true;
+        loop {
+            let report = fetch_cli_report(cli.provider.as_deref());
+            if let Some(seconds) = cli.watch {
+                if !first {
+                    clear_watch_screen();
                 }
+                let updated = report
+                    .updated_at
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S");
+                println!("Hoversage watch · every {seconds}s · updated {updated} · Ctrl+C to stop");
             }
-            return;
+            print_cli_report(&cli, &report);
+            let Some(seconds) = cli.watch else { return };
+            first = false;
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
         }
-        let show_summary = cli.summary || !cli.tokens;
-        if show_summary {
-            println!("{}", report_text::format_cli_summary(&report, Utc::now()));
-        }
-        if cli.tokens {
-            if show_summary {
-                println!();
-            }
-            println!("{}", report_text::format_cli_tokens(&report));
-        }
-        return;
     }
 
     // Launching Hoversage directly (e.g. from Windows Search or Start Menu) opens the app window.
@@ -270,6 +338,28 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_csv_and_optional_watch_interval() {
+        let csv = CliArgs::parse(["--csv"]).unwrap();
+        assert!(csv.csv && csv.wants_cli_report());
+        for (args, expected) in [
+            (vec!["--watch"], 30),
+            (vec!["--watch=30"], 30),
+            (vec!["-w", "42"], 42),
+            (vec!["--watch", "0"], 5),
+            (vec!["--watch=99999"], 3600),
+        ] {
+            let parsed = CliArgs::parse(args).unwrap();
+            assert!(parsed.wants_cli_report());
+            assert_eq!(parsed.watch, Some(expected));
+        }
+        let flags = CliArgs::parse(["--watch", "--tokens", "--provider", "work"]).unwrap();
+        assert!(flags.tokens && flags.watch == Some(30));
+        assert_eq!(flags.provider.as_deref(), Some("work"));
+        assert!(CliArgs::parse(["--watch=oops"]).is_err());
+        assert!(CliArgs::parse(["--watch", "oops"]).is_err());
+    }
+
+    #[test]
     fn cli_rejects_missing_provider_value_and_unknown_flags() {
         assert!(CliArgs::parse(["--provider"]).is_err());
         assert!(CliArgs::parse(["-p"]).is_err());
@@ -281,6 +371,8 @@ mod tests {
     fn help_text_lists_all_documented_flags() {
         let help = help_text();
         for flag in [
+            "--csv",
+            "--watch",
             "--json",
             "--summary",
             "--tokens",

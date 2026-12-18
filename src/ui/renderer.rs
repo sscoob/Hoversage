@@ -61,7 +61,7 @@ const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
 const SHARE_BAR_GAP_DIP: f32 = 1.5;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
-const DISPLAY_PREFS_COUNT: usize = 10;
+const DISPLAY_PREFS_COUNT: usize = 11;
 const FLASH_DURATION_SECS: f32 = 2.2;
 
 fn sanitize_dpi(dpi: f32) -> f32 {
@@ -104,6 +104,8 @@ pub enum UiAction {
     SetTokenPeriod(TokenPeriod),
     CycleTokenPeriod,
     ToggleShowTotalTokens,
+    ToggleProviderIcons,
+    ToggleFavorite(AccountKey),
     ToggleAmbientMotion,
     CycleSortOrder,
     CycleRefreshInterval,
@@ -123,6 +125,19 @@ pub enum UiAction {
     CopyProvider(AccountKey),
     FocusFilter,
     ClearFilter,
+}
+
+impl UiAction {
+    pub fn card_account(self) -> Option<AccountKey> {
+        match self {
+            Self::OpenUsagePage(key)
+            | Self::OpenConsoleLink(key)
+            | Self::ToggleCollapseCard(key)
+            | Self::CopyProvider(key)
+            | Self::ToggleFavorite(key) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -388,6 +403,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("R  /  F5", "Refresh usage now"),
     ("A", "Pin / unpin Always on Top"),
     ("M", "Toggle Compact mode"),
+    ("F", "Favorite or unfavorite the focused account"),
     ("O", "Cycle card sort order"),
     ("T", "Switch Dark / Light theme"),
     ("P", "Switch % Used / % Remaining"),
@@ -2026,13 +2042,59 @@ impl D2dRenderer {
                     }
                 };
 
-            let mut left_limit = if let Some((btext, bg_b, fg_b)) = right_pill {
+            let mut name_left = inner_l + 28.0;
+            if state.config.show_provider_icons {
+                crate::ui::icons::draw_provider_icon(
+                    rt,
+                    provider.id,
+                    name_left + 8.0,
+                    hdr_mid,
+                    16.0,
+                    &b.text_sec,
+                );
+                name_left += 21.0;
+            }
+
+            let star_rect = D2D_RECT_F {
+                left: inner_r - 20.0,
+                right: inner_r,
+                top: hdr_top,
+                bottom: hdr_bot,
+            };
+            let pinned = state.config.pinned_accounts.contains(&provider.key());
+            let focused = state.focused_action.and_then(UiAction::card_account) == Some(akey);
+            if pinned || focused || hv > 0.01 {
+                let brush = if pinned {
+                    &b.accent_text
+                } else {
+                    b.set_scratch(with_alpha(
+                        pal.text_secondary,
+                        if focused { 0.85 } else { hv * 0.75 },
+                    ))
+                };
+                self.draw_text(
+                    rt,
+                    if pinned { "★" } else { "☆" },
+                    &self.fmt_pill,
+                    star_rect,
+                    brush,
+                );
+            }
+            hit_zones.push(HitZone {
+                rect: star_rect,
+                action: UiAction::ToggleFavorite(akey),
+            });
+
+            let badge_right = star_rect.left - 4.0;
+            // Leave room for the title and the copy button even as hover animates.
+            let badge_budget = badge_right - name_left - 70.0;
+            let mut left_limit = if let Some((btext, bg_b, fg_b)) = right_pill.filter(|_| badge_budget >= 48.0) {
                 let bw = (self.measure_text_width(&btext, &self.fmt_pill) + 16.0)
-                    .clamp(48.0, 152.0);
+                    .clamp(48.0, badge_budget.min(152.0));
                 let br = D2D_RECT_F {
-                    left: inner_r - bw,
+                    left: badge_right - bw,
                     top: hdr_top + 2.0,
-                    right: inner_r,
+                    right: badge_right,
                     bottom: hdr_bot - 2.0,
                 };
                 rt.FillRoundedRectangle(
@@ -2044,9 +2106,9 @@ impl D2dRenderer {
                     bg_b,
                 );
                 self.draw_text(rt, &btext, &self.fmt_pill, br, fg_b);
-                inner_r - bw - 6.0
+                badge_right - bw - 6.0
             } else {
-                inner_r
+                badge_right
             };
 
             // Quick single-provider Copy button with smooth fade + slide-in on card hover
@@ -2098,7 +2160,6 @@ impl D2dRenderer {
             }
 
             // Provider name
-            let name_left = inner_l + 26.0;
             let max_name_w = (left_limit - name_left).max(40.0);
             let name_w = self
                 .measure_text_width(&provider.name, &self.fmt_card_title)
@@ -2560,6 +2621,23 @@ impl D2dRenderer {
                                 rt.PopAxisAlignedClip();
                             }
                         }
+                        if let Some(pace) = bar.pace_position(now, state.config.percent_display) {
+                            let x = (inner_l + full_w * pace).floor() + 0.5;
+                            let tick = b.set_scratch(with_alpha(pal.text_primary, 0.78));
+                            rt.DrawLine(
+                                D2D_POINT_2F {
+                                    x,
+                                    y: bar_top - 1.5,
+                                },
+                                D2D_POINT_2F {
+                                    x,
+                                    y: bar_bot + 1.5,
+                                },
+                                tick,
+                                1.0,
+                                None,
+                            );
+                        }
                     }
 
                     row_y += row_step;
@@ -2716,6 +2794,11 @@ impl D2dRenderer {
                     swatch: false,
                 },
                 UiAction::TogglePercentDisplay,
+            ),
+            (
+                "Provider Icons",
+                PrefControl::Toggle(state.config.show_provider_icons),
+                UiAction::ToggleProviderIcons,
             ),
             (
                 "Total Tokens Summary",
@@ -4127,6 +4210,7 @@ mod tests {
             let config = AppConfig {
                 theme,
                 show_disconnected: true,
+                pinned_accounts: [ProviderId::Codex.as_str().to_owned()].into(),
                 ..AppConfig::default()
             };
             for (usage, state_name) in [(&empty, "empty"), (&report, "provider-states")] {
@@ -4154,6 +4238,63 @@ mod tests {
                     .render(surface.mem_dc, width, height, 96.0, &state)
                     .unwrap();
                 assert!(!outcome.animating && !outcome.ambient);
+                if state_name == "provider-states" {
+                    let key = AccountKey::from_key(ProviderId::Codex.as_str());
+                    let zone = |action| {
+                        outcome
+                            .hit_zones
+                            .iter()
+                            .find(|z| z.action == action)
+                            .unwrap()
+                            .rect
+                    };
+                    let favorite = zone(UiAction::ToggleFavorite(key));
+                    let title = zone(UiAction::OpenUsagePage(key));
+                    let chevron = zone(UiAction::ToggleCollapseCard(key));
+                    assert!(chevron.right < title.left && title.right < favorite.left);
+                    for compact_mode in [false, true] {
+                        let mut title_starts = Vec::new();
+                        for show_provider_icons in [false, true] {
+                            let cfg = AppConfig {
+                                compact_mode,
+                                show_provider_icons,
+                                ..config.clone()
+                            };
+                            let frame = renderer
+                                .render(
+                                    surface.mem_dc,
+                                    width,
+                                    height,
+                                    96.0,
+                                    &UiState {
+                                        config: &cfg,
+                                        hover_point: Some((title.left, title.top)),
+                                        ..state
+                                    },
+                                )
+                                .unwrap();
+                            let rect = |action| {
+                                frame
+                                    .hit_zones
+                                    .iter()
+                                    .find(|z| z.action == action)
+                                    .unwrap()
+                                    .rect
+                            };
+                            let name = rect(UiAction::OpenUsagePage(key));
+                            let copy = rect(UiAction::CopyProvider(key));
+                            assert!(
+                                name.right <= copy.left
+                                    && copy.right <= rect(UiAction::ToggleFavorite(key)).left
+                            );
+                            title_starts.push(name.left);
+                        }
+                        assert!(title_starts[0] < title_starts[1]);
+                    }
+                    renderer
+                        .render(surface.mem_dc, width, height, 96.0, &state)
+                        .unwrap();
+                }
                 // Ensure no duplicate UiAction in hit_zones (prevents keyboard Tab focus traps).
                 let unique: std::collections::HashSet<_> =
                     outcome.hit_zones.iter().map(|z| z.action).collect();

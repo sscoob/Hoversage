@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
+### Added
+
+- **Provider Brand Glyphs in Card Headers:**
+  - Wired all 25 custom zero-alloc Direct2D vector brand icons into provider card headers in both Standard and Compact modes (Dark and Light themes) with zero text/badge/chevron overlap.
+  - Added `show_provider_icons` (default `true`) in `config.rs` and an animated `Provider Icons` toggle switch under **Settings -> Display & Sync**.
+- **Favorite / Pinned Provider Accounts:**
+  - Added `pinned_accounts` persistence in `config.rs` (`toggle_pinned_account`) and pinned-first grouping in `sort_providers` so favorite accounts always float to the top while preserving the selected `SortOrder` within each group.
+  - Added a subtle star button in provider card headers (always visible in accent color when pinned; revealed on hover/focus when unpinned), toast feedback, and `F` keyboard shortcut on the focused card (documented in the `?` Shortcuts sheet).
+- **Quota Time-Pace Marker on Windowed Usage Bars:**
+  - Added `QuotaBar::pace_position()` in `types.rs` to infer linear expected burn pace for `5h`/`5-Hour`/`Session`, `7d`/`Weekly`, and `30d`/`Monthly` quota windows (reversing cleanly in `% Left` Remaining mode and ignoring invalid/expired timestamps).
+  - Rendered a crisp vertical pace tick mark on windowed Direct2D usage bars so you can see at a glance whether usage is ahead of or behind the reset clock.
+- **CLI `--csv` Export & `--watch [SECS]` Live Terminal Mode:**
+  - Added RFC-4180 CSV export (`--csv`, `format_csv_report`) with columns `provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens`.
+  - Added `--watch [SECS]` / `-w` (default `30s`, clamped `5..=3600s`) to refresh and re-render `--summary` (default), `--tokens`, or `--csv` live in the terminal with ANSI screen clearing and timestamps.
+  - Expanded unit test suite from `151` to `156` tests.
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

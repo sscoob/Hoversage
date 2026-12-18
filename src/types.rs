@@ -70,6 +70,51 @@ pub struct UsageBar {
 }
 
 impl UsageBar {
+    pub fn pace_position(
+        &self,
+        now: DateTime<Utc>,
+        mode: crate::config::PercentDisplay,
+    ) -> Option<f32> {
+        let remaining = self.resets_at?.signed_duration_since(now);
+        if remaining <= chrono::Duration::zero() || !self.used_percent.is_finite() {
+            return None;
+        }
+        let hours = self
+            .label
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .find_map(|word| {
+                if ["5h", "5-hour", "session"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+                {
+                    Some(5)
+                } else if ["7d", "weekly"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+                {
+                    Some(7 * 24)
+                } else if ["30d", "monthly"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+                {
+                    Some(30 * 24)
+                } else {
+                    None
+                }
+            })?;
+        let duration = chrono::Duration::hours(hours);
+        if remaining > duration {
+            return None;
+        }
+        let fraction_left =
+            remaining.num_milliseconds() as f64 / duration.num_milliseconds() as f64;
+        let position = match mode {
+            crate::config::PercentDisplay::Used => 1.0 - fraction_left,
+            crate::config::PercentDisplay::Remaining => fraction_left,
+        };
+        Some(position.clamp(0.02, 0.98) as f32)
+    }
+
     pub fn remaining_percent(&self) -> f64 {
         if self.used_percent.is_nan() {
             100.0
@@ -303,6 +348,55 @@ pub fn format_tokens(count: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pace_tracks_window_direction_bounds_and_invalid_inputs() {
+        use crate::config::PercentDisplay::{Remaining, Used};
+        let now = Utc::now();
+        let mut bar = UsageBar {
+            label: String::new(),
+            used_percent: 55.0,
+            resets_at: None,
+            detail: None,
+        };
+        for (label, hours) in [
+            ("5h Tokens", 5),
+            ("5-Hour", 5),
+            ("Session", 5),
+            ("7d Opus", 168),
+            ("Gemini · Weekly", 168),
+            ("30d", 720),
+            ("Monthly", 720),
+        ] {
+            bar.label = label.into();
+            bar.resets_at = Some(now + chrono::Duration::minutes(hours * 45));
+            assert_eq!(bar.pace_position(now, Used), Some(0.25));
+            assert_eq!(bar.pace_position(now, Remaining), Some(0.75));
+        }
+        bar.resets_at = Some(now + chrono::Duration::seconds(1));
+        assert_eq!(bar.pace_position(now, Used), Some(0.98));
+        assert_eq!(bar.pace_position(now, Remaining), Some(0.02));
+        for label in ["Daily", "25h", "biweekly"] {
+            bar.label = label.into();
+            assert_eq!(bar.pace_position(now, Used), None);
+        }
+        bar.label = "5h".into();
+        for reset in [
+            None,
+            Some(now),
+            Some(now - chrono::Duration::seconds(1)),
+            Some(DateTime::<Utc>::MAX_UTC),
+        ] {
+            bar.resets_at = reset;
+            assert_eq!(bar.pace_position(now, Used), None);
+        }
+        bar.resets_at = Some(now + chrono::Duration::hours(5));
+        assert_eq!(bar.pace_position(now, Used), Some(0.02));
+        for pct in [f64::NAN, f64::INFINITY] {
+            bar.used_percent = pct;
+            assert_eq!(bar.pace_position(now, Used), None);
+        }
+    }
+
     use super::*;
 
     #[test]
