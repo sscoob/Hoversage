@@ -59,6 +59,8 @@ pub enum ProviderStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageBar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<i64>,
     /// Human-readable metric name, e.g. "5h Session", "7d Weekly", "Claude Pool".
     pub label: String,
     /// Percentage used in [0.0, 100.0].
@@ -72,6 +74,7 @@ pub struct UsageBar {
 impl UsageBar {
     pub fn pace_position(
         &self,
+        provider: ProviderId,
         now: DateTime<Utc>,
         mode: crate::config::PercentDisplay,
     ) -> Option<f32> {
@@ -79,30 +82,28 @@ impl UsageBar {
         if remaining <= chrono::Duration::zero() || !self.used_percent.is_finite() {
             return None;
         }
-        let hours = self
-            .label
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .find_map(|word| {
-                if ["5h", "5-hour", "session"]
-                    .iter()
-                    .any(|w| word.eq_ignore_ascii_case(w))
-                {
-                    Some(5)
-                } else if ["7d", "weekly"]
-                    .iter()
-                    .any(|w| word.eq_ignore_ascii_case(w))
-                {
-                    Some(7 * 24)
-                } else if ["30d", "monthly"]
-                    .iter()
-                    .any(|w| word.eq_ignore_ascii_case(w))
-                {
-                    Some(30 * 24)
-                } else {
-                    None
+        let duration = if let Some(seconds) = self.window_seconds {
+            chrono::Duration::try_seconds(seconds)?
+        } else {
+            // Older snapshots lack explicit window metadata. Only trust known quota labels.
+            let label = self.label.split(" #").next()?.trim();
+            let label = label.rsplit(" · ").next()?.to_ascii_lowercase();
+            let hours = match (provider, label.as_str()) {
+                (ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity | ProviderId::Zai,
+                    "5h" | "5h tokens" | "5h session" | "5-hour" | "session") => 5,
+                (ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity | ProviderId::Zai,
+                    "7d" | "7-day" | "weekly" | "weekly tokens" | "7d weekly" | "7d opus" | "7d sonnet") => 168,
+                (ProviderId::Claude, "opus" | "sonnet") => 168,
+                (ProviderId::Codex, "30d" | "30d window") => 720,
+                (ProviderId::Synthetic, "subscription") => 5,
+                (ProviderId::Copilot, "premium" | "chat" | "completions") => {
+                    let end = self.resets_at?;
+                    (end - end.checked_sub_months(chrono::Months::new(1))?).num_hours()
                 }
-            })?;
-        let duration = chrono::Duration::hours(hours);
+                _ => return None,
+            };
+            chrono::Duration::hours(hours)
+        };
         if remaining > duration {
             return None;
         }
@@ -353,31 +354,36 @@ mod tests {
         use crate::config::PercentDisplay::{Remaining, Used};
         let now = Utc::now();
         let mut bar = UsageBar {
+            window_seconds: None,
             label: String::new(),
             used_percent: 55.0,
             resets_at: None,
             detail: None,
         };
-        for (label, hours) in [
-            ("5h Tokens", 5),
-            ("5-Hour", 5),
-            ("Session", 5),
-            ("7d Opus", 168),
-            ("Gemini · Weekly", 168),
-            ("30d", 720),
-            ("Monthly", 720),
+        use ProviderId::*;
+        for (provider, label, hours) in [
+            (Zai, "5h Tokens", 5),
+            (Claude, "5-Hour", 5),
+            (Codex, "Session", 5),
+            (Claude, "7d Opus", 168),
+            (Antigravity, "Gemini · Weekly", 168),
+            (Codex, "30d", 720),
+            (Claude, "7-Day", 168),
+            (Claude, "Sonnet", 168),
+            (Synthetic, "Subscription", 5),
         ] {
             bar.label = label.into();
             bar.resets_at = Some(now + chrono::Duration::minutes(hours * 45));
-            assert_eq!(bar.pace_position(now, Used), Some(0.25));
-            assert_eq!(bar.pace_position(now, Remaining), Some(0.75));
+            assert_eq!(bar.pace_position(provider, now, Used), Some(0.25));
+            assert_eq!(bar.pace_position(provider, now, Remaining), Some(0.75));
         }
+        bar.label = "5h".into();
         bar.resets_at = Some(now + chrono::Duration::seconds(1));
-        assert_eq!(bar.pace_position(now, Used), Some(0.98));
-        assert_eq!(bar.pace_position(now, Remaining), Some(0.02));
-        for label in ["Daily", "25h", "biweekly"] {
+        assert_eq!(bar.pace_position(Codex, now, Used), Some(0.98));
+        assert_eq!(bar.pace_position(Codex, now, Remaining), Some(0.02));
+        for label in ["Daily", "25h", "biweekly", "Weekly Credits", "Extra Usage", "Monthly", "Credits"] {
             bar.label = label.into();
-            assert_eq!(bar.pace_position(now, Used), None);
+            assert_eq!(bar.pace_position(Codex, now, Used), None);
         }
         bar.label = "5h".into();
         for reset in [
@@ -387,17 +393,33 @@ mod tests {
             Some(DateTime::<Utc>::MAX_UTC),
         ] {
             bar.resets_at = reset;
-            assert_eq!(bar.pace_position(now, Used), None);
+            assert_eq!(bar.pace_position(Codex, now, Used), None);
         }
         bar.resets_at = Some(now + chrono::Duration::hours(5));
-        assert_eq!(bar.pace_position(now, Used), Some(0.02));
+        assert_eq!(bar.pace_position(Codex, now, Used), Some(0.02));
         for pct in [f64::NAN, f64::INFINITY] {
             bar.used_percent = pct;
-            assert_eq!(bar.pace_position(now, Used), None);
+            assert_eq!(bar.pace_position(Codex, now, Used), None);
         }
     }
 
     use super::*;
+
+    #[test]
+    fn pace_uses_reported_intervals_and_calendar_months_and_ignores_credit_expiries() {
+        use crate::config::PercentDisplay::Used;
+        let end = "2028-03-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut bar = UsageBar {
+            label: "Premium".into(), used_percent: 12.0,
+            resets_at: Some(end), detail: None, window_seconds: None,
+        };
+        let middle = end - chrono::Duration::hours(29 * 12);
+        assert_eq!(bar.pace_position(ProviderId::Copilot, middle, Used), Some(0.5));
+        bar.label = "Weekly".into();
+        assert_eq!(bar.pace_position(ProviderId::Kiro, end - chrono::Duration::hours(2), Used), None);
+        bar.window_seconds = Some(90);
+        assert_eq!(bar.pace_position(ProviderId::MiniMax, end - chrono::Duration::seconds(45), Used), Some(0.5));
+    }
 
     #[test]
     fn percent_never_rounds_to_full_or_empty() {
@@ -469,6 +491,7 @@ mod tests {
         assert_eq!(format_percent(f64::INFINITY), "100");
 
         let bar = |used_percent| UsageBar {
+            window_seconds: None,
             label: "x".into(),
             used_percent,
             resets_at: None,

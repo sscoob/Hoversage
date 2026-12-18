@@ -120,6 +120,7 @@ fn clamp_percent(used: f64) -> f64 {
 
 fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
     UsageBar {
+        window_seconds: None,
         label: label.into(),
         used_percent: clamp_percent(used),
         resets_at,
@@ -772,6 +773,7 @@ mod tests {
         let mut s = snapshot(ProviderId::Kiro);
         s.status = ProviderStatus::Connected;
         s.bars.push(UsageBar {
+            window_seconds: None,
             label: "Credits".into(),
             used_percent: 250.0,
             resets_at: None,

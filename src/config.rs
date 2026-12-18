@@ -408,6 +408,7 @@ impl AppConfig {
             .filter(|h| h.is_finite())
             .map(|h| h.clamp(240.0, 720.0));
         self.hidden_accounts.retain(|k| !k.trim().is_empty());
+        self.pinned_accounts.retain(|k| !k.trim().is_empty());
         self.collapsed_providers.retain(|k| !k.trim().is_empty());
         self.hidden_profile_aliases.retain(|k, aliases| {
             aliases.retain(|a| !a.trim().is_empty());
@@ -619,6 +620,7 @@ mod tests {
             "window_opacity": 12,
             "custom_height_dip": 9999.0,
             "hidden_accounts": ["", "  ", "claude:work"],
+            "pinned_accounts": ["", "  ", "claude:work"],
             "hidden_profile_aliases": {"claude": ["", "claude:copy"], "": ["bad"], "codex": []}
         }"#;
         let cfg = AppConfig::from_json_str(raw);
@@ -628,6 +630,7 @@ mod tests {
         assert_eq!(cfg.window_opacity, 75);
         assert_eq!(cfg.custom_height_dip, Some(720.0));
         assert_eq!(cfg.hidden_accounts, HashSet::from(["claude:work".into()]));
+        assert_eq!(cfg.pinned_accounts, cfg.hidden_accounts);
         assert_eq!(cfg.hidden_profile_aliases["claude"], ["claude:copy"]);
         // Empty alias list is preserved because t3::account_targets uses contains_key.
         assert!(cfg.hidden_profile_aliases.contains_key("codex"));

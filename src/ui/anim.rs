@@ -276,6 +276,11 @@ impl AnimState {
             ));
             &mut list.last_mut().unwrap().1
         };
+        if (target - e.from).abs() <= 1e-4 && (target - e.to).abs() <= 1e-4 {
+            e.from = target;
+            e.to = target;
+            return target;
+        }
         let progress = |e: &BarAnim| now.saturating_duration_since(e.start).as_secs_f32() / BAR_ANIM_SECS;
         if (e.to - target).abs() > 1e-4 {
             let p = progress(e);
@@ -289,7 +294,9 @@ impl AnimState {
         }
         let p = progress(e);
         let v = if p >= 1.0 {
-            e.to
+            e.to = target;
+            e.from = target;
+            target
         } else {
             e.from + (e.to - e.from) * ease_out_quint(p)
         };
@@ -318,9 +325,12 @@ mod tests {
         a.begin(t0 + std::time::Duration::from_secs(1));
         assert_eq!(a.bar(key, "5h Session", 0.6, false), 0.6);
         assert!(!a.busy);
+        assert_eq!(a.bar(key, "5h Session", 0.60005, false), 0.60005);
+        assert_eq!(a.bar(key, "small", 0.00005, false), 0.00005);
+        assert!(!a.busy);
         // Retarget starts from the current value, not from zero
         a.begin(t0 + std::time::Duration::from_millis(1100));
-        assert_eq!(a.bar(key, "5h Session", 0.2, false), 0.6);
+        assert_eq!(a.bar(key, "5h Session", 0.2, false), 0.60005);
     }
 
     #[test]

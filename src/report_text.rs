@@ -379,6 +379,7 @@ pub fn format_csv_report(report: &UsageReport) -> String {
             &p.name,
             p.account_label
                 .as_deref()
+                .filter(|label| !label.trim().is_empty())
                 .or(p.account_id.as_deref())
                 .unwrap_or(""),
             status_tag(p.status),
@@ -687,6 +688,7 @@ mod tests {
             bars: bars
                 .iter()
                 .map(|(l, u)| UsageBar {
+                    window_seconds: None,
                     label: (*l).into(),
                     used_percent: *u,
                     resets_at: None,
@@ -722,9 +724,11 @@ mod tests {
             month_tokens: 200,
             ..Default::default()
         });
-        let offline = snap(ProviderId::Kiro, ProviderStatus::NotDetected, &[]);
+        let mut offline = snap(ProviderId::Kiro, ProviderStatus::NotDetected, &[]);
+        offline.account_label = Some("  ".into());
+        offline.account_id = Some("work".into());
         assert_eq!(format_csv_report(&report(vec![p, offline])), format!(
-            "{header}openrouter,OpenRouter,\"Lab, \"\"A\"\"\r\nB\",ok,8.25,1970-01-01T00:00:00+00:00,$8.42 credits,0,50,200\r\nkiro,Kiro,,offline,,,,,,\r\n"
+            "{header}openrouter,OpenRouter,\"Lab, \"\"A\"\"\r\nB\",ok,8.25,1970-01-01T00:00:00+00:00,$8.42 credits,0,50,200\r\nkiro,Kiro,work,offline,,,,,,\r\n"
         ));
     }
 

@@ -756,6 +756,14 @@ impl D2dRenderer {
         h + 12.0
     }
 
+    pub fn account_offset(report: &UsageReport, config: &AppConfig, query: &str, key: AccountKey) -> f32 {
+        let gap = if config.compact_mode { COMPACT_CARD_GAP } else { CARD_GAP };
+        Self::visible_providers(report, config, query).into_iter()
+            .take_while(|p| p.account_key() != key)
+            .map(|p| card_height(p, config) + gap)
+            .sum()
+    }
+
     pub fn desired_height_dip(
         report: &UsageReport,
         config: &AppConfig,
@@ -2063,6 +2071,12 @@ impl D2dRenderer {
             };
             let pinned = state.config.pinned_accounts.contains(&provider.key());
             let focused = state.focused_action.and_then(UiAction::card_account) == Some(akey);
+            if is_hovered(body_hover, star_rect) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: star_rect, radiusX: 5.0, radiusY: 5.0 },
+                    b.set_scratch(pal.btn_hover),
+                );
+            }
             if pinned || focused || hv > 0.01 {
                 let brush = if pinned {
                     &b.accent_text
@@ -2118,7 +2132,7 @@ impl D2dRenderer {
             );
             let copy_focused = state.focused_action == Some(UiAction::CopyProvider(akey));
             let copy_alpha = if copy_focused { 1.0 } else { hv };
-            if copyable && copy_alpha > 0.02 {
+            if copyable {
                 let slide_dx = (1.0 - copy_alpha) * 4.0;
                 let copy_r = D2D_RECT_F {
                     left: left_limit - 20.0,
@@ -2150,12 +2164,10 @@ impl D2dRenderer {
                     (copy_r.top + copy_r.bottom) * 0.5,
                     icon_b,
                 );
-                if card_hovered || copy_focused {
-                    hit_zones.push(HitZone {
+                hit_zones.push(HitZone {
                         rect: copy_r,
                         action: UiAction::CopyProvider(akey),
-                    });
-                }
+                });
                 left_limit -= 24.0;
             }
 
@@ -2621,9 +2633,10 @@ impl D2dRenderer {
                                 rt.PopAxisAlignedClip();
                             }
                         }
-                        if let Some(pace) = bar.pace_position(now, state.config.percent_display) {
+                        if let Some(pace) = bar.pace_position(provider.id, now, state.config.percent_display) {
                             let x = (inner_l + full_w * pace).floor() + 0.5;
-                            let tick = b.set_scratch(with_alpha(pal.text_primary, 0.78));
+                            let on_fill = fill_frac > 0.005 && full_w * pace <= (full_w * fill_frac).max(bar_h);
+                            let tick = if on_fill { &b.card } else { &b.text_pri };
                             rt.DrawLine(
                                 D2D_POINT_2F {
                                     x,
@@ -3997,6 +4010,7 @@ mod tests {
             plan: Some("AI Pro".into()),
             badge: None,
             bars: vec![crate::types::UsageBar {
+                window_seconds: None,
                 label: "Gemini · 5h".into(),
                 used_percent: pct,
                 resets_at: None,
@@ -4009,7 +4023,7 @@ mod tests {
         let report = UsageReport {
             providers: vec![
                 mk("antigravity", "Antigravity Personal", 15.0),
-                mk("antigravity_work", "Antigravity Work", 5.0),
+                mk("antigravity_work", "Antigravity ALEXIS", 5.0),
             ],
             updated_at: now,
         };
@@ -4054,6 +4068,22 @@ mod tests {
                     (outcome.content_height - settings_body_height_dip(&report)).abs()
                         < 0.01
                 );
+            } else {
+                let key = report.providers[1].account_key();
+                for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                    for compact_mode in [false, true] {
+                        for show_provider_icons in [false, true] {
+                            let cfg = AppConfig { theme, compact_mode, show_provider_icons, ..config.clone() };
+                            let frame = renderer.render(surface.mem_dc, 416, 600, 96.0, &UiState {
+                                config: &cfg, focused_action: Some(UiAction::CopyProvider(key)), ..state
+                            }).unwrap();
+                            let rect = |action| frame.hit_zones.iter().find(|z| z.action == action).unwrap().rect;
+                            assert!(rect(UiAction::ToggleCollapseCard(key)).right < rect(UiAction::CopyProvider(key)).left);
+                            assert!(rect(UiAction::CopyProvider(key)).right < rect(UiAction::ToggleFavorite(key)).left);
+                            capture_frame(&surface, &format!("accounts-{theme:?}-{compact_mode}-{show_provider_icons}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -4095,9 +4125,17 @@ mod tests {
         );
         let last = UiAction::ToggleProviderVisibility(*ProviderId::all().last().unwrap());
         assert!(outcome.hit_zones.iter().all(|z| z.action != last));
+        let mut seen = std::collections::HashSet::new();
+        for scroll_y in [0.0, 250.0, 500.0] {
+            let frame = renderer.render(surface.mem_dc, 416, 600, 96., &UiState { scroll_y, ..state }).unwrap();
+            seen.extend(frame.hit_zones.into_iter().map(|zone| zone.action));
+            capture_frame(&surface, &format!("settings-{scroll_y}"));
+        }
+        assert!(seen.contains(&UiAction::ToggleProviderIcons) && seen.contains(&UiAction::ToggleGlobalHotkey));
         let bottom = UiState { scroll_y: f32::MAX, ..state };
         let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
         let zone = outcome.hit_zones.iter().find(|z| z.action == last).unwrap();
+        capture_frame(&surface, "settings-bottom-144dpi");
         assert!(zone.rect.top >= HEADER_H && zone.rect.bottom <= 400. - FOOTER_H);
         assert!(zone.rect.bottom > zone.rect.top);
     }
@@ -4115,6 +4153,7 @@ mod tests {
             plan: None,
             badge: None,
             bars: vec![crate::types::UsageBar {
+                window_seconds: None,
                 label: "5h".into(),
                 used_percent: pct,
                 resets_at: Some(now + chrono::Duration::minutes(reset_mins)),
@@ -4149,6 +4188,14 @@ mod tests {
             .collect();
         assert_eq!(ids, [ProviderId::Kiro, ProviderId::Codex, ProviderId::Claude]);
 
+        let account = &report.providers[0];
+        let before = D2dRenderer::account_offset(&report, &cfg, "", account.account_key());
+        assert!(before > 0.0);
+        cfg.toggle_pinned_account(&account.key());
+        assert_eq!(D2dRenderer::account_offset(&report, &cfg, "", account.account_key()), 0.0);
+        cfg.toggle_pinned_account(&account.key());
+        assert_eq!(D2dRenderer::account_offset(&report, &cfg, "", account.account_key()), before);
+
         let filtered: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "cla")
             .into_iter()
             .map(|p| p.id)
@@ -4158,7 +4205,6 @@ mod tests {
 
     #[test]
     fn native_dashboard_renders_empty_and_provider_states_in_both_themes() {
-        let capture_dir = std::env::var_os("HOVERSAGE_AUDIT_CAPTURE_DIR");
         let mut renderer = D2dRenderer::new().unwrap();
         let (width, height) = (416, 460);
         let surface = unsafe { OffscreenSurface::new(HDC::default(), width, height) }.unwrap();
@@ -4249,6 +4295,7 @@ mod tests {
                             .rect
                     };
                     let favorite = zone(UiAction::ToggleFavorite(key));
+                    let idle_copy = zone(UiAction::CopyProvider(key));
                     let title = zone(UiAction::OpenUsagePage(key));
                     let chevron = zone(UiAction::ToggleCollapseCard(key));
                     assert!(chevron.right < title.left && title.right < favorite.left);
@@ -4283,6 +4330,13 @@ mod tests {
                             };
                             let name = rect(UiAction::OpenUsagePage(key));
                             let copy = rect(UiAction::CopyProvider(key));
+                            assert_eq!(idle_copy.left, copy.left);
+                            let star = rect(UiAction::ToggleFavorite(key));
+                            for x in [star.left, (star.left + star.right) / 2.0, star.right] {
+                                let y = (star.top + star.bottom) / 2.0;
+                                let hits: Vec<_> = frame.hit_zones.iter().filter(|z| is_hovered(Some((x, y)), z.rect)).map(|z| z.action).collect();
+                                assert_eq!(hits, [UiAction::ToggleFavorite(key)]);
+                            }
                             assert!(
                                 name.right <= copy.left
                                     && copy.right <= rect(UiAction::ToggleFavorite(key)).left
@@ -4306,29 +4360,33 @@ mod tests {
                         ))),
                     state_name == "provider-states"
                 );
-                if let Some(dir) = &capture_dir {
-                    let length = width * height * 4;
-                    let pixels =
-                        unsafe { std::slice::from_raw_parts(surface.bits, length as usize) };
-                    let mut bmp = Vec::with_capacity((54 + length) as usize);
-                    bmp.extend(b"BM");
-                    for value in [54 + length, 0, 54, 40, width, (-(height as i32)) as u32] {
-                        bmp.extend(value.to_le_bytes());
-                    }
-                    bmp.extend(1_u16.to_le_bytes());
-                    bmp.extend(32_u16.to_le_bytes());
-                    for value in [0, length, 0, 0, 0, 0] {
-                        bmp.extend(value.to_le_bytes());
-                    }
-                    bmp.extend(pixels);
-                    std::fs::write(
-                        std::path::Path::new(dir).join(format!("{label}-{state_name}.bmp")),
-                        bmp,
-                    )
-                    .unwrap();
-                }
+                capture_frame(&surface, &format!("{label}-{state_name}"));
             }
         }
+    }
+
+    fn capture_frame(surface: &OffscreenSurface, name: &str) {
+        let Some(dir) = std::env::var_os("HOVERSAGE_AUDIT_CAPTURE_DIR") else { return };
+        let (width, height) = surface.size;
+        let length = width * height * 4;
+        let pixels =
+            unsafe { std::slice::from_raw_parts(surface.bits, length as usize) };
+        let mut bmp = Vec::with_capacity((54 + length) as usize);
+        bmp.extend(b"BM");
+        for value in [54 + length, 0, 54, 40, width, (-(height as i32)) as u32] {
+            bmp.extend(value.to_le_bytes());
+        }
+        bmp.extend(1_u16.to_le_bytes());
+        bmp.extend(32_u16.to_le_bytes());
+        for value in [0, length, 0, 0, 0, 0] {
+            bmp.extend(value.to_le_bytes());
+        }
+        bmp.extend(pixels);
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{name}.bmp")),
+            bmp,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4347,6 +4405,7 @@ mod tests {
                 plan: Some("Pro".into()),
                 badge: None,
                 bars: vec![crate::types::UsageBar {
+                    window_seconds: None,
                     label: "5h Session".into(),
                     used_percent: 40.0,
                     resets_at: None,
@@ -4481,6 +4540,7 @@ mod tests {
             plan: None,
             badge: None,
             bars: vec![crate::types::UsageBar {
+                window_seconds: None,
                 label: "5h".into(),
                 used_percent: pct,
                 resets_at: None,
@@ -4524,6 +4584,7 @@ mod tests {
                 plan: None,
                 badge: None,
                 bars: vec![crate::types::UsageBar {
+                    window_seconds: None,
                     label: "5h".into(),
                     used_percent: f64::NAN,
                     resets_at: None,
@@ -4693,6 +4754,7 @@ mod tests {
                 plan: Some("Pro".into()),
                 badge: None,
                 bars: vec![crate::types::UsageBar {
+                    window_seconds: None,
                     label: "5h Session".into(),
                     used_percent: pct,
                     resets_at: reset_mins.map(|m| now + chrono::Duration::minutes(m)),

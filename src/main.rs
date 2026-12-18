@@ -12,6 +12,7 @@ mod ui;
 mod win_util;
 
 use chrono::Utc;
+use std::io::{self, IsTerminal, Write};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -53,21 +54,24 @@ impl CliArgs {
                 parsed.provider = Some(val.to_string());
                 continue;
             }
-            if let Some(value) = arg.strip_prefix("--watch=") {
-                let seconds = value
-                    .parse::<u64>()
-                    .map_err(|_| "Invalid --watch interval.")?;
-                parsed.watch = Some(seconds.clamp(5, 3600));
+            if let Some(value) = arg
+                .strip_prefix("--watch=")
+                .or_else(|| arg.strip_prefix("-w="))
+            {
+                parsed.watch = Some(watch_interval(value)?);
                 continue;
             }
             match arg {
                 "--csv" => parsed.csv = true,
                 "--watch" | "-w" => {
-                    let seconds = iter
-                        .next_if(|next| next.as_ref().parse::<u64>().is_ok())
-                        .and_then(|next| next.as_ref().parse::<u64>().ok())
-                        .unwrap_or(30);
-                    parsed.watch = Some(seconds.clamp(5, 3600));
+                    let value = iter.next_if(|next| {
+                        !next.as_ref().starts_with('-')
+                            || next
+                                .as_ref()
+                                .strip_prefix('-')
+                                .is_some_and(|n| n.parse::<u64>().is_ok())
+                    });
+                    parsed.watch = Some(value.map_or(Ok(30), |v| watch_interval(v.as_ref()))?);
                 }
                 "--help" | "-h" => parsed.help = true,
                 "--version" | "-V" => parsed.version = true,
@@ -80,7 +84,7 @@ impl CliArgs {
                         return Err(format!("Missing value for {arg} <query>."));
                     };
                     let val = next.as_ref();
-                    if val.trim().is_empty() {
+                    if val.trim().is_empty() || val.starts_with('-') {
                         return Err(format!("Missing value for {arg} <query>."));
                     }
                     parsed.provider = Some(val.to_string());
@@ -103,6 +107,11 @@ impl CliArgs {
                 }
             }
         }
+        if (parsed.csv && parsed.json)
+            || ((parsed.csv || parsed.json) && (parsed.summary || parsed.tokens))
+        {
+            return Err("Choose one output format: --csv, --json, or --summary/--tokens.".into());
+        }
         Ok(parsed)
     }
 
@@ -116,9 +125,30 @@ impl CliArgs {
     }
 }
 
+fn watch_interval(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(5, 3600))
+        .ok_or_else(|| {
+            format!("Invalid --watch interval '{value}': expected a positive number of seconds.")
+        })
+}
+
 fn attach_parent_console() {
+    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        let redirected = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .any(|kind| {
+                GetStdHandle(kind)
+                    .is_ok_and(|h| matches!(GetFileType(h), FILE_TYPE_PIPE | FILE_TYPE_DISK))
+            });
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }
 
@@ -172,29 +202,55 @@ fn fetch_cli_report(provider_filter: Option<&str>) -> types::UsageReport {
     }
 }
 
-fn print_cli_report(cli: &CliArgs, report: &types::UsageReport) {
+fn write_cli_report(
+    mut out: impl Write,
+    cli: &CliArgs,
+    report: &types::UsageReport,
+    first: bool,
+    terminal: bool,
+) -> io::Result<()> {
     if cli.csv {
-        print!("{}", report_text::format_csv_report(report));
+        let csv = report_text::format_csv_report(report);
+        let rows = if first || terminal {
+            &csv
+        } else {
+            csv.split_once("\r\n").unwrap().1
+        };
+        write!(out, "{rows}")?;
     } else if cli.json {
-        match serde_json::to_string_pretty(report) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("Failed to serialize usage report: {e}");
-                std::process::exit(1);
-            }
+        if cli.watch.is_some() && !terminal {
+            serde_json::to_writer(&mut out, report)?;
+        } else {
+            serde_json::to_writer_pretty(&mut out, report)?;
         }
+        writeln!(out)?;
     } else {
+        if let Some(seconds) = cli.watch {
+            let updated = report
+                .updated_at
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S");
+            writeln!(
+                out,
+                "Hoversage watch · every {seconds}s · updated {updated} · Ctrl+C to stop"
+            )?;
+        }
         let show_summary = cli.summary || !cli.tokens;
         if show_summary {
-            println!("{}", report_text::format_cli_summary(report, Utc::now()));
+            writeln!(
+                out,
+                "{}",
+                report_text::format_cli_summary(report, Utc::now())
+            )?;
         }
         if cli.tokens {
             if show_summary {
-                println!();
+                writeln!(out)?;
             }
-            println!("{}", report_text::format_cli_tokens(report));
+            writeln!(out, "{}", report_text::format_cli_tokens(report))?;
         }
     }
+    out.flush()
 }
 
 fn clear_watch_screen() {
@@ -206,14 +262,20 @@ fn clear_watch_screen() {
     // Classic Windows consoles need VT processing while consuming the escape sequence.
     unsafe {
         let mut previous = CONSOLE_MODE::default();
-        let changed = GetStdHandle(STD_OUTPUT_HANDLE).ok().filter(|&handle| {
-            GetConsoleMode(handle, &mut previous).is_ok()
-                && !previous.contains(ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-                && SetConsoleMode(handle, previous | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok()
-        });
+        let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE) else {
+            return;
+        };
+        if GetConsoleMode(handle, &mut previous).is_err() {
+            return;
+        }
+        let changed = !previous.contains(ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        if changed && SetConsoleMode(handle, previous | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_err()
+        {
+            return;
+        }
         print!("\x1b[2J\x1b[H");
         let _ = std::io::stdout().flush();
-        if let Some(handle) = changed {
+        if changed {
             let _ = SetConsoleMode(handle, previous);
         }
     }
@@ -279,19 +341,20 @@ fn main() {
     if cli.wants_cli_report() {
         attach_parent_console();
         let mut first = true;
+        let terminal = io::stdout().is_terminal();
         loop {
             let report = fetch_cli_report(cli.provider.as_deref());
-            if let Some(seconds) = cli.watch {
-                if !first {
-                    clear_watch_screen();
-                }
-                let updated = report
-                    .updated_at
-                    .with_timezone(&chrono::Local)
-                    .format("%H:%M:%S");
-                println!("Hoversage watch · every {seconds}s · updated {updated} · Ctrl+C to stop");
+            if cli.watch.is_some() && !first && terminal {
+                clear_watch_screen();
             }
-            print_cli_report(&cli, &report);
+            if let Err(err) = write_cli_report(io::stdout().lock(), &cli, &report, first, terminal)
+            {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return;
+                }
+                eprintln!("Could not write usage report: {err}");
+                std::process::exit(1);
+            }
             let Some(seconds) = cli.watch else { return };
             first = false;
             std::thread::sleep(std::time::Duration::from_secs(seconds));
@@ -345,7 +408,7 @@ mod tests {
             (vec!["--watch"], 30),
             (vec!["--watch=30"], 30),
             (vec!["-w", "42"], 42),
-            (vec!["--watch", "0"], 5),
+            (vec!["--watch", "1"], 5),
             (vec!["--watch=99999"], 3600),
         ] {
             let parsed = CliArgs::parse(args).unwrap();
@@ -357,6 +420,44 @@ mod tests {
         assert_eq!(flags.provider.as_deref(), Some("work"));
         assert!(CliArgs::parse(["--watch=oops"]).is_err());
         assert!(CliArgs::parse(["--watch", "oops"]).is_err());
+        for args in [
+            vec!["--watch=0"],
+            vec!["-w", "0"],
+            vec!["--watch", "-1"],
+            vec!["-w=abc"],
+        ] {
+            assert!(CliArgs::parse(args)
+                .unwrap_err()
+                .contains("Invalid --watch interval"));
+        }
+        for format in ["--json", "--summary", "--tokens", "--csv"] {
+            let cli = CliArgs::parse(["-w", format, "-p", "work"]).unwrap();
+            let report = types::UsageReport::empty();
+            let mut bytes = Vec::new();
+            for first in [true, false] {
+                write_cli_report(&mut bytes, &cli, &report, first, false).unwrap();
+            }
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(!text.contains('\x1b'));
+            match format {
+                "--csv" => assert_eq!(text, report_text::format_csv_report(&report)),
+                "--json" => {
+                    assert_eq!(text.lines().count(), 2);
+                    assert!(text
+                        .lines()
+                        .all(|line| serde_json::from_str::<types::UsageReport>(line).is_ok()));
+                }
+                _ => assert!(!text.is_empty()),
+            }
+        }
+        for args in [
+            ["--csv", "--json"],
+            ["--csv", "-s"],
+            ["-j", "-t"],
+            ["--provider", "--watch"],
+        ] {
+            assert!(CliArgs::parse(args).is_err());
+        }
     }
 
     #[test]

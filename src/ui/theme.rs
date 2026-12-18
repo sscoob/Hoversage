@@ -242,6 +242,10 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             for accent in accents {
                 let pal = Palette::for_mode(mode, accent);
+                for fill in [pal.accent, pal.warn, pal.danger] {
+                    assert!(contrast(pal.card, fill, pal.card) >= 3.0);
+                }
+                assert!(contrast(pal.text_primary, pal.track, pal.card) >= 3.0);
                 for (text, fill, base) in [
                     (pal.text_muted, pal.bg, pal.bg),
                     (pal.text_muted, pal.card, pal.bg),

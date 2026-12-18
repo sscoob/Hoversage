@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-18
+
+### Fixed
+
+- **Taskbar & Window Class Icon (`tray.rs`):** Switched window class registration from `WNDCLASSW` (which left `hIcon` null) to `WNDCLASSEXW` loading Hoversage's embedded Resource `#1` into both `hIcon` and `hIconSm` at native system metrics (`SM_CXICON` / `SM_CXSMICON`), fixing the generic Windows default white-window icon on the Windows 11 taskbar.
+- **Release CLI Pipe Capture & `--watch` Edge Cases (`main.rs`, `tests/cli_capture.rs`):** Preserved redirected stdout/stderr pipes and files in release builds (`windows_subsystem = "windows"`) without `AttachConsole` clobbering them, added strict `--watch` interval validation (`--watch=abc`, `--watch=0`) with non-zero exit codes, and added an end-to-end integration test (`tests/cli_capture.rs`).
+- **Quota Pace Accuracy & Contrast (`types.rs`, `providers/balance.rs`, `providers/codex.rs`, `renderer.rs`, `theme.rs`):** Added exact `window_seconds` metadata on `UsageBar` (populated from MiniMax `start_time`/`end_time` and Codex window intervals), calendar-month pace math, excluded non-time credit expiries from false pace ticks, and verified `>= 3.0` pace-tick contrast across filled/unfilled bars in Dark & Light themes across all 6 accents.
+- **Pinning Focus Anchor & Animation Settle (`tray.rs`, `ui/anim.rs`, `ui/renderer.rs`):** Pressing `F` to pin/unpin a focused card now keeps scroll and keyboard focus anchored cleanly to that account as it moves; fixed sub-`1e-4` bar animation jitter in `AnimState::bar` so tiny settled deltas snap without re-arming timers; tightened card header spacing and Settings height checks.
+- **Test Coverage:** Expanded test suite to `157` unit tests + `1` CLI pipe-capture integration test (`158` total).
+
 ## [0.17.0] - 2026-12-18
 
 ### Added

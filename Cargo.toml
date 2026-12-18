@@ -1,6 +1,6 @@
 [package]
 name = "hoversage"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 description = "Native Windows desktop and tray monitor for AI quotas, API balances, and local coding activity across 25 providers."
 license = "MIT"
@@ -24,6 +24,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",

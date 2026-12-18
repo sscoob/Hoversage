@@ -431,6 +431,8 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                     label_str = format!("{base_label} #{}", s.bars.len() + 1);
                 }
                 let mut b = bar(&label_str, pct, epoch(&item["end_time"]));
+                b.window_seconds = b.resets_at.zip(epoch(&item["start_time"]))
+                    .map(|(end, start)| (end - start).num_seconds());
                 b.detail = Some(format!("{remaining:.0}/{total:.0} left"));
                 s.bars.push(b);
             }
@@ -699,6 +701,7 @@ mod tests {
                 "model_remains": [
                     {
                         "model_name": "MiniMax-M2",
+                        "start_time": 1777801631597i64,
                         "current_interval_total_count": 1500,
                         "current_interval_usage_count": 1200,
                         "end_time": 1777819631597i64
@@ -716,6 +719,8 @@ mod tests {
         assert_eq!(mm.status, ProviderStatus::RateLimited);
         assert_eq!(mm.bars.len(), 2);
         assert_eq!(mm.bars[0].label, "MiniMax-M2");
+        assert_eq!(mm.bars[0].window_seconds, Some(18000));
+        assert_eq!(mm.bars[1].window_seconds, None);
         assert!((mm.bars[0].used_percent - 20.0).abs() < 1e-6);
         assert_eq!(mm.bars[0].detail.as_deref(), Some("1200/1500 left"));
         assert!(mm.bars[0].resets_at.is_some());

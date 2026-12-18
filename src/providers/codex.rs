@@ -347,7 +347,8 @@ fn parse(
             Some(604800) => "7d Weekly".into(),
             Some(n) if n > 0 && n % 86400 == 0 => format!("{}d Window", n / 86400),
             Some(n) if n > 0 && n % 3600 == 0 => format!("{}h Window", n / 3600),
-            Some(n) if n >= 60 => format!("{}m Window", n / 60),
+            Some(n) if n > 0 && n % 60 == 0 => format!("{}m Window", n / 60),
+            Some(n) => format!("{n}s Window"),
             _ => default.into(),
         };
         let (primary_key, alt_key) = if stale {
@@ -366,7 +367,9 @@ fn parse(
                         Utc::now().checked_add_signed(chrono::Duration::seconds(n.round() as i64))
                     })
             });
-        bars.push(bar(&label, p, ts));
+        let mut quota = bar(&label, p, ts);
+        quota.window_seconds = seconds.and_then(|n| i64::try_from(n).ok());
+        bars.push(quota);
     }
     let reached = limits["limit_reached"] == true || limits["allowed"] == false;
     if bars.is_empty() && !reached {
@@ -475,6 +478,7 @@ mod tests {
         parse(&limits, true, None, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Stale);
         assert_eq!(s.bars[0].label, "1h Window");
+        assert_eq!(s.bars[0].window_seconds, Some(3600));
         assert_eq!(s.bars[0].used_percent, 8.);
     }
 
