@@ -73,12 +73,11 @@ pub struct UsageBar {
 }
 
 impl UsageBar {
-    pub fn pace_position(
+    fn window_timing(
         &self,
         provider: ProviderId,
         now: DateTime<Utc>,
-        mode: crate::config::PercentDisplay,
-    ) -> Option<f32> {
+    ) -> Option<(chrono::Duration, chrono::Duration)> {
         let remaining = self.resets_at?.signed_duration_since(now);
         if remaining <= chrono::Duration::zero() || !self.used_percent.is_finite() {
             return None;
@@ -105,9 +104,38 @@ impl UsageBar {
             };
             chrono::Duration::hours(hours)
         };
-        if remaining > duration {
+        (remaining <= duration).then_some((duration, remaining))
+    }
+
+    pub fn projected_exhaustion_secs(
+        &self,
+        provider: ProviderId,
+        now: DateTime<Utc>,
+    ) -> Option<i64> {
+        let (duration, remaining) = self.window_timing(provider, now)?;
+        let elapsed = duration - remaining;
+        let used = self.used_percent;
+        if used <= 0.0 || used >= 100.0 || elapsed.num_seconds() < 300 {
             return None;
         }
+        let rate = used / elapsed.as_seconds_f64();
+        let eta = ((100.0 - used) / rate).round() as i64;
+        (eta > 0 && eta < remaining.num_seconds()).then_some(eta)
+    }
+
+    pub fn pace_label(&self, provider: ProviderId, now: DateTime<Utc>) -> Option<String> {
+        let secs = self.projected_exhaustion_secs(provider, now)?;
+        let minutes = ((secs + 30) / 60).max(1);
+        Some(format!("~{}h {}m at pace", minutes / 60, minutes % 60))
+    }
+
+    pub fn pace_position(
+        &self,
+        provider: ProviderId,
+        now: DateTime<Utc>,
+        mode: crate::config::PercentDisplay,
+    ) -> Option<f32> {
+        let (duration, remaining) = self.window_timing(provider, now)?;
         let fraction_left =
             remaining.num_milliseconds() as f64 / duration.num_milliseconds() as f64;
         let position = match mode {
@@ -176,7 +204,7 @@ pub struct ProviderSnapshot {
     pub badge: Option<String>,
     /// Ordered quota/usage bars for this provider.
     pub bars: Vec<UsageBar>,
-    /// Local calendar week, oldest first. Kept out of JSON reports and last_good.
+    /// Last 30 local days, oldest first. Kept out of JSON reports and last_good.
     #[serde(skip)]
     pub daily_tokens: Vec<(String, u64)>,
     /// Optional local token telemetry summary.
@@ -356,6 +384,48 @@ pub fn format_tokens(count: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exhaustion_requires_a_real_window_and_strictly_beats_reset() {
+        use chrono::Duration;
+        use ProviderId::*;
+        let now = Utc::now();
+        let mut bar = UsageBar {
+            window_seconds: None,
+            label: "5h".into(),
+            used_percent: 50.0,
+            resets_at: Some(now + Duration::hours(4)),
+            detail: None,
+        };
+        assert_eq!(bar.projected_exhaustion_secs(Codex, now), Some(3600));
+        for pct in [0., -1., 10., 20., 100., 101., f64::NAN, f64::INFINITY] {
+            bar.used_percent = pct;
+            assert_eq!(bar.projected_exhaustion_secs(Codex, now), None);
+        }
+        bar.used_percent = 50.;
+        for left in [None, Some(-1), Some(0), Some(17_701), Some(18_001)] {
+            bar.resets_at = left.map(|s| now + Duration::seconds(s));
+            assert_eq!(bar.projected_exhaustion_secs(Codex, now), None);
+        }
+        bar.resets_at = Some(now + Duration::seconds(17_700));
+        assert_eq!(bar.projected_exhaustion_secs(Codex, now), Some(300));
+        bar.label = "Credits".into();
+        assert_eq!(bar.projected_exhaustion_secs(OpenRouter, now), None);
+        bar.label = "Custom".into();
+        bar.window_seconds = Some(18_300);
+        assert_eq!(bar.projected_exhaustion_secs(MiniMax, now), Some(600));
+        bar.window_seconds = None;
+        bar.label = "Weekly".into();
+        bar.resets_at = Some(now + Duration::days(6));
+        assert_eq!(bar.projected_exhaustion_secs(Claude, now), Some(86_400));
+        bar.label = "Premium".into();
+        let end = "2028-03-01T00:00:00Z".parse().unwrap();
+        bar.resets_at = Some(end);
+        assert_eq!(
+            bar.projected_exhaustion_secs(Copilot, end - Duration::days(28)),
+            Some(86_400)
+        );
+    }
+
     #[test]
     fn pace_tracks_window_direction_bounds_and_invalid_inputs() {
         use crate::config::PercentDisplay::{Remaining, Used};

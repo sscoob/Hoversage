@@ -27,9 +27,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
-    ScreenToClient, HDC, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    ClientToScreen, ScreenToClient, HDC, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -60,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON,
     SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
+    HMENU, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -104,6 +105,7 @@ enum Place {
 }
 
 const MENU_HOT: usize = 1017;
+const MENU_HISTORY: usize = 1018;
 const MENU_OPEN: usize = 1001;
 const MENU_REFRESH: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
@@ -257,6 +259,7 @@ struct AppState {
     suppress_next_filter_char: bool,
     filter_query: String,
     hit_zones: Vec<HitZone>,
+    card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     tracking_mouse: bool,
     syncing_style: bool,
     sizing_start_h_dip: Option<f32>,
@@ -1113,6 +1116,7 @@ impl AppState {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
+            let _owner = PopupMenu(menu);
             let check = |on: bool| {
                 if on {
                     MF_STRING | MF_CHECKED
@@ -1138,6 +1142,7 @@ impl AppState {
             );
             let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh Now"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_COPY, w!("Copy Usage Summary"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_HISTORY, w!("Token History (30d)"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXPORT, w!("Export CSV Snapshot"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1199,7 +1204,6 @@ impl AppState {
                 None,
             );
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
         }
     }
 
@@ -1251,6 +1255,8 @@ impl AppState {
     }
 
     fn set_view(&mut self, view: ViewMode) {
+        self.hit_zones.clear();
+        self.card_bounds.clear();
         self.filter_active = false;
         self.suppress_next_filter_char = false;
         self.focused_action = None;
@@ -1271,6 +1277,11 @@ impl AppState {
 
     fn handle_action(&mut self, action: UiAction) {
         match action {
+            UiAction::OpenHistory => self.set_view(ViewMode::History),
+            UiAction::ExportHistory => match report_text::save_history_csv(&self.report) {
+                Ok(name) => self.show_toast(format!("Saved {name}"), false),
+                Err(err) => self.show_toast(format!("CSV export failed: {err}"), true),
+            },
             UiAction::Refresh => {
                 self.trigger_refresh(true);
             }
@@ -1517,6 +1528,7 @@ impl AppState {
                     let key = snap.key();
                     let pid = snap.id;
                     let was_not_detected = snap.status == ProviderStatus::NotDetected;
+                    let name = snap.name.clone();
                     let mut unhid = false;
                     if self.config.hidden_providers.contains(&pid) {
                         // Unhiding a specific account when the whole provider was hidden:
@@ -1538,6 +1550,9 @@ impl AppState {
                     self.config.save();
                     if unhid && was_not_detected {
                         self.trigger_refresh(false);
+                    }
+                    if !unhid && self.view == ViewMode::Dashboard {
+                        self.show_toast(format!("Hidden {name} — re-enable in Settings"), false);
                     }
                     self.add_or_update_tray(false);
                     self.position_and_resize(Place::Keep, false);
@@ -1628,6 +1643,7 @@ impl AppState {
 
             if let Ok(outcome) = render_res {
                 self.hit_zones = outcome.hit_zones;
+                self.card_bounds = outcome.card_bounds;
                 self.content_height = outcome.content_height;
                 self.viewport_height = outcome.viewport_height;
                 let max_scroll = (self.content_height - self.viewport_height).max(0.0);
@@ -1645,6 +1661,7 @@ impl AppState {
                 self.set_anim_interval(ms);
             } else {
                 self.hit_zones.clear();
+                self.card_bounds.clear();
                 self.set_anim_interval(0);
             }
         }
@@ -1846,6 +1863,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             suppress_next_filter_char: false,
             filter_query: String::new(),
             hit_zones: Vec::new(),
+            card_bounds: Vec::new(),
             tracking_mouse: false,
             syncing_style: false,
             sizing_start_h_dip: None,
@@ -1925,6 +1943,95 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
         Ok(())
     }
+}
+
+fn card_at(
+    view: ViewMode,
+    bounds: &[(D2D_RECT_F, AccountKey)],
+    (x, y): (f32, f32),
+) -> Option<AccountKey> {
+    if view != ViewMode::Dashboard {
+        return None;
+    }
+    bounds.iter().rev().find_map(|(r, key)| {
+        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(*key)
+    })
+}
+
+type CardMenu = [(&'static str, Option<UiAction>); 6];
+
+fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
+    let key = p.account_key();
+    let pin = if config.pinned_accounts.contains(&p.key()) {
+        "Unpin from Top"
+    } else {
+        "Pin to Top"
+    };
+    let collapse = if config.is_snapshot_collapsed(p) {
+        "Expand Card"
+    } else {
+        "Collapse Card"
+    };
+    [
+        (pin, Some(UiAction::ToggleFavorite(key))),
+        ("Copy Summary", Some(UiAction::CopyProvider(key))),
+        (
+            "Open Usage Dashboard",
+            p.id.usage_url().map(|_| UiAction::OpenUsagePage(key)),
+        ),
+        (collapse, Some(UiAction::ToggleCollapseCard(key))),
+        ("Hide Account", Some(UiAction::ToggleAccountVisibility(key))),
+        ("Refresh Now", Some(UiAction::Refresh)),
+    ]
+}
+
+fn card_command(items: &CardMenu, command: usize) -> Option<UiAction> {
+    items.get(command.checked_sub(1)?)?.1
+}
+
+struct PopupMenu(HMENU);
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyMenu(self.0); }
+    }
+}
+
+unsafe fn build_card_menu(items: &CardMenu) -> windows::core::Result<PopupMenu> {
+    let menu = PopupMenu(CreatePopupMenu()?);
+    for (i, &(label, action)) in items.iter().enumerate() {
+        if i == 4 {
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        let flags = if action.is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        AppendMenuW(menu.0, flags, i + 1, &windows::core::HSTRING::from(label))?;
+    }
+    Ok(menu)
+}
+
+unsafe fn track_card_menu(hwnd: HWND, lparam: LPARAM, items: &CardMenu) -> Option<UiAction> {
+    let mut pt = POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
+    };
+    if !ClientToScreen(hwnd, &mut pt).as_bool() {
+        return None;
+    }
+    let menu = build_card_menu(items).ok()?;
+    let command = TrackPopupMenu(
+        menu.0,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    card_command(items, command.0 as usize)
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -2114,6 +2221,10 @@ unsafe extern "system" fn wnd_proc(
                     state.show_popup(false);
                     state.snap_window(SnapPreset::Center, "Snapped to center");
                 }
+                MENU_HISTORY => {
+                    state.show_popup(false);
+                    state.handle_action(UiAction::OpenHistory);
+                }
                 MENU_SETTINGS => {
                     state.show_popup(false);
                     if state.view != ViewMode::Settings {
@@ -2258,7 +2369,7 @@ unsafe extern "system" fn wnd_proc(
             }
 
             match vk {
-                k if k == VK_ESCAPE.0 && !state.filter_query.is_empty() => {
+                k if k == VK_ESCAPE.0 && state.view == ViewMode::Dashboard && !state.filter_query.is_empty() => {
                     state.handle_action(UiAction::ClearFilter);
                 }
                 k if k == VK_ESCAPE.0 && state.view != ViewMode::Dashboard => {
@@ -2313,7 +2424,7 @@ unsafe extern "system" fn wnd_proc(
                     state.handle_action(UiAction::CycleSortOrder);
                 }
                 k if k == u16::from(b'T') && !ctrl && first => {
-                    state.handle_action(UiAction::ToggleTheme);
+                    state.handle_action(if shift { UiAction::ToggleTheme } else { UiAction::OpenHistory });
                 }
                 k if k == u16::from(b'S') && !ctrl && first => {
                     state.handle_action(UiAction::ToggleSettings);
@@ -2418,6 +2529,31 @@ unsafe extern "system" fn wnd_proc(
                 state.cursors.arrow
             });
             LRESULT(1)
+        }
+        WM_RBUTTONUP => {
+            let Some(key) = card_at(state.view, &state.card_bounds, dip_point(hwnd, lparam)) else {
+                return LRESULT(0);
+            };
+            let Some(p) = state.report.providers.iter()
+                .find(|p| p.account_key() == key && !state.config.is_snapshot_hidden(p))
+            else {
+                return LRESULT(0);
+            };
+            let items = card_menu(p, &state.config);
+            // The modal loop can refresh, reorder cards or destroy the window. Do not
+            // retain any AppState references across it or dispatch by row index.
+            if let Some(action) = track_card_menu(hwnd, lparam, &items) {
+                let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+                if current == ptr {
+                    let state = &mut *current;
+                    if state.view == ViewMode::Dashboard && state.report.providers.iter().any(|p| {
+                        p.account_key() == key && !state.config.is_snapshot_hidden(p)
+                    }) {
+                        state.handle_action(action);
+                    }
+                }
+            }
+            LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             state.focused_action = None;
@@ -2715,6 +2851,96 @@ mod tests {
             local_tokens: None,
             note: None,
             fetched_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn card_hits_are_scoped_to_visible_dashboard_rectangles() {
+        let a = AccountKey::from_key("claude:home");
+        let b = AccountKey::from_key("claude:work");
+        let r = D2D_RECT_F {
+            left: 16.,
+            top: 53.,
+            right: 400.,
+            bottom: 115.,
+        };
+        let bounds = [
+            (r, a),
+            (
+                D2D_RECT_F {
+                    top: 125.,
+                    bottom: 200.,
+                    ..r
+                },
+                b,
+            ),
+        ];
+        let hit = |pt| card_at(ViewMode::Dashboard, &bounds, pt);
+        assert_eq!(hit((16., 53.)), Some(a));
+        assert_eq!(hit((250., 187.)), Some(b));
+        for pt in [
+            (0., 80.),
+            (40., 52.),
+            (230., 120.),
+            (405., 190.),
+            (25., 200.),
+        ] {
+            assert_eq!(hit(pt), None);
+        }
+        for view in [ViewMode::Settings, ViewMode::History, ViewMode::Shortcuts] {
+            assert_eq!(card_at(view, &bounds, (90., 90.)), None);
+        }
+    }
+
+    #[test]
+    fn native_card_menu_commands_keep_account_and_ignore_disabled_or_cancelled_items() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, GetMenuState, IsMenu, MF_BYCOMMAND, MF_BYPOSITION,
+        };
+        let mut cfg = AppConfig::default();
+        let mut account = snap_with_reset(ProviderId::Claude, None);
+        account.account_id = Some("work".into());
+        let key = account.account_key();
+        let items = card_menu(&account, &cfg);
+        assert_eq!(items[0].0, "Pin to Top");
+        assert_eq!(items[3].0, "Collapse Card");
+        assert_eq!(card_command(&items, 0), None);
+        assert_eq!(card_command(&items, 7), None);
+        for (i, action) in [
+            UiAction::ToggleFavorite(key),
+            UiAction::CopyProvider(key),
+            UiAction::OpenUsagePage(key),
+            UiAction::ToggleCollapseCard(key),
+            UiAction::ToggleAccountVisibility(key),
+            UiAction::Refresh,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(card_command(&items, i + 1), Some(action));
+        }
+        cfg.toggle_pinned_account(&account.key());
+        cfg.collapsed_providers.insert(account.key());
+        let items = card_menu(&account, &cfg);
+        assert_eq!(items[0].0, "Unpin from Top");
+        assert_eq!(items[3].0, "Expand Card");
+        account.account_id = Some("home".into());
+        assert_ne!(
+            card_command(&card_menu(&account, &cfg), 1),
+            card_command(&items, 1)
+        );
+        account.id = ProviderId::Kiro;
+        let items = card_menu(&account, &cfg);
+        assert_eq!(card_command(&items, 3), None);
+        unsafe {
+            let menu = build_card_menu(&items).unwrap();
+            let handle = menu.0;
+            assert_eq!(GetMenuItemCount(handle), 7);
+            assert_ne!(GetMenuState(handle, 3, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+            assert_ne!(GetMenuState(handle, 4, MF_BYPOSITION) & MF_SEPARATOR.0, 0);
+            assert_eq!(GetMenuItemID(handle, 5), 5);
+            drop(menu);
+            assert!(!IsMenu(handle).as_bool());
         }
     }
 

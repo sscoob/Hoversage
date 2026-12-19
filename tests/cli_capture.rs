@@ -1,6 +1,24 @@
 use std::process::Command;
 
 #[test]
+fn invalid_history_days_exit_before_fetching() {
+    for args in [
+        vec!["--history", "--days"],
+        vec!["--history", "--days", "1.5"],
+        vec!["--history", "--days=-2"],
+        vec!["--days=30"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_hoversage"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr).unwrap().contains("--days"));
+    }
+}
+
+#[test]
 fn captures_version_and_watch_errors_on_independent_pipes() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_hoversage"))

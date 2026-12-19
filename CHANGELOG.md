@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-20
+
+### Added
+
+- **Burn-Rate & Time-to-Limit (TTL) Prediction (`types.rs`, `renderer.rs`, `report_text.rs`):**
+  - Added `UsageBar::projected_exhaustion_secs()` calculating linear burn-rate ETA on windowed bars (`5h`/`7d`/`30d`) with `>= 5m` elapsed that are projected to hit `100%` before reset (ignoring sustainable pace, non-time credit bars, and invalid inputs).
+  - Appends `· ~Xh Ym at pace` to Direct2D usage bar hover tooltips and `(~Xh Ym at pace)` in CLI `--summary` output.
+- **Interactive 30-Day Token History Sheet (`ViewMode::History`) & CLI `--days <N>` (`renderer.rs`, `tray.rs`, `history.rs`, `main.rs`, `report_text.rs`, `providers/mod.rs`):**
+  - Added `ViewMode::History` accessible via `T` (Theme cycling moved to `Shift+T`), clicking the 7-day sparkline strip in the Total Tokens card, or tray menu -> **Token History (30d)**.
+  - Displays a 30-day GPU Direct2D bar chart with hover readouts (`Dec 14 · 312.4M` / `Today · ...`), 30d Total / Daily Avg / Peak Day stats, Top 6 Contributors breakdown bars, and a footer **Export 30d CSV** button (`hoversage-history-YYYYMMDD-HHMMSS.csv`).
+  - Added `--days <N>` / `--days=<N>` (default `7`, clamped `1..=30`) for `hoversage --history`.
+- **Native Win32 Right-Click Context Menu on Provider Cards (`tray.rs`, `renderer.rs`):**
+  - Right-clicking any provider card in the dashboard opens a native Win32 popup menu with **Pin/Unpin to Top**, **Copy Summary**, **Open Usage Dashboard**, **Collapse/Expand Card**, **Hide Account**, and **Refresh Now** (with RAII `DestroyMenu` cleanup).
+- **Test Coverage:** Expanded test suite to `190` tests (`+9` new tests across `types.rs`, `history.rs`, `main.rs`, `report_text.rs`, `tray.rs`, `renderer.rs`, and `tests/cli_capture.rs`).
+
 ## [0.20.0] - 2026-12-19
 
 ### Added

@@ -57,6 +57,8 @@ const CARD_GAP: f32 = 10.0;
 const COMPACT_CARD_GAP: f32 = 7.0;
 const FILTER_BAR_H: f32 = 36.0;
 const TREND_ROW_H: f32 = 24.0;
+const HISTORY_CHART_H: f32 = 228.0;
+const CONTRIBUTOR_H: f32 = 42.0;
 const TOTAL_TOKENS_CARD_H: f32 = 54.0;
 const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
 const SHARE_BAR_GAP_DIP: f32 = 1.5;
@@ -85,6 +87,7 @@ fn sanitize_non_neg(v: f32, fallback: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Dashboard,
+    History,
     Settings,
     Shortcuts,
 }
@@ -100,6 +103,8 @@ pub enum UiAction {
     ToggleSettings,
     CloseSubView,
     ToggleShortcuts,
+    OpenHistory,
+    ExportHistory,
     MinimizeWindow,
     ClosePopup,
     TogglePercentDisplay,
@@ -181,6 +186,7 @@ pub struct UiState<'a> {
 
 pub struct RenderOutcome {
     pub hit_zones: Vec<HitZone>,
+    pub card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     pub content_height: f32,
     pub viewport_height: f32,
     /// A transition is running: repaint at full frame rate.
@@ -411,7 +417,8 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("M", "Toggle Compact mode"),
     ("F", "Favorite or unfavorite the focused account"),
     ("O", "Cycle card sort order"),
-    ("T", "Switch Dark / Light theme"),
+    ("T", "Open token history (30 days)"),
+    ("Shift + T", "Switch Dark / Light theme"),
     ("P", "Switch % Used / % Remaining"),
     ("K", "Switch token window (Today / 7d / 30d)"),
     ("[  /  ]", "Adjust window opacity"),
@@ -804,6 +811,7 @@ impl D2dRenderer {
             return custom.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP);
         }
         let body_h = match view {
+            ViewMode::History => history_body_height(report, config),
             ViewMode::Settings => settings_body_height_dip(report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => {
@@ -953,6 +961,7 @@ impl D2dRenderer {
         };
         let show_filter = state.hot_only || state.filter_active || !state.filter_query.is_empty();
         let expected_height = match state.view {
+            ViewMode::History => history_body_height(state.report, state.config),
             ViewMode::Settings => settings_body_height_dip(state.report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => Self::dashboard_height_dip(
@@ -991,6 +1000,7 @@ impl D2dRenderer {
         };
 
         let mut hit_zones: Vec<HitZone> = Vec::with_capacity(32);
+        let mut card_bounds = Vec::new();
         let content_height: f32;
         let reveal_busy: bool;
 
@@ -1042,6 +1052,7 @@ impl D2dRenderer {
                     rt.PushAxisAlignedClip(&body_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     let (ch, busy) = match state.view {
+                        ViewMode::History => self.draw_history(rt, brushes, &pal, w, state, body_hover),
                         ViewMode::Dashboard => self.draw_dashboard(
                             rt,
                             brushes,
@@ -1053,6 +1064,7 @@ impl D2dRenderer {
                             show_filter,
                             body_hover,
                             &mut hit_zones,
+                            &mut card_bounds,
                         ),
                         ViewMode::Settings => {
                             self.draw_settings(rt, brushes, &pal, w, state, body_hover, &mut hit_zones)
@@ -1230,6 +1242,7 @@ impl D2dRenderer {
         let caret_blink = !state.reduced_motion && state.filter_active;
         Ok(RenderOutcome {
             hit_zones,
+            card_bounds,
             content_height,
             viewport_height,
             animating,
@@ -1238,14 +1251,12 @@ impl D2dRenderer {
         })
     }
 
-    unsafe fn draw_header(
+    unsafe fn draw_brand(
         &self,
         rt: &ID2D1RenderTarget,
         b: &BrushSet,
         pal: &Palette,
-        w: f32,
         state: &UiState<'_>,
-        hit_zones: &mut Vec<HitZone>,
     ) {
         let cy = HEADER_H * 0.5;
         let logo_cx = PAD_X + 9.0;
@@ -1391,6 +1402,52 @@ impl D2dRenderer {
                 &b.text_sec
             },
         );
+    }
+
+    unsafe fn draw_header(
+        &self,
+        rt: &ID2D1RenderTarget,
+        b: &BrushSet,
+        pal: &Palette,
+        w: f32,
+        state: &UiState<'_>,
+        hit_zones: &mut Vec<HitZone>,
+    ) {
+        let cy = HEADER_H * 0.5;
+        if state.view == ViewMode::History {
+            let rect = D2D_RECT_F {
+                left: PAD_X,
+                right: PAD_X + 54.0,
+                top: cy - 12.0,
+                bottom: cy + 12.0,
+            };
+            let action = UiAction::CloseSubView;
+            let (hover, press) = self.animate_press_hover(action, rect, state.hover_point, state);
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b.set_scratch(mix(pal.pill_bg, pal.btn_hover, hover.max(press))),
+            );
+            self.draw_text(rt, "‹  Back", &self.fmt_pill, rect, &b.text_pri);
+            hit_zones.push(HitZone { rect, action });
+            self.draw_text(
+                rt,
+                "Token History",
+                &self.fmt_brand,
+                D2D_RECT_F {
+                    left: rect.right + 12.0,
+                    right: w - 168.0,
+                    top: 0.0,
+                    bottom: HEADER_H,
+                },
+                &b.text_pri,
+            );
+        } else {
+            self.draw_brand(rt, b, pal, state);
+        }
 
         // Desktop app header controls: Pin (Always on Top), Refresh, Settings, Minimize, Close to Tray
         let btn_size = 26.0;
@@ -1491,6 +1548,7 @@ impl D2dRenderer {
         show_filter: bool,
         body_hover: Option<(f32, f32)>,
         hit_zones: &mut Vec<HitZone>,
+        card_bounds: &mut Vec<(D2D_RECT_F, AccountKey)>,
     ) -> (f32, bool) {
         let start_y = HEADER_H - state.scroll_y;
         let mut y = start_y + 10.0;
@@ -1981,6 +2039,10 @@ impl D2dRenderer {
                 }
 
                 if let Some(bars) = bars {
+                    hit_zones.push(HitZone {
+                        rect: D2D_RECT_F { top: card_rect.bottom - TREND_ROW_H, ..card_rect },
+                        action: UiAction::OpenHistory,
+                    });
                     let bottom = card_rect.bottom - 7.0;
                     let start = card_rect.left + 13.0;
                     let rects = trend_rects(start, bottom, bars);
@@ -2005,7 +2067,7 @@ impl D2dRenderer {
                             b.set_scratch(mix(idle, pal.accent, fade)),
                         );
                     }
-                    let label = hovered.map(|i| trend_label(&state.report.daily_tokens[i], i == 6));
+                    let label = hovered.map(|i| trend_label(&week(&state.report.daily_tokens)[i], i == 6));
                     self.draw_text(
                         rt,
                         label.as_deref().unwrap_or("7d trend"),
@@ -2054,6 +2116,15 @@ impl D2dRenderer {
                 continue;
             }
 
+            // Keep the whole card out of left-click and keyboard navigation.
+            let clipped = D2D_RECT_F {
+                top: top.max(HEADER_H + 1.0),
+                bottom: card_rect.bottom.min(h - FOOTER_H - 1.0),
+                ..card_rect
+            };
+            if clipped.bottom > clipped.top {
+                card_bounds.push((clipped, akey));
+            }
             let card_hovered = is_hovered(body_hover, card_rect);
             let hv = self.anim.borrow_mut().hover(
                 HoverKey::Card(akey),
@@ -2447,7 +2518,9 @@ impl D2dRenderer {
                             tint,
                         );
                     }
-                    let urgent_reset_when = if bar.used_percent.is_finite() && bar.used_percent >= 80.0
+                    let eta = row_hover.then(|| bar.pace_label(provider.id, now)).flatten();
+                    // Use the full metadata line for the projection instead of squeezing it into a chip.
+                    let urgent_reset_when = if eta.is_none() && bar.used_percent.is_finite() && bar.used_percent >= 80.0
                     {
                         bar.resets_at.and_then(|resets| {
                             let secs = (resets - now).num_seconds();
@@ -2537,7 +2610,9 @@ impl D2dRenderer {
                         label_r
                     } else {
                         let meta_str = if let Some(resets) = bar.resets_at {
-                            let when = if row_hover && resets > now {
+                            let when = if let Some(eta) = &eta {
+                                format!("resets {} · {eta}", format_reset_at(resets, now))
+                            } else if row_hover && resets > now {
                                 format!("resets {}", format_reset_at(resets, now))
                             } else {
                                 format_reset_countdown(resets, now)
@@ -2549,10 +2624,9 @@ impl D2dRenderer {
                             pct_str
                         };
 
-                        let meta_w = self
-                            .measure_text_width(&meta_str, &self.fmt_mono_right)
-                            .ceil();
-                        let val_left = (inner_r - meta_w - 4.0).max(inner_l + 96.0);
+                        let fmt = if eta.is_some() { &self.fmt_small } else { &self.fmt_mono_right };
+                        let meta_w = self.measure_text_width(&meta_str, fmt).ceil();
+                        let val_left = (inner_r - meta_w - 4.0).max(inner_l + 56.0);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
                         let label_brush = if row_hv > 0.01 {
                             b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
@@ -2574,7 +2648,7 @@ impl D2dRenderer {
                         self.draw_text(
                             rt,
                             &meta_str,
-                            &self.fmt_mono_right,
+                            fmt,
                             D2D_RECT_F {
                                 left: val_left,
                                 top: row_y,
@@ -2837,7 +2911,7 @@ impl D2dRenderer {
                                 );
                             }
                             if let Some(i) = hovered {
-                                foot_text = trend_label(&provider.daily_tokens[i], i == 6);
+                                foot_text = trend_label(&week(&provider.daily_tokens)[i], i == 6);
                             }
                         }
                     }
@@ -3358,6 +3432,194 @@ impl D2dRenderer {
         y + 22.0 + box_h
     }
 
+    unsafe fn draw_history(
+        &self,
+        rt: &ID2D1RenderTarget,
+        b: &BrushSet,
+        pal: &Palette,
+        w: f32,
+        state: &UiState<'_>,
+        hover: Option<(f32, f32)>,
+    ) -> (f32, bool) {
+        let days = crate::history::recent(state.report, 30);
+        let total = token_sum(&days);
+        let peak = days.iter().max_by_key(|day| day.1);
+        let max = peak.map_or(0, |day| day.1);
+        let start = HEADER_H - state.scroll_y;
+        let shown = reveal(state.intro_t, 0, state.reduced_motion);
+        let top = start + CARD_GAP;
+        let left = PAD_X + 12.0;
+        let right = w - left;
+        let rect = |left, top, right, bottom| D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let card = |y, height| {
+            draw_card_shell(
+                rt,
+                b,
+                pal,
+                rect(PAD_X, y, w - PAD_X, y + height),
+                0.0,
+                None,
+                0.0,
+            );
+        };
+        card(top, HISTORY_CHART_H);
+        let baseline = top + 142.0;
+        let step = (right - left) / 30.0;
+        let mut selected = days.last();
+        for (i, day) in days.iter().enumerate() {
+            let x = left + i as f32 * step;
+            let slot = rect(x, top + 40.0, x + step, baseline);
+            let active = hover.is_some_and(|(x, y)| {
+                x >= slot.left && x < slot.right && y >= slot.top && y <= slot.bottom
+            });
+            if active {
+                selected = Some(day);
+            }
+            let fade = self.anim.borrow_mut().hover(
+                HoverKey::TrendBar(7 + i),
+                active,
+                state.reduced_motion,
+            );
+            let height = (102.0 * day.1 as f32 / max.max(1) as f32)
+                .round()
+                .max(if day.1 == 0 { 2.0 } else { 4.0 });
+            let bar = rect(
+                (x + 1.5).round(),
+                baseline - height,
+                (x + step - 1.5).round(),
+                baseline,
+            );
+            let base = if i == 29 { pal.accent } else { pal.text_muted };
+            rt.FillRectangle(&bar, b.set_scratch(mix(base, pal.accent, fade)));
+        }
+        self.draw_text(
+            rt,
+            "DAILY TOKENS",
+            &self.fmt_section,
+            rect(left, top + 8.0, left + 110.0, top + 31.0),
+            &b.text_muted,
+        );
+        if let Some(day) = selected {
+            self.draw_text(
+                rt,
+                &trend_label(day, Some(day) == days.last()),
+                &self.fmt_mono_right,
+                rect(left + 110.0, top + 8.0, right, top + 31.0),
+                &b.accent_text,
+            );
+        }
+        if let Some((oldest, _)) = days.first() {
+            self.draw_text(
+                rt,
+                &day_label(oldest),
+                &self.fmt_small,
+                rect(left, baseline + 2.0, left + 80.0, baseline + 20.0),
+                &b.text_muted,
+            );
+        }
+        self.draw_text(
+            rt,
+            "Today",
+            &self.fmt_small,
+            rect(right - 32.0, baseline + 2.0, right, baseline + 20.0),
+            &b.text_muted,
+        );
+        rt.FillRectangle(&rect(left, top + 168.0, right, top + 169.0), &b.border);
+
+        let peak_label = peak
+            .filter(|d| d.1 > 0)
+            .map(|d| trend_label(d, Some(d) == days.last()))
+            .unwrap_or_else(|| "—".into());
+        for (x, end, label, value) in [
+            (left, left + 100.0, "30d Total", format_tokens(total)),
+            (
+                left + 104.0,
+                left + 204.0,
+                "Daily Avg",
+                format_tokens(total / 30),
+            ),
+            (left + 208.0, right, "Peak Day", peak_label),
+        ] {
+            self.draw_text(
+                rt,
+                label,
+                &self.fmt_small,
+                rect(x, top + 175.0, end, top + 192.0),
+                &b.text_muted,
+            );
+            self.draw_text(
+                rt,
+                &value,
+                &self.fmt_card_title,
+                rect(x, top + 193.0, end, top + 215.0),
+                &b.text_pri,
+            );
+        }
+
+        let y = top + HISTORY_CHART_H;
+        self.draw_text(
+            rt,
+            "TOP CONTRIBUTORS (30d)",
+            &self.fmt_section,
+            rect(PAD_X + 2.0, y + 7.0, right, y + 35.0),
+            &b.text_muted,
+        );
+        let y = y + 36.0;
+        let rows = contributors(state.report, state.config);
+        let height = rows.len().max(1) as f32 * CONTRIBUTOR_H + 8.0;
+        card(y, height);
+        if rows.is_empty() {
+            self.draw_text(
+                rt,
+                "No account history yet",
+                &self.fmt_center_muted,
+                rect(left, y + 16.0, right, y + height),
+                &b.text_muted,
+            );
+        }
+        for (i, (account, count)) in rows.into_iter().enumerate() {
+            let ry = y + 4.0 + i as f32 * CONTRIBUTOR_H;
+            let share = (count as f64 / total.max(1) as f64).min(1.0);
+            let value = format!(
+                "{}  ·  {}",
+                grouped_count(count),
+                report_text::format_share(count, total)
+            );
+            let split = right - self.measure_text_width(&value, &self.fmt_mono_right).ceil() - 4.0;
+            self.draw_text(
+                rt,
+                &account.name,
+                &self.fmt_label,
+                rect(left, ry, split - 8.0, ry + 25.0),
+                &b.text_pri,
+            );
+            self.draw_text(
+                rt,
+                &value,
+                &self.fmt_mono_right,
+                rect(split, ry, right, ry + 25.0),
+                &b.text_sec,
+            );
+            let track = rect(left, ry + 28.0, right, ry + 32.0);
+            rt.FillRectangle(&track, &b.track);
+            let width = ((right - left) * share as f32).round().max(1.0);
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    right: left + width,
+                    ..track
+                },
+                &b.accent,
+            );
+        }
+        veil_section(rt, b, pal, w, top, y + height, shown);
+        (y + height + CARD_GAP - start, shown < 1.0)
+    }
+
     unsafe fn draw_shortcuts(
         &self,
         rt: &ID2D1RenderTarget,
@@ -3463,6 +3725,7 @@ impl D2dRenderer {
         let fy = h - FOOTER_H;
 
         let base_left_text = match state.view {
+            ViewMode::History => "Last 30 local days".to_string(),
             ViewMode::Settings => {
                 format!("Hoversage v{} · Local only", env!("CARGO_PKG_VERSION"))
             }
@@ -3500,7 +3763,7 @@ impl D2dRenderer {
         // Right-side pill buttons with subtle press detent
         let mut right_x = w - PAD_X;
         let mut push_pill = |label: &str, action: UiAction, active: bool| {
-            let pw = (self.measure_text_width(label, &self.fmt_pill) + 14.0).clamp(42.0, 82.0);
+            let pw = (self.measure_text_width(label, &self.fmt_pill) + 14.0).clamp(42.0, 110.0);
             let hit_r = D2D_RECT_F {
                 left: right_x - pw,
                 top: fy + 8.0,
@@ -3542,6 +3805,7 @@ impl D2dRenderer {
         };
 
         match state.view {
+            ViewMode::History => push_pill("Export 30d CSV", UiAction::ExportHistory, true),
             ViewMode::Settings => {
                 push_pill("Done", UiAction::CloseSubView, false);
                 push_pill("Keys ?", UiAction::ToggleShortcuts, false);
@@ -3549,6 +3813,11 @@ impl D2dRenderer {
             ViewMode::Shortcuts => {
                 push_pill("Done", UiAction::CloseSubView, false);
             }
+            // Give long confirmations the whole footer while they are visible.
+            ViewMode::Dashboard
+                if state.flash.is_some_and(|(text, _)| {
+                    self.measure_text_width(text, &self.fmt_small) > w - 235.0
+                }) => {}
             ViewMode::Dashboard => {
                 let pct_label = match state.config.percent_display {
                     PercentDisplay::Used => "% Used",
@@ -3972,19 +4241,67 @@ fn inline_trend_rects(row: D2D_RECT_F, text_width: f32, bars: [f32; 7]) -> Optio
     }))
 }
 
+fn token_sum(days: &[(String, u64)]) -> u64 {
+    days.iter()
+        .fold(0u64, |total, day| total.saturating_add(day.1))
+}
+
+fn contributors<'a>(
+    report: &'a UsageReport,
+    config: &AppConfig,
+) -> Vec<(&'a ProviderSnapshot, u64)> {
+    let mut rows: Vec<_> = report
+        .providers
+        .iter()
+        .filter(|p| !config.is_snapshot_hidden(p))
+        .map(|p| (p, token_sum(&p.daily_tokens)))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    rows.truncate(6);
+    rows
+}
+
+fn history_body_height(report: &UsageReport, config: &AppConfig) -> f32 {
+    let n = report
+        .providers
+        .iter()
+        .filter(|p| !config.is_snapshot_hidden(p) && p.daily_tokens.iter().any(|d| d.1 > 0))
+        .take(6)
+        .count()
+        .max(1);
+    CARD_GAP * 2.0 + HISTORY_CHART_H + 36.0 + 8.0 + n as f32 * CONTRIBUTOR_H
+}
+
+fn grouped_count(n: u64) -> String {
+    let mut text = n.to_string();
+    for pos in (1..text.len()).rev().skip(2).step_by(3) {
+        text.insert(pos, ',');
+    }
+    text
+}
+
+fn day_label(date: &str) -> String {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map(|d| d.format("%b %-d").to_string())
+        .unwrap_or_else(|_| date.to_owned())
+}
+
 fn trend_label((date, count): &(String, u64), today: bool) -> String {
     let day = if today {
         "Today".to_owned()
     } else {
-        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map(|d| d.format("%b %-d").to_string())
-            .unwrap_or_else(|_| date.clone())
+        day_label(date)
     };
     format!("{day} · {}", format_tokens(*count))
 }
 
+fn week(days: &[(String, u64)]) -> &[(String, u64)] {
+    &days[days.len().saturating_sub(7)..]
+}
+
 fn sparkline(days: &[(String, u64)]) -> Option<[f32; 7]> {
-    let week: &[(String, u64); 7] = days.try_into().ok()?;
+    let week: &[(String, u64); 7] = week(days).try_into().ok()?;
     let peak = week.iter().map(|(_, v)| *v).max()?;
     (peak > 0).then(|| {
         std::array::from_fn(|i| {
@@ -4344,12 +4661,16 @@ mod tests {
                 outcome.hit_zones.iter().map(|z| z.action).collect();
             assert_eq!(unique.len(), outcome.hit_zones.len());
             if view == ViewMode::Settings {
+                assert!(outcome.card_bounds.is_empty());
                 assert!(
                     (outcome.content_height - settings_body_height_dip(&report)).abs()
                         < 0.01
                 );
             } else {
                 let key = report.providers[1].account_key();
+                assert_eq!(outcome.card_bounds.len(), 2);
+                assert_eq!(outcome.card_bounds[1].1, key);
+                assert!(outcome.card_bounds[0].0.bottom < outcome.card_bounds[1].0.top);
                 for theme in [ThemeMode::Dark, ThemeMode::Light] {
                     for compact_mode in [false, true] {
                         for show_provider_icons in [false, true] {
@@ -5100,6 +5421,208 @@ mod tests {
     }
 
     #[test]
+    fn hover_pace_fits_compact_rows_and_urgent_reset_chips() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 240) }.unwrap();
+        let now = Utc::now();
+        let mut report = UsageReport::empty();
+        report.providers.push(ProviderSnapshot {
+            id: ProviderId::Claude,
+            account_id: None,
+            account_label: None,
+            profile_aliases: None,
+            name: "Claude Work".into(),
+            status: ProviderStatus::Connected,
+            plan: None,
+            badge: None,
+            note: None,
+            local_tokens: None,
+            daily_tokens: vec![],
+            fetched_at: now,
+            bars: [("5h Session", 99., 18), ("7d Weekly", 80., 4 * 24 * 60)]
+                .map(|(label, used_percent, minutes)| crate::types::UsageBar {
+                    label: label.into(),
+                    window_seconds: None,
+                    used_percent,
+                    resets_at: Some(now + chrono::Duration::minutes(minutes)),
+                    detail: None,
+                })
+                .into(),
+        });
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let config = AppConfig {
+                theme,
+                compact_mode: true,
+                percent_display: PercentDisplay::Remaining,
+                ..Default::default()
+            };
+            for row in 0..2 {
+                let state = UiState {
+                    report: &report,
+                    config: &config,
+                    view: ViewMode::Dashboard,
+                    is_refreshing: false,
+                    autostart_enabled: false,
+                    shortcut_enabled: false,
+                    scroll_y: 0.,
+                    hover_point: Some((100., 104. + row as f32 * 27.)),
+                    pressed_action: None,
+                    focused_action: None,
+                    hot_only: false,
+                    filter_active: false,
+                    filter_query: "",
+                    open_t: 5.,
+                    intro_t: 5.,
+                    time: 5.,
+                    sync_pulse_t: None,
+                    reduced_motion: true,
+                    flash: None,
+                };
+                renderer
+                    .render(surface.mem_dc, 416, 240, 96., &state)
+                    .unwrap();
+                let pace = report.providers[0].bars[row]
+                    .pace_label(ProviderId::Claude, now)
+                    .unwrap();
+                assert!(renderer.width_cache.borrow().values().any(|entries| entries
+                    .iter()
+                    .any(|(text, width)| text.ends_with(&pace) && *width < 300.)));
+                capture_frame(&surface, &format!("pace-{theme:?}-{row}"));
+            }
+        }
+    }
+
+    #[test]
+    fn history_chart_renders_all_days_and_fits_both_themes() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let mut report = UsageReport::empty();
+        report.daily_tokens = (1..=30)
+            .map(|d| (format!("2026-12-{d:02}"), (d * 13 % 31) * 12_345_678))
+            .collect();
+        let names = [
+            "Gemini CLI",
+            "Mistral Vibe",
+            "Claude Personal",
+            "Codex Work",
+            "Antigravity",
+            "Claude Work",
+            "Codex Personal",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            report.providers.push(ProviderSnapshot {
+                id: ProviderId::Claude,
+                account_id: Some(i.to_string()),
+                account_label: None,
+                profile_aliases: None,
+                name: name.to_string(),
+                status: ProviderStatus::Connected,
+                plan: None,
+                badge: None,
+                bars: vec![],
+                note: None,
+                daily_tokens: report
+                    .daily_tokens
+                    .iter()
+                    .map(|(d, n)| (d.clone(), n * (i as u64 + 1) / 28))
+                    .collect(),
+                local_tokens: None,
+                fetched_at: report.updated_at,
+            });
+        }
+        assert_eq!(grouped_count(123_456_789), "123,456,789");
+        assert_eq!(grouped_count(1234), "1,234");
+        let mut cfg = AppConfig::default();
+        let ranked = contributors(&report, &cfg);
+        assert_eq!(ranked.len(), 6);
+        assert_eq!(ranked[0].0.name, "Codex Personal");
+        cfg.hide_account(ranked[0].0);
+        assert_eq!(contributors(&report, &cfg)[0].0.name, "Claude Work");
+        assert_eq!(
+            sparkline(&report.daily_tokens),
+            sparkline(&report.daily_tokens[23..])
+        );
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            let config = AppConfig {
+                theme,
+                ..Default::default()
+            };
+            for rep in [&UsageReport::empty(), &report] {
+                let view = ViewMode::History;
+                let height = D2dRenderer::desired_height_dip(rep, &config, view, false, "", false);
+                let surface =
+                    unsafe { OffscreenSurface::new(HDC::default(), 416, height as u32) }.unwrap();
+                let state = UiState {
+                    report: rep,
+                    config: &config,
+                    view,
+                    is_refreshing: false,
+                    autostart_enabled: false,
+                    shortcut_enabled: false,
+                    scroll_y: 0.,
+                    hover_point: None,
+                    pressed_action: None,
+                    focused_action: None,
+                    hot_only: false,
+                    filter_active: false,
+                    filter_query: "",
+                    open_t: 5.,
+                    intro_t: 5.,
+                    time: 5.,
+                    sync_pulse_t: None,
+                    reduced_motion: true,
+                    flash: None,
+                };
+                let mut draw = |state: &UiState<'_>| {
+                    renderer
+                        .render(surface.mem_dc, 416, height as u32, 96., state)
+                        .unwrap()
+                };
+                let frame = draw(&state);
+                assert_eq!(frame.content_height, height - HEADER_H - FOOTER_H);
+                assert_eq!(frame.content_height, frame.viewport_height);
+                assert!(frame.card_bounds.is_empty());
+                let zone = |action| {
+                    frame
+                        .hit_zones
+                        .iter()
+                        .find(|z| z.action == action)
+                        .unwrap()
+                        .rect
+                };
+                assert!(zone(UiAction::CloseSubView).bottom < HEADER_H);
+                assert!(zone(UiAction::ExportHistory).top > height - FOOTER_H);
+                let settled = draw(&UiState {
+                    reduced_motion: false,
+                    ..state
+                });
+                assert!(!settled.animating && !settled.ambient && !settled.caret_blink);
+                let pixel = |x: usize| unsafe {
+                    let offset = 4 * (203 * 416 + x);
+                    std::ptr::read_unaligned(surface.bits.add(offset).cast::<u32>())
+                };
+                for i in 0..30 {
+                    assert_ne!(pixel(34 + i * 12), pixel(28 + i * 12));
+                }
+                let today = pixel(382);
+                assert_ne!(pixel(34), today);
+                capture_frame(
+                    &surface,
+                    &format!("history-{theme:?}-{}", rep.providers.len()),
+                );
+                draw(&UiState {
+                    hover_point: Some((34., 150.)),
+                    ..state
+                });
+                assert_eq!(pixel(34), today);
+                assert_eq!(pixel(382), today);
+                if !rep.providers.is_empty() {
+                    capture_frame(&surface, &format!("history-hover-{theme:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn total_tokens_height_symmetry_and_reset_urgency_render_in_dark_and_light() {
         let mut renderer = D2dRenderer::new().unwrap();
         let (width, height) = (416, 700);
@@ -5272,6 +5795,8 @@ mod tests {
                         outcome.content_height
                     );
                     if !rep.daily_tokens.is_empty() {
+                        let trend = outcome.hit_zones.iter().find(|z| z.action == UiAction::OpenHistory).unwrap();
+                        assert_eq!(trend.rect.bottom - trend.rect.top, TREND_ROW_H);
                         let baseline =
                             (HEADER_H + 10.0 + expected_tok_h + TREND_ROW_H - 7.0) as usize;
                         let start = PAD_X as usize + 13;

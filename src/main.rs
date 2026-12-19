@@ -27,6 +27,7 @@ struct CliArgs {
     summary: bool,
     tokens: bool,
     history: bool,
+    days: Option<usize>,
     out: Option<String>,
     hot: bool,
     provider: Option<String>,
@@ -48,6 +49,20 @@ impl CliArgs {
         let mut iter = args.into_iter().peekable();
         while let Some(raw) = iter.next() {
             let arg = raw.as_ref();
+            if arg == "--days" || arg.starts_with("--days=") {
+                let next;
+                let value = if let Some(value) = arg.strip_prefix("--days=") {
+                    value
+                } else {
+                    next = iter.next().ok_or("Missing value for --days <N>.")?;
+                    next.as_ref()
+                };
+                let days = value
+                    .parse::<usize>()
+                    .map_err(|_| "Expected a whole number for --days.")?;
+                parsed.days = Some(days.clamp(1, 30));
+                continue;
+            }
             if let Some(val) = arg
                 .strip_prefix("--provider=")
                 .or_else(|| arg.strip_prefix("-p="))
@@ -132,6 +147,9 @@ impl CliArgs {
         if parsed.out.is_some() && parsed.watch.is_some() {
             return Err("--out cannot be combined with --watch.".into());
         }
+        if parsed.days.is_some() && !parsed.history {
+            return Err("--days requires --history.".into());
+        }
         if parsed.history
             && (parsed.json || parsed.csv || parsed.tokens || parsed.summary || parsed.hot)
         {
@@ -197,7 +215,8 @@ USAGE:
 CLI OUTPUT:
   -s, --summary              Print compact active-provider summary
   -t, --tokens               Print token-consumption breakdown table
-  -H, --history              Print the last 7 local days of token usage
+  -H, --history              Print a daily token usage chart
+      --days <N>             Local days for --history (default 7, clamped to 1-30, also --days=N)
   -o, --out <PATH>           Save report atomically (also --out=PATH, incompatible with --watch)
       --csv                  Export provider accounts as RFC-4180 CSV
   -w, --watch [SECS]         Refresh until Ctrl+C (default 30s, range 5-3600)
@@ -260,7 +279,7 @@ fn write_cli_report(
         writeln!(
             out,
             "{}",
-            report_text::history_for_query(report, cli.provider.as_deref())
+            report_text::history_for_query(report, cli.provider.as_deref(), cli.days.unwrap_or(7))
         )?;
     } else if cli.csv {
         let csv = report_text::format_csv_report(report);
@@ -579,6 +598,36 @@ mod tests {
     }
 
     #[test]
+    fn history_days_validates_clamps_and_selects_the_latest_days() {
+        for invalid in ["", "-1", "1.5", "three", "--csv"] {
+            assert!(CliArgs::parse(["--history", "--days", invalid]).is_err());
+            assert!(CliArgs::parse(["--history", &format!("--days={invalid}")]).is_err());
+        }
+        assert!(CliArgs::parse(["--history", "--days"]).is_err());
+        assert!(CliArgs::parse(["--days=7"]).is_err());
+        let mut report = types::UsageReport::empty();
+        report.daily_tokens = (1..=30).map(|d| (format!("2026-11-{d:02}"), d)).collect();
+        for (arg, n) in [("0", 1), ("10", 10), ("30", 30), ("999", 30)] {
+            let cli = CliArgs::parse(["--history", "--days", arg]).unwrap();
+            assert_eq!(
+                cli,
+                CliArgs::parse([&format!("--days={arg}"), "-H"]).unwrap()
+            );
+            let mut out = Vec::new();
+            write_cli_report(&mut out, &cli, &report, true, false).unwrap();
+            let chart = String::from_utf8(out).unwrap();
+            assert!(chart.is_ascii());
+            assert_eq!(chart.lines().count(), n + 2);
+            assert!(chart
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with(&format!("2026-11-{:02}", 31 - n)));
+            assert!(chart.contains(&format!("{n}-day total:")));
+        }
+    }
+
+    #[test]
     fn history_and_export_flags() {
         for flag in ["--history", "-H"] {
             assert!(CliArgs::parse([flag]).unwrap().wants_cli_report());
@@ -612,6 +661,7 @@ mod tests {
         let help = help_text();
         for flag in [
             "--history",
+            "--days",
             "--out",
             "--csv",
             "--watch",

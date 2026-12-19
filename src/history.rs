@@ -90,16 +90,16 @@ impl History {
 }
 
 /// Only a completed pass records samples. Cached reports are read-only.
-pub fn week(
+pub fn populate(
     today: NaiveDate,
     providers: &mut [ProviderSnapshot],
     record: bool,
 ) -> Vec<(String, u64)> {
     let path = AppConfig::config_path().map(|p| p.with_file_name("daily_tokens.json"));
-    week_at(path.as_deref(), today, providers, record)
+    populate_at(path.as_deref(), today, providers, record)
 }
 
-fn week_at(
+fn populate_at(
     path: Option<&Path>,
     today: NaiveDate,
     providers: &mut [ProviderSnapshot],
@@ -134,10 +134,30 @@ fn week_at(
         provider.daily_tokens = history
             .accounts
             .get(&provider.key())
-            .map(|days| History::last_n_days(days, today, 7))
+            .map(|days| History::last_n_days(days, today, 30))
             .unwrap_or_default();
     }
-    History::last_n_days(&history.days, today, 7)
+    History::last_n_days(&history.days, today, 30)
+}
+
+/// Cached and completed reports already have all dates. Pad an initial empty frame
+/// so the sheet, export and CLI agree even before the first refresh.
+pub fn recent(
+    report: &crate::types::UsageReport,
+    n: usize,
+) -> std::borrow::Cow<'_, [(String, u64)]> {
+    let days = &report.daily_tokens;
+    if days.len() >= n {
+        return (&days[days.len() - n..]).into();
+    }
+    let today = report.updated_at.with_timezone(&chrono::Local).date_naive();
+    let mut padded = History::last_n_days(&DaysMap::new(), today, n);
+    for (date, value) in &mut padded {
+        if let Some((_, count)) = days.iter().find(|(d, _)| d == date) {
+            *value = *count;
+        }
+    }
+    padded.into()
 }
 
 #[cfg(test)]
@@ -198,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_week_is_read_only_and_final_records_only_local_day_samples() {
+    fn cached_month_is_read_only_and_final_records_only_local_day_samples() {
         use crate::types::{ProviderId, ProviderStatus, TokenSummary};
         let dir = std::env::temp_dir().join(format!("hs-week-{}", std::process::id()));
         let path = dir.join("daily_tokens.json");
@@ -231,13 +251,13 @@ mod tests {
                 },
             })
             .collect();
-        let cached = week_at(Some(&path), day, &mut providers, false);
+        let cached = populate_at(Some(&path), day, &mut providers, false);
         assert!(!path.exists());
-        assert_eq!(cached[6].1, 0);
-        let days = week_at(Some(&path), day, &mut providers, true);
-        assert_eq!(days[6].1, 18);
-        assert_eq!(providers[0].daily_tokens[6].1, 9);
-        assert_eq!(providers[1].daily_tokens.len(), 7);
+        assert_eq!(cached[29].1, 0);
+        let days = populate_at(Some(&path), day, &mut providers, true);
+        assert_eq!(days[29].1, 18);
+        assert_eq!(providers[0].daily_tokens[29].1, 9);
+        assert_eq!(providers[1].daily_tokens.len(), 30);
         assert!(providers[2].daily_tokens.is_empty());
         assert!(serde_json::to_value(&providers[0])
             .unwrap()
@@ -248,9 +268,9 @@ mod tests {
         let pretty = serde_json::to_vec_pretty(&saved).unwrap();
         fs::write(&path, &pretty).unwrap();
         providers[0].daily_tokens.clear();
-        assert_eq!(week_at(Some(&path), day, &mut providers, false), days);
-        assert_eq!(providers[0].daily_tokens[6].1, 9);
-        assert_eq!(week_at(Some(&path), day, &mut providers, true), days);
+        assert_eq!(populate_at(Some(&path), day, &mut providers, false), days);
+        assert_eq!(providers[0].daily_tokens[29].1, 9);
+        assert_eq!(populate_at(Some(&path), day, &mut providers, true), days);
         assert_eq!(fs::read(&path).unwrap(), pretty);
         fs::remove_dir_all(dir).unwrap();
     }

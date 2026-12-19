@@ -342,7 +342,7 @@ pub fn cached_report(
     }
     let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
     Some(UsageReport {
-        daily_tokens: crate::history::week(
+        daily_tokens: crate::history::populate(
             chrono::Local::now().date_naive(),
             &mut providers,
             false,
@@ -459,8 +459,8 @@ fn partial_report(
             providers.extend(prior.cloned());
             continue;
         };
-        // Replace the entire account group, preserving the previous week's
-        // chart until the final pass has recorded today's samples.
+        // Keep the previous history on each replacement account until the final
+        // pass has recorded today's samples.
         for (p, _) in &batch.items {
             let mut p = p.clone();
             if let Some(saved) = prior.clone().find(|q| q.account_id == p.account_id) {
@@ -586,7 +586,7 @@ pub fn fetch_all_streaming(
     let updated_at = Utc::now();
     let today = updated_at.with_timezone(&chrono::Local).date_naive();
     UsageReport {
-        daily_tokens: crate::history::week(today, &mut providers, true),
+        daily_tokens: crate::history::populate(today, &mut providers, true),
         providers,
         updated_at,
     }

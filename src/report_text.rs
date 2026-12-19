@@ -113,14 +113,15 @@ pub fn tooltip(
     format!("Hoversage\n+{} tools", items.len())
 }
 
+fn is_hot_bar(bar: &UsageBar) -> bool {
+    bar.used_percent.is_finite() && bar.used_percent >= 70.0
+}
+
 pub fn is_attention_needed(p: &ProviderSnapshot) -> bool {
     matches!(
         p.status,
         ProviderStatus::RateLimited | ProviderStatus::Expired | ProviderStatus::Error
-    ) || p
-        .bars
-        .iter()
-        .any(|b| b.used_percent.is_finite() && b.used_percent >= 70.0)
+    ) || p.bars.iter().any(is_hot_bar)
 }
 
 /// Report each newly crossed limit once, skipping first sight.
@@ -349,9 +350,10 @@ pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageRepo
 
 /// The CLI has already removed hidden accounts. Never attribute
 /// legacy combined counts to an individual account.
-pub fn history_for_query(report: &UsageReport, query: Option<&str>) -> String {
+pub fn history_for_query(report: &UsageReport, query: Option<&str>, n: usize) -> String {
+    let recent = crate::history::recent(report, n);
     let Some(query) = query else {
-        return format_history_report(&report.daily_tokens, None);
+        return format_history_report(&recent, None);
     };
     let q = query.trim().to_lowercase();
     let matched: Vec<_> = report
@@ -359,8 +361,7 @@ pub fn history_for_query(report: &UsageReport, query: Option<&str>) -> String {
         .iter()
         .filter(|p| matches_provider(p, &q) || p.key().to_lowercase().contains(&q))
         .collect();
-    let days: Vec<_> = report
-        .daily_tokens
+    let days: Vec<_> = recent
         .iter()
         .map(|(date, _)| {
             let sum = matched
@@ -375,7 +376,8 @@ pub fn history_for_query(report: &UsageReport, query: Option<&str>) -> String {
 
 fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String {
     use std::fmt::Write;
-    let mut out = String::from("Daily tokens (7 days)");
+    let n = days.len();
+    let mut out = format!("Daily tokens ({n} day{})", if n == 1 { "" } else { "s" });
     if let Some(query) = query {
         out.push_str(" - ");
         out.extend(query.chars().filter(|c| !c.is_control()));
@@ -395,7 +397,7 @@ fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String 
         .unwrap();
     }
     let average = total.checked_div(days.len() as u128).unwrap_or(0);
-    write!(out, "7-day total: {total}  |  Daily average: {average}").unwrap();
+    write!(out, "{n}-day total: {total}  |  Daily average: {average}").unwrap();
     out
 }
 
@@ -411,7 +413,41 @@ fn write_csv_snapshot(
     dir: &std::path::Path,
     now: DateTime<Local>,
 ) -> std::io::Result<String> {
-    let name = format!("hoversage-{}.csv", now.format("%Y%m%d-%H%M%S"));
+    write_csv_file(dir, "hoversage", now, &format_csv_report(report))
+}
+
+pub fn save_history_csv(report: &UsageReport) -> std::io::Result<String> {
+    let csv = format_history_csv(report);
+    let now = Local::now();
+    let mut error = std::io::Error::other("Downloads and Desktop unavailable");
+    for dir in [dirs::download_dir(), dirs::desktop_dir()]
+        .into_iter()
+        .flatten()
+    {
+        match write_csv_file(&dir, "hoversage-history", now, &csv) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => error = e,
+            result => return result,
+        }
+    }
+    Err(error)
+}
+
+fn format_history_csv(report: &UsageReport) -> String {
+    use std::fmt::Write;
+    let mut csv = String::from("date,total_tokens\r\n");
+    for (date, total) in crate::history::recent(report, 30).iter() {
+        write!(csv, "{date},{total}\r\n").unwrap();
+    }
+    csv
+}
+
+fn write_csv_file(
+    dir: &std::path::Path,
+    prefix: &str,
+    now: DateTime<Local>,
+    csv: &str,
+) -> std::io::Result<String> {
+    let name = format!("{prefix}-{}.csv", now.format("%Y%m%d-%H%M%S"));
     let path = dir.join(&name);
     if path.try_exists()? {
         return Err(std::io::Error::new(
@@ -419,7 +455,7 @@ fn write_csv_snapshot(
             "A snapshot already exists for this second",
         ));
     }
-    crate::config::write_atomic(&path, format_csv_report(report).as_bytes())?;
+    crate::config::write_atomic(&path, csv.as_bytes())?;
     Ok(name)
 }
 
@@ -547,6 +583,11 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bo
                     format_reset_countdown(resets_at, now)
                 ));
             }
+            if is_hot_bar(bar) {
+                if let Some(eta) = bar.pace_label(p.id, now) {
+                    line.push_str(&format!(" ({eta})"));
+                }
+            }
             out.push_str(&line);
             out.push('\n');
         }
@@ -587,7 +628,7 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bo
     out.trim_end().to_string()
 }
 
-fn format_share(value: u64, total: u64) -> String {
+pub fn format_share(value: u64, total: u64) -> String {
     if total == 0 || value == 0 {
         return "0.0%".to_string();
     }
@@ -807,11 +848,12 @@ mod tests {
             all.providers.push(p);
         }
         for (query, total) in [("cLaUdE", 15), ("work", 5), ("none", 0)] {
-            let chart = history_for_query(&all, Some(query));
+            let chart = history_for_query(&all, Some(query), 7);
             assert!(chart.starts_with(&format!("Daily tokens (7 days) - {query}")));
             assert!(chart.contains(&format!("7-day total: {total}  |")));
         }
-        assert!(history_for_query(&all, None).contains("7-day total: 6993"));
+        assert!(history_for_query(&all, None, 7).contains("7-day total: 6993"));
+        assert!(history_for_query(&all, Some("work"), 1).contains("1-day total: 4"));
     }
 
     #[test]
@@ -850,6 +892,28 @@ mod tests {
             std::io::ErrorKind::AlreadyExists
         );
         assert!(write_csv_snapshot(&report, &file, now).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_csv_has_30_calendar_days_exact_counts_and_local_filename() {
+        let mut report = UsageReport::empty();
+        report.updated_at = "2028-03-01T12:00:00"
+            .parse::<chrono::NaiveDateTime>()
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap()
+            .to_utc();
+        report.daily_tokens.push(("2028-02-29".into(), 312_456_789));
+        let csv = format_history_csv(&report);
+        assert_eq!(csv.lines().count(), 31);
+        assert!(csv.starts_with("date,total_tokens\r\n2028-02-01,0\r\n"));
+        assert!(csv.ends_with("2028-02-29,312456789\r\n2028-03-01,0\r\n"));
+        let dir = std::env::temp_dir().join(format!("hs-history-csv-{}", std::process::id()));
+        let now = report.updated_at.with_timezone(&Local);
+        let name = write_csv_file(&dir, "hoversage-history", now, &csv).unwrap();
+        assert_eq!(name, "hoversage-history-20280301-120000.csv");
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), csv);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1120,6 +1184,27 @@ mod tests {
 
         let none = filter_report_by_provider(&full, "nonexistent");
         assert!(none.providers.is_empty());
+    }
+
+    #[test]
+    fn cli_summary_only_adds_pace_for_projected_exhaustion() {
+        let now = Utc::now();
+        let mut p = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", 80.)],
+        );
+        p.bars[0].resets_at = Some(now + chrono::Duration::minutes(60));
+        assert!(!format_cli_summary(&report(vec![p.clone()]), now, false).contains("at pace"));
+        p.bars[0].resets_at = Some(now + chrono::Duration::minutes(100));
+        let text = format_cli_summary(&report(vec![p.clone()]), now, false);
+        assert!(
+            text.contains("resets in 1h 40m (~0h 50m at pace)"),
+            "{text}"
+        );
+        p.bars[0].used_percent = 69.;
+        assert!(p.bars[0].projected_exhaustion_secs(p.id, now).is_some());
+        assert!(!format_cli_summary(&report(vec![p]), now, false).contains("at pace"));
     }
 
     #[test]
