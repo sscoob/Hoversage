@@ -176,6 +176,9 @@ pub struct ProviderSnapshot {
     pub badge: Option<String>,
     /// Ordered quota/usage bars for this provider.
     pub bars: Vec<UsageBar>,
+    /// Local calendar week, oldest first. Kept out of JSON reports and last_good.
+    #[serde(skip)]
+    pub daily_tokens: Vec<(String, u64)>,
     /// Optional local token telemetry summary.
     pub local_tokens: Option<TokenSummary>,
     /// Short status note or error summary (never contains secrets/tokens).
@@ -520,6 +523,7 @@ mod tests {
             plan: None,
             badge: None,
             bars: vec![],
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: Utc::now(),

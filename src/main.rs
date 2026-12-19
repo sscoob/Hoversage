@@ -133,14 +133,9 @@ impl CliArgs {
             return Err("--out cannot be combined with --watch.".into());
         }
         if parsed.history
-            && (parsed.json
-                || parsed.csv
-                || parsed.tokens
-                || parsed.summary
-                || parsed.hot
-                || parsed.provider.is_some())
+            && (parsed.json || parsed.csv || parsed.tokens || parsed.summary || parsed.hot)
         {
-            return Err("--history shows all providers and cannot be combined with another report format, --hot or --provider.".into());
+            return Err("--history cannot be combined with another report format or --hot.".into());
         }
         if (parsed.csv && parsed.json)
             || ((parsed.csv || parsed.json) && (parsed.summary || parsed.tokens))
@@ -240,6 +235,10 @@ fn fetch_cli_report(cli: &CliArgs) -> types::UsageReport {
 }
 
 fn filter_cli_report(mut report: types::UsageReport, cli: &CliArgs) -> types::UsageReport {
+    if cli.history {
+        // History matches stable account keys as well as the usual display fields.
+        return report;
+    }
     if cli.hot {
         report.providers.retain(report_text::is_attention_needed);
     }
@@ -261,7 +260,7 @@ fn write_cli_report(
         writeln!(
             out,
             "{}",
-            report_text::format_history_report(&report.daily_tokens)
+            report_text::history_for_query(report, cli.provider.as_deref())
         )?;
     } else if cli.csv {
         let csv = report_text::format_csv_report(report);
@@ -465,6 +464,7 @@ mod tests {
                 plan: None,
                 badge: None,
                 bars: vec![],
+                daily_tokens: Vec::new(),
                 local_tokens: None,
                 note: None,
                 fetched_at: report.updated_at,
@@ -599,6 +599,12 @@ mod tests {
             .unwrap_err()
             .contains("--watch"));
         assert!(CliArgs::parse(["--history", "-j"]).is_err());
+        let cli = CliArgs::parse(["--history", "--provider", "work"]).unwrap();
+        let mut output = Vec::new();
+        write_cli_report(&mut output, &cli, &types::UsageReport::empty(), true, false).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .starts_with("Daily tokens (7 days) - work"));
     }
 
     #[test]

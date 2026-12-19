@@ -176,6 +176,69 @@ pub fn set_window_opacity(hwnd: HWND, percent: u8) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapPreset {
+    BottomRight,
+    TopRight,
+    TopLeft,
+    BottomLeft,
+    Center,
+}
+
+pub fn dock_margin(dpi: f32) -> i32 {
+    (12.0 * dpi / 96.0).round() as i32
+}
+
+pub fn dock_position(
+    work: RECT,
+    width: i32,
+    height: i32,
+    dpi: f32,
+    preset: SnapPreset,
+) -> (i32, i32) {
+    let margin = dock_margin(dpi);
+    let axis = |start: i32, end: i32, size: i32| {
+        let free = end.saturating_sub(start).saturating_sub(size).max(0);
+        let pad = margin.min(free / 2);
+        (start + pad, start + (free - pad), start + free / 2)
+    };
+    let (left, right, cx) = axis(work.left, work.right, width);
+    let (top, bottom, cy) = axis(work.top, work.bottom, height);
+    match preset {
+        SnapPreset::BottomRight => (right, bottom),
+        SnapPreset::TopRight => (right, top),
+        SnapPreset::TopLeft => (left, top),
+        SnapPreset::BottomLeft => (left, bottom),
+        SnapPreset::Center => (cx, cy),
+    }
+}
+
+/// Test the proposed outer edges, before applying the inset. Each axis
+/// moves independently, including when approaching from another monitor.
+pub fn snap_edges(mut r: RECT, work: RECT, dpi: f32) -> RECT {
+    let threshold = (14.0 * dpi / 96.0).round() as u32;
+    let width = r.right.saturating_sub(r.left);
+    let height = r.bottom.saturating_sub(r.top);
+    if width <= 0 || height <= 0 {
+        return r;
+    }
+    let (left, top) = dock_position(work, width, height, dpi, SnapPreset::TopLeft);
+    let (right, bottom) = dock_position(work, width, height, dpi, SnapPreset::BottomRight);
+    if r.left.abs_diff(work.left) <= threshold {
+        r.left = left;
+    } else if r.right.abs_diff(work.right) <= threshold {
+        r.left = right;
+    }
+    if r.top.abs_diff(work.top) <= threshold {
+        r.top = top;
+    } else if r.bottom.abs_diff(work.bottom) <= threshold {
+        r.top = bottom;
+    }
+    r.right = r.left.saturating_add(width);
+    r.bottom = r.top.saturating_add(height);
+    r
+}
+
 pub fn fit_popup(work: RECT, width: i32, height: i32, margin: i32) -> (i32, i32) {
     let pad = margin.max(0).saturating_mul(2);
     let max_w = (work.right.saturating_sub(work.left)).saturating_sub(pad).max(1);
@@ -240,6 +303,64 @@ mod tests {
         assert_eq!(&nul_mid[..3], &[b'h' as u16, b'i' as u16, 0]);
 
         copy_wide(&mut [0u16; 0], "ignored");
+    }
+
+    #[test]
+    fn corner_docks_use_work_area_origin_and_scaled_insets() {
+        use SnapPreset::*;
+        let work = RECT {
+            left: -1920,
+            top: -160,
+            right: 0,
+            bottom: 880,
+        };
+        for (preset, normal, high) in [
+            (BottomRight, (-412, 268), (-418, 262)),
+            (TopRight, (-412, -148), (-418, -142)),
+            (TopLeft, (-1908, -148), (-1902, -142)),
+            (BottomLeft, (-1908, 268), (-1902, 262)),
+            (Center, (-1160, 60), (-1160, 60)),
+        ] {
+            assert_eq!(dock_position(work, 400, 600, 96., preset), normal);
+            assert_eq!(dock_position(work, 400, 600, 144., preset), high);
+        }
+        assert_eq!(
+            dock_position(work, 1920, 1040, 192., TopLeft),
+            (-1920, -160)
+        );
+    }
+
+    #[test]
+    fn magnetic_edges_are_inclusive_independent_and_keep_dimensions() {
+        for (dpi, radius, pad) in [(96., 14, 12), (144., 21, 18), (192., 28, 24)] {
+            for (x, y) in [(0, 40), (-1920, -1080), (2560, 240)] {
+                let work = RECT {
+                    left: x,
+                    top: y,
+                    right: x + 1920,
+                    bottom: y + 1040,
+                };
+                let at = |a, b| RECT {
+                    left: x + a,
+                    top: y + b,
+                    right: x + a + 400,
+                    bottom: y + b + 600,
+                };
+                let snap = |a, b| snap_edges(at(a, b), work, dpi);
+                assert_eq!(snap(radius, -radius), at(pad, pad));
+                assert_eq!(snap(1520 + radius, 440 - radius), at(1520 - pad, 440 - pad));
+                assert_eq!(snap(radius + 1, 440), at(radius + 1, 440 - pad));
+                assert_eq!(snap(0, 200), at(pad, 200));
+                assert_eq!(
+                    snap(1520 - radius - 1, radius + 1),
+                    at(1520 - radius - 1, radius + 1)
+                );
+                assert_eq!(
+                    snap(-radius - 1, 440 + radius + 1),
+                    at(-radius - 1, 440 + radius + 1)
+                );
+            }
+        }
     }
 
     #[test]

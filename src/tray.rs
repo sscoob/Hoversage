@@ -11,14 +11,12 @@ use crate::ui::renderer::{
     MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP, RESIZE_BORDER_DIP,
 };
 use crate::win_util::{
-    copy_text, dip_point, dpi_for_window, fit_popup, open_url, query_reduced_motion,
-    set_app_user_model_id, set_window_opacity, system_theme, window_exe, work_area, ComGuard,
+    copy_text, dip_point, dock_margin, dock_position, dpi_for_window, fit_popup, open_url,
+    query_reduced_motion, set_app_user_model_id, set_window_opacity, snap_edges, system_theme,
+    window_exe, work_area, ComGuard, SnapPreset,
 };
 use chrono::Utc;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -66,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
+    WM_MOVING, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
     WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
     WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, GetSystemMetrics,
@@ -99,17 +97,10 @@ const ICON_FRAME_MS: u32 = 40;
 enum Place {
     /// Fresh open: the user's dragged spot, else near the tray (cursor-centered if `cursor`).
     Open { cursor: bool },
-    /// Keep the current left/bottom edge; only the height changes.
+    /// Keep the current left edge and vertical anchor during auto-fit.
     Keep,
     /// Snap to a preset monitor anchor.
     Snap(SnapPreset),
-}
-
-#[derive(Clone, Copy)]
-enum SnapPreset {
-    BottomRight,
-    TopRight,
-    Center,
 }
 
 const MENU_HOT: usize = 1017;
@@ -145,21 +136,83 @@ impl Drop for MutexHandle {
     }
 }
 
+enum RefreshUpdate {
+    Progress(UsageReport),
+    Finished(Option<UsageReport>),
+}
+
+type RefreshMailbox = Arc<Mutex<Option<RefreshUpdate>>>;
+
 struct RefreshSignal {
     hwnd_raw: isize,
-    done: Arc<AtomicBool>,
+    shared: RefreshMailbox,
+    result: Option<UsageReport>,
+}
+
+impl RefreshSignal {
+    fn publish(&self, update: RefreshUpdate) {
+        // One slot: a slow UI can skip progress, never the final signal.
+        let pending = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(update);
+        if pending.is_none() {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd_raw as *mut core::ffi::c_void),
+                    WM_APP_DATA_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for RefreshSignal {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        unsafe {
-            let _ = PostMessageW(
-                HWND(self.hwnd_raw as *mut core::ffi::c_void),
-                WM_APP_DATA_READY,
-                WPARAM(0),
-                LPARAM(0),
-            );
+        let result = self.result.take();
+        self.publish(RefreshUpdate::Finished(result));
+    }
+}
+
+#[derive(Default)]
+struct RefreshState {
+    is_refreshing: bool,
+    refresh_queued: bool,
+    baseline: Option<UsageReport>,
+}
+
+impl RefreshState {
+    fn apply(
+        &mut self,
+        update: RefreshUpdate,
+        shown: &mut UsageReport,
+        config: &AppConfig,
+    ) -> Option<Vec<String>> {
+        match update {
+            RefreshUpdate::Progress(report) => {
+                let prior = std::mem::replace(shown, report);
+                self.baseline.get_or_insert(prior);
+                None
+            }
+            RefreshUpdate::Finished(result) => {
+                self.is_refreshing = false;
+                if let Some(old) = self.baseline.take() {
+                    *shown = old;
+                }
+                let report = result?;
+                let crossed = report_text::crossings(
+                    config.alert_preset.thresholds(),
+                    shown,
+                    &report,
+                    &config.hidden_providers,
+                    &config.hidden_accounts,
+                );
+                *shown = report;
+                Some(crossed)
+            }
         }
     }
 }
@@ -185,10 +238,8 @@ struct AppState {
     renderer: D2dRenderer,
     config: AppConfig,
     report: UsageReport,
-    shared_result: Arc<Mutex<Option<UsageReport>>>,
-    refresh_done: Arc<AtomicBool>,
-    is_refreshing: bool,
-    refresh_queued: bool,
+    shared_result: RefreshMailbox,
+    refresh: RefreshState,
     view: ViewMode,
     autostart_enabled: bool,
     shortcut_enabled: bool,
@@ -473,7 +524,7 @@ impl AppState {
             &self.config.hidden_providers,
             &self.config.hidden_accounts,
             self.config.percent_display,
-            self.is_refreshing,
+            self.refresh.is_refreshing,
         )
     }
 
@@ -619,6 +670,7 @@ impl AppState {
             0.0
         };
         let spin = self
+            .refresh
             .is_refreshing
             .then(|| (now.duration_since(self.started).as_secs_f32() / 1.1).fract());
         let active = p < 1.0 || glow_t < 1.0 || spin.is_some();
@@ -737,27 +789,35 @@ impl AppState {
         if manual {
             providers::clear_transient_backoffs();
         }
-        if self.is_refreshing {
-            self.refresh_queued = true;
+        if self.refresh.is_refreshing {
+            self.refresh.refresh_queued = true;
             return;
         }
         let shared = Arc::clone(&self.shared_result);
-        let done = Arc::clone(&self.refresh_done);
-        done.store(false, Ordering::Release);
+        let previous = self.report.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         let hidden = self.config.hidden_providers.clone();
         let hidden_accounts = self.config.hidden_accounts.clone();
         let aliases = self.config.hidden_profile_aliases.clone();
 
         let worker = std::thread::Builder::new().spawn(move || {
-            let _signal = RefreshSignal { hwnd_raw, done };
-            let report = providers::fetch_all(&hidden, &hidden_accounts, &aliases);
-            *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+            let mut signal = RefreshSignal {
+                hwnd_raw,
+                shared,
+                result: None,
+            };
+            signal.result = Some(providers::fetch_all_streaming(
+                &hidden,
+                &hidden_accounts,
+                &aliases,
+                Some(&previous),
+                |report| signal.publish(RefreshUpdate::Progress(report)),
+            ));
         });
         match worker {
             Ok(_) => {
-                self.is_refreshing = true;
-                self.refresh_queued = false;
+                self.refresh.is_refreshing = true;
+                self.refresh.refresh_queued = false;
                 self.tick_icon();
                 self.request_repaint();
             }
@@ -765,45 +825,29 @@ impl AppState {
         }
     }
 
-    fn finish_refresh(&mut self) {
-        let report = self
+    fn receive_refresh(&mut self) {
+        let update = self
             .shared_result
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let finished = self.refresh_done.swap(false, Ordering::AcqRel);
-        if let Some(report) = report {
-            let crossed = report_text::crossings(
-                self.config.alert_preset.thresholds(),
-                &self.report,
-                &report,
-                &self.config.hidden_providers,
-                &self.config.hidden_accounts,
-            );
-            self.report = report;
-            self.is_refreshing = false;
+        let Some(update) = update else { return };
+        if let Some(crossed) = self.refresh.apply(update, &mut self.report, &self.config) {
             self.last_sync_at = Some(Instant::now());
             self.alert(&crossed);
             self.schedule_reset_refresh();
+        }
+        if !self.refresh.is_refreshing {
             self.add_or_update_tray(false);
-            if self.is_visible_unminimized() {
-                if self.sizing_start_h_dip.is_none() {
-                    self.position_and_resize(Place::Keep, false);
-                }
-                self.request_repaint();
+        }
+        if self.is_visible_unminimized() {
+            if self.sizing_start_h_dip.is_none() {
+                self.position_and_resize(Place::Keep, false);
             }
-            if self.refresh_queued {
-                self.refresh_queued = false;
-                self.trigger_refresh(false);
-            }
-        } else if finished && self.is_refreshing {
-            self.is_refreshing = false;
-            self.add_or_update_tray(false);
             self.request_repaint();
-            if self.refresh_queued {
-                self.refresh_queued = false;
-                self.trigger_refresh(false);
-            }
+        }
+        if !self.refresh.is_refreshing && std::mem::take(&mut self.refresh.refresh_queued) {
+            self.trigger_refresh(false);
         }
     }
 
@@ -861,25 +905,23 @@ impl AppState {
                 (None, MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
             };
             let work = work_area(mon);
-            let margin = if anchor.is_some() {
-                0
+            let top_dock = anchor.is_some() && self.config.popup_docked_top;
+            let inset = dock_margin(dpi);
+            let margin = if anchor.is_none()
+                || top_dock
+                || anchor.is_some_and(|(_, b)| b == work.bottom - inset)
+            {
+                inset
             } else {
-                (14.0 * scale).round() as i32
+                0
             };
             let (phys_w, phys_h) = fit_popup(work, desired_w, desired_h, margin);
 
             let (x, y) = match (place, anchor) {
-                (Place::Snap(SnapPreset::BottomRight), _) => (
-                    (work.right - phys_w - margin).max(work.left + margin),
-                    (work.bottom - phys_h - margin).max(work.top + margin),
-                ),
-                (Place::Snap(SnapPreset::TopRight), _) => (
-                    (work.right - phys_w - margin).max(work.left + margin),
-                    (work.top + margin).min((work.bottom - phys_h).max(work.top)),
-                ),
-                (Place::Snap(SnapPreset::Center), _) => (
-                    work.left + ((work.right - work.left - phys_w) / 2).max(0),
-                    work.top + ((work.bottom - work.top - phys_h) / 2).max(0),
+                (Place::Snap(preset), _) => dock_position(work, phys_w, phys_h, dpi, preset),
+                (_, Some((ax, _))) if top_dock => (
+                    ax.clamp(work.left, (work.right - phys_w).max(work.left)),
+                    dock_position(work, phys_w, phys_h, dpi, SnapPreset::TopLeft).1,
                 ),
                 (_, Some((ax, bottom))) => (
                     ax.clamp(work.left, (work.right - phys_w).max(work.left)),
@@ -1041,11 +1083,26 @@ impl AppState {
         self.show_popup(from_tray);
     }
 
+    fn reset_window(&mut self) {
+        self.config.popup_pos = None;
+        self.config.popup_docked_top = false;
+        self.config.custom_height_dip = None;
+        self.config.save();
+        let prev_dpi = self.dpi();
+        self.position_and_resize(Place::Open { cursor: false }, false);
+        if (self.dpi() - prev_dpi).abs() > 0.5 {
+            self.position_and_resize(Place::Open { cursor: false }, false);
+        }
+        self.show_flash("Reset window position & size");
+    }
+
     fn snap_window(&mut self, preset: SnapPreset, label: &'static str) {
         self.position_and_resize(Place::Snap(preset), false);
         let mut r = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_ok() {
             self.config.popup_pos = Some((r.left, r.bottom));
+            self.config.popup_docked_top =
+                matches!(preset, SnapPreset::TopLeft | SnapPreset::TopRight);
             self.config.save();
         }
         self.show_flash(label);
@@ -1540,7 +1597,7 @@ impl AppState {
                 report: &self.report,
                 config: &self.config,
                 view: self.view,
-                is_refreshing: self.is_refreshing,
+                is_refreshing: self.refresh.is_refreshing,
                 autostart_enabled: self.autostart_enabled,
                 shortcut_enabled: self.shortcut_enabled,
                 scroll_y: self.scroll_y,
@@ -1771,9 +1828,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             config,
             report,
             shared_result: Arc::new(Mutex::new(None)),
-            refresh_done: Arc::new(AtomicBool::new(false)),
-            is_refreshing: false,
-            refresh_queued: false,
+            refresh: RefreshState::default(),
             view: ViewMode::Dashboard,
             autostart_enabled,
             shortcut_enabled,
@@ -1990,13 +2045,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_DATA_READY => {
-            state.finish_refresh();
+            state.receive_refresh();
             LRESULT(0)
         }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_REFRESH_ID => {
-                    state.finish_refresh();
+                    state.receive_refresh();
                     state.trigger_refresh(false);
                 }
                 TIMER_ANIM_ID => {
@@ -2009,7 +2064,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_ICON_ID => state.tick_icon(),
                 TIMER_SOON_ID => {
                     let _ = KillTimer(hwnd, TIMER_SOON_ID);
-                    state.finish_refresh();
+                    state.receive_refresh();
                     state.trigger_refresh(false);
                 }
                 TIMER_FLASH_ID => {
@@ -2049,11 +2104,11 @@ unsafe extern "system" fn wnd_proc(
                 MENU_UPDATES => open_url(hwnd, RELEASES_URL),
                 MENU_SNAP_BR => {
                     state.show_popup(false);
-                    state.snap_window(SnapPreset::BottomRight, "Snapped bottom-right");
+                    state.snap_window(SnapPreset::BottomRight, "Docked bottom-right");
                 }
                 MENU_SNAP_TR => {
                     state.show_popup(false);
-                    state.snap_window(SnapPreset::TopRight, "Snapped top-right");
+                    state.snap_window(SnapPreset::TopRight, "Docked top-right");
                 }
                 MENU_SNAP_CENTER => {
                     state.show_popup(false);
@@ -2281,15 +2336,13 @@ unsafe extern "system" fn wnd_proc(
                     state.apply_opacity();
                     state.show_flash(format!("Opacity: {}", state.config.opacity_label()));
                 }
-                k if k == u16::from(b'1') && ctrl && first => {
-                    state.snap_window(SnapPreset::BottomRight, "Snapped bottom-right");
-                }
-                k if k == u16::from(b'2') && ctrl && first => {
-                    state.snap_window(SnapPreset::TopRight, "Snapped top-right");
-                }
-                k if k == u16::from(b'3') && ctrl && first => {
-                    state.snap_window(SnapPreset::Center, "Snapped to center");
-                }
+                k if ctrl && !shift && first && (0x30..=0x34).contains(&k) => match k {
+                    0x31 => state.snap_window(SnapPreset::BottomRight, "Docked bottom-right"),
+                    0x32 => state.snap_window(SnapPreset::TopRight, "Docked top-right"),
+                    0x33 => state.snap_window(SnapPreset::TopLeft, "Docked top-left"),
+                    0x34 => state.snap_window(SnapPreset::BottomLeft, "Docked bottom-left"),
+                    _ => state.reset_window(),
+                },
                 k if k == VK_TAB.0 => state.focus_next(shift),
                 k if k == VK_RETURN.0 || k == VK_SPACE.0 => {
                     if first {
@@ -2437,11 +2490,24 @@ unsafe extern "system" fn wnd_proc(
                 .map(|()| (r.bottom - r.top) as f32 * 96.0 / state.dpi());
             LRESULT(0)
         }
+        WM_MOVING => {
+            // WM_MOVING supplies a writable screen-space RECT for this call only.
+            let proposed = lparam.0 as *mut RECT;
+            if proposed.is_null() {
+                return LRESULT(0);
+            }
+            let r = *proposed;
+            let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            *proposed = snap_edges(r, work_area(mon), state.dpi());
+            LRESULT(1)
+        }
         WM_EXITSIZEMOVE => {
             let start_h_dip = state.sizing_start_h_dip.take();
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 state.config.popup_pos = Some((r.left, r.bottom));
+                let work = work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
+                state.config.popup_docked_top = r.top == work.top + dock_margin(state.dpi());
                 let h_dip = (r.bottom - r.top) as f32 * 96.0 / state.dpi();
                 if start_h_dip.is_some_and(|h0| (h_dip - h0).abs() > 2.0) {
                     state.config.custom_height_dip =
@@ -2455,16 +2521,7 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 != HTCAPTION as usize {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            // Double-click header: reset position and custom height back to auto-fit near tray
-            state.config.popup_pos = None;
-            state.config.custom_height_dip = None;
-            state.config.save();
-            let prev_dpi = state.dpi();
-            state.position_and_resize(Place::Open { cursor: false }, false);
-            if (state.dpi() - prev_dpi).abs() > 0.5 {
-                state.position_and_resize(Place::Open { cursor: false }, false);
-            }
-            state.show_flash("Reset window position & size");
+            state.reset_window();
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -2654,10 +2711,116 @@ mod tests {
                     }]
                 })
                 .unwrap_or_default(),
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn win32_pending_progress_wakes_once_and_delivers_final() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, HWND_MESSAGE, PM_REMOVE};
+        let shared: RefreshMailbox = Arc::default();
+        // Message-only window isolates this test from the user's tray instance.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let mut signal = RefreshSignal {
+            hwnd_raw: hwnd.0 as isize,
+            shared: shared.clone(),
+            result: None,
+        };
+        std::thread::spawn(move || {
+            signal.publish(RefreshUpdate::Progress(UsageReport::empty()));
+            signal.publish(RefreshUpdate::Progress(UsageReport::empty()));
+            signal.result = Some(UsageReport::empty());
+            drop(signal);
+        })
+        .join()
+        .unwrap();
+        let mut msg = MSG::default();
+        let mut wake = || unsafe {
+            PeekMessageW(
+                &mut msg,
+                hwnd,
+                WM_APP_DATA_READY,
+                WM_APP_DATA_READY,
+                PM_REMOVE,
+            )
+            .as_bool()
+        };
+        let received = (wake(), wake());
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        assert_eq!(received, (true, false));
+        let mut slot = shared.lock().unwrap();
+        assert!(matches!(
+            slot.take(),
+            Some(RefreshUpdate::Finished(Some(_)))
+        ));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn progress_keeps_queue_and_alert_baseline_until_final_even_on_failure() {
+        let cfg = AppConfig::default();
+        let mut refresh = RefreshState {
+            is_refreshing: true,
+            refresh_queued: true,
+            baseline: None,
+        };
+        let mut shown = UsageReport::empty();
+        shown
+            .providers
+            .push(snap_with_reset(ProviderId::Claude, Some(Utc::now())));
+        let mut high = shown.clone();
+        high.providers[0].bars[0].used_percent = 100.;
+        for _ in 0..2 {
+            assert!(refresh
+                .apply(RefreshUpdate::Progress(high.clone()), &mut shown, &cfg)
+                .is_none());
+            assert!(refresh.is_refreshing && refresh.refresh_queued);
+        }
+        let alerts = refresh
+            .apply(
+                RefreshUpdate::Finished(Some(high.clone())),
+                &mut shown,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(!refresh.is_refreshing && refresh.refresh_queued);
+        refresh.is_refreshing = true;
+        assert!(refresh
+            .apply(
+                RefreshUpdate::Progress(UsageReport::empty()),
+                &mut shown,
+                &cfg
+            )
+            .is_none());
+        assert!(refresh
+            .apply(RefreshUpdate::Finished(None), &mut shown, &cfg)
+            .is_none());
+        assert_eq!(shown.providers.len(), 1);
+        refresh.is_refreshing = true;
+        assert!(refresh
+            .apply(RefreshUpdate::Finished(Some(high)), &mut shown, &cfg)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

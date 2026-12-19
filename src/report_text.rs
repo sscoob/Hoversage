@@ -319,6 +319,15 @@ fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
+fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
+    p.id.as_str().to_lowercase().contains(query)
+        || p.id.display_name().to_lowercase().contains(query)
+        || p.name.to_lowercase().contains(query)
+        || p.account_label
+            .as_deref()
+            .is_some_and(|lbl| lbl.to_lowercase().contains(query))
+}
+
 /// Filter a usage report by case-insensitive substring match on provider id, display name, or account label.
 pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageReport {
     let q = query.trim().to_lowercase();
@@ -328,14 +337,7 @@ pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageRepo
     let providers = report
         .providers
         .iter()
-        .filter(|p| {
-            p.id.as_str().to_lowercase().contains(&q)
-                || p.id.display_name().to_lowercase().contains(&q)
-                || p.name.to_lowercase().contains(&q)
-                || p.account_label
-                    .as_deref()
-                    .is_some_and(|lbl| lbl.to_lowercase().contains(&q))
-        })
+        .filter(|p| matches_provider(p, &q))
         .cloned()
         .collect();
     UsageReport {
@@ -345,9 +347,40 @@ pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageRepo
     }
 }
 
-pub fn format_history_report(days: &[(String, u64)]) -> String {
+/// The CLI has already removed hidden accounts. Never attribute
+/// legacy combined counts to an individual account.
+pub fn history_for_query(report: &UsageReport, query: Option<&str>) -> String {
+    let Some(query) = query else {
+        return format_history_report(&report.daily_tokens, None);
+    };
+    let q = query.trim().to_lowercase();
+    let matched: Vec<_> = report
+        .providers
+        .iter()
+        .filter(|p| matches_provider(p, &q) || p.key().to_lowercase().contains(&q))
+        .collect();
+    let days: Vec<_> = report
+        .daily_tokens
+        .iter()
+        .map(|(date, _)| {
+            let sum = matched
+                .iter()
+                .filter_map(|p| p.daily_tokens.iter().find(|(day, _)| day == date))
+                .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+            (date.clone(), sum)
+        })
+        .collect();
+    format_history_report(&days, Some(query))
+}
+
+fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String {
     use std::fmt::Write;
-    let mut out = String::from("Daily tokens (7 days)\n");
+    let mut out = String::from("Daily tokens (7 days)");
+    if let Some(query) = query {
+        out.push_str(" - ");
+        out.extend(query.chars().filter(|c| !c.is_control()));
+    }
+    out.push('\n');
     let max = days.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
     let mut total = 0u128;
     for (date, tokens) in days {
@@ -745,6 +778,7 @@ mod tests {
                     detail: None,
                 })
                 .collect(),
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: Utc::now(),
@@ -759,16 +793,38 @@ mod tests {
     }
 
     #[test]
+    fn history_sums_only_matching_accounts_by_date() {
+        let mut all = report(vec![]);
+        all.daily_tokens = (1..=7).map(|i| (format!("2026-01-0{i}"), 999)).collect();
+        for (id, key, amount) in [
+            (ProviderId::Claude, "work", 4),
+            (ProviderId::Claude, "home", 9),
+            (ProviderId::Kiro, "alt", 7),
+        ] {
+            let mut p = snap(id, ProviderStatus::Connected, &[]);
+            p.account_id = Some(key.into());
+            p.daily_tokens = vec![("2026-01-07".into(), amount), ("2026-01-01".into(), 1)];
+            all.providers.push(p);
+        }
+        for (query, total) in [("cLaUdE", 15), ("work", 5), ("none", 0)] {
+            let chart = history_for_query(&all, Some(query));
+            assert!(chart.starts_with(&format!("Daily tokens (7 days) - {query}")));
+            assert!(chart.contains(&format!("7-day total: {total}  |")));
+        }
+        assert!(history_for_query(&all, None).contains("7-day total: 6993"));
+    }
+
+    #[test]
     fn history_chart_scales_bars_and_counts_missing_days_in_average() {
         let days = [0, 1, 0, 1200, 0, 0, 2].map(|v| ("2026-01-01".to_string(), v));
-        let chart = format_history_report(&days);
+        let chart = format_history_report(&days, None);
         assert!(chart.is_ascii());
         let lines: Vec<_> = chart.lines().collect();
         assert!(!lines[1].contains('#'));
         assert_eq!(lines[2].matches('#').count(), 1);
         assert!(lines[4].ends_with("########################  1.2K"));
         assert_eq!(lines[8], "7-day total: 1203  |  Daily average: 171");
-        assert!(format_history_report(&[]).ends_with("Daily average: 0"));
+        assert!(format_history_report(&[], None).ends_with("Daily average: 0"));
     }
 
     #[test]

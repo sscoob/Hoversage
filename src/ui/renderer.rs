@@ -419,7 +419,9 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("/  or  Ctrl + F", "Filter providers"),
     ("Ctrl + S", "Export CSV snapshot"),
     ("Ctrl + C", "Copy full usage summary"),
-    ("Ctrl + 1 / 2 / 3", "Snap bottom-right, top-right, center"),
+    ("Ctrl + 1 / 2", "Dock bottom-right / top-right"),
+    ("Ctrl + 3 / 4", "Dock top-left / bottom-left"),
+    ("Ctrl + 0", "Reset position and fit height"),
     ("S", "Open or close Settings"),
     ("?", "Show or hide shortcuts"),
     ("Esc", "Clear filter, leave view, or hide to tray"),
@@ -2793,20 +2795,52 @@ impl D2dRenderer {
                     row_y += row_step;
                 }
 
-                // Footer lines (suppressed in compact mode when bars are already present)
-                for (line, foot_text) in
-                    card_footer_lines(provider, compact, state.config.token_period)
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
+                for (
+                    line,
+                    FooterLine {
+                        text: mut foot_text,
+                        trend,
+                    },
+                ) in card_footer_lines(provider, compact, state.config.token_period)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
                 {
                     let ftop = row_y + 1.0 + line as f32 * 16.0;
-                    let foot_r = D2D_RECT_F {
+                    let mut foot_r = D2D_RECT_F {
                         left: inner_l,
                         top: ftop,
                         right: inner_r,
                         bottom: ftop + 16.0,
                     };
+                    if let Some(bars) = trend {
+                        let width = self.measure_text_width(&foot_text, &self.fmt_small);
+                        if let Some(rects) = inline_trend_rects(foot_r, width, bars) {
+                            // Reserve the same slot during hover so the bars never move.
+                            foot_r.right = rects[0].left - 8.0;
+                            let hovered = rects
+                                .iter()
+                                .position(|&r| !folding && is_hovered(body_hover, r));
+                            for (i, rect) in rects.into_iter().enumerate() {
+                                let fade = self.anim.borrow_mut().hover(
+                                    HoverKey::AccountTrend(akey, i),
+                                    hovered == Some(i),
+                                    state.reduced_motion,
+                                );
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect,
+                                        radiusX: 1.0,
+                                        radiusY: 1.0,
+                                    },
+                                    b.set_scratch(mix(pal.text_muted, pal.accent, fade)),
+                                );
+                            }
+                            if let Some(i) = hovered {
+                                foot_text = trend_label(&provider.daily_tokens[i], i == 6);
+                            }
+                        }
+                    }
                     let console_link = provider.id == ProviderId::MistralVibe
                         && provider.status == ProviderStatus::Connected
                         && line == 0;
@@ -3921,6 +3955,23 @@ fn trend_rects(start: f32, bottom: f32, heights: [f32; 7]) -> [D2D_RECT_F; 7] {
     })
 }
 
+fn inline_trend_rects(row: D2D_RECT_F, text_width: f32, bars: [f32; 7]) -> Option<[D2D_RECT_F; 7]> {
+    let start = row.right - 39.0;
+    if start < row.left + text_width.ceil().max(110.0) + 8.0 {
+        return None;
+    }
+    let bottom = row.bottom - 2.0;
+    Some(std::array::from_fn(|i| {
+        let left = start + 6.0 * i as f32;
+        D2D_RECT_F {
+            left,
+            right: left + 3.0,
+            top: bottom - (bars[i] * 0.75).round(),
+            bottom,
+        }
+    }))
+}
+
 fn trend_label((date, count): &(String, u64), today: bool) -> String {
     let day = if today {
         "Today".to_owned()
@@ -4102,41 +4153,54 @@ fn format_share_legend(breakdown: &TotalTokensBreakdown) -> String {
     out
 }
 
+struct FooterLine {
+    text: String,
+    trend: Option<[f32; 7]>,
+}
+
 fn card_footer_lines(
     p: &ProviderSnapshot,
     compact: bool,
     period: TokenPeriod,
-) -> [Option<String>; 2] {
-    if compact && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
+) -> [Option<FooterLine>; 2] {
+    let trend = sparkline(&p.daily_tokens);
+    let has_trend = trend.is_some();
+    if compact && !has_trend && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
         return [None, None];
     }
-    let tokens = p.local_tokens.as_ref().and_then(|tok| {
-        tok.has_any().then(|| match period {
-            TokenPeriod::Today => format!(
-                "Today {} tok · 7d {} · 30d {}",
-                format_tokens(tok.today_tokens),
-                format_tokens(tok.week_tokens),
-                format_tokens(tok.month_tokens),
-            ),
-            TokenPeriod::Week => format!(
-                "7d {} tok · Today {} · 30d {}",
-                format_tokens(tok.week_tokens),
-                format_tokens(tok.today_tokens),
-                format_tokens(tok.month_tokens),
-            ),
-            TokenPeriod::Month => format!(
-                "30d {} tok · 7d {} · Today {}",
-                format_tokens(tok.month_tokens),
-                format_tokens(tok.week_tokens),
-                format_tokens(tok.today_tokens),
-            ),
+    let tokens = p
+        .local_tokens
+        .as_ref()
+        .and_then(|tok| {
+            tok.has_any().then(|| match period {
+                TokenPeriod::Today => format!(
+                    "Today {} tok · 7d {} · 30d {}",
+                    format_tokens(tok.today_tokens),
+                    format_tokens(tok.week_tokens),
+                    format_tokens(tok.month_tokens),
+                ),
+                TokenPeriod::Week => format!(
+                    "7d {} tok · Today {} · 30d {}",
+                    format_tokens(tok.week_tokens),
+                    format_tokens(tok.today_tokens),
+                    format_tokens(tok.month_tokens),
+                ),
+                TokenPeriod::Month => format!(
+                    "30d {} tok · 7d {} · Today {}",
+                    format_tokens(tok.month_tokens),
+                    format_tokens(tok.week_tokens),
+                    format_tokens(tok.today_tokens),
+                ),
+            })
         })
-    });
+        .or_else(|| has_trend.then(|| "7d trend".to_owned()))
+        .map(|text| FooterLine { text, trend });
+    let note = p.note.clone().map(|text| FooterLine { text, trend: None });
     match p.status {
-        ProviderStatus::Error => [p.note.clone(), None],
-        ProviderStatus::Expired | ProviderStatus::Stale => [p.note.clone(), tokens],
-        _ if p.id == ProviderId::RooCode => [tokens, p.note.clone()],
-        _ => [tokens.or_else(|| p.note.clone()), None],
+        ProviderStatus::Error if !has_trend => [note, None],
+        ProviderStatus::Error | ProviderStatus::Expired | ProviderStatus::Stale => [note, tokens],
+        _ if p.id == ProviderId::RooCode => [tokens, note],
+        _ => [tokens.or(note), None],
     }
 }
 
@@ -4229,6 +4293,7 @@ mod tests {
                 resets_at: None,
                 detail: None,
             }],
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: now,
@@ -4376,6 +4441,7 @@ mod tests {
                 resets_at: Some(now + chrono::Duration::minutes(reset_mins)),
                 detail: None,
             }],
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: now,
@@ -4469,6 +4535,7 @@ mod tests {
                 plan: None,
                 badge: None,
                 bars: Vec::new(),
+                daily_tokens: Vec::new(),
                 local_tokens: None,
                 note: Some(note.into()),
                 fetched_at: Utc::now(),
@@ -4640,6 +4707,7 @@ mod tests {
                     resets_at: None,
                     detail: None,
                 }],
+                daily_tokens: Vec::new(),
                 local_tokens: None,
                 note: None,
                 fetched_at: now,
@@ -4803,6 +4871,7 @@ mod tests {
                 resets_at: None,
                 detail: None,
             }],
+            daily_tokens: Vec::new(),
             local_tokens: None,
             note: None,
             fetched_at: now,
@@ -4849,6 +4918,7 @@ mod tests {
                     resets_at: None,
                     detail: None,
                 }],
+                daily_tokens: Vec::new(),
                 local_tokens: None,
                 note: None,
                 fetched_at: now,
@@ -4922,6 +4992,7 @@ mod tests {
             plan: None,
             badge: None,
             bars: Vec::new(),
+            daily_tokens: Vec::new(),
             local_tokens: Some(TokenSummary {
                 today_tokens: today,
                 week_tokens: week,
@@ -5051,6 +5122,7 @@ mod tests {
                     resets_at: reset_mins.map(|m| now + chrono::Duration::minutes(m)),
                     detail: None,
                 }],
+                daily_tokens: Vec::new(),
                 local_tokens: Some(TokenSummary {
                     today_tokens: today,
                     week_tokens: week,
@@ -5067,7 +5139,7 @@ mod tests {
             daily_tokens: Vec::new(),
             updated_at: now,
         };
-        let multi_report = UsageReport {
+        let mut multi_report = UsageReport {
             providers: vec![
                 mk_tok(ProviderId::Claude, 480_000, 2_000_000, 88.0, Some(14)),
                 mk_tok(ProviderId::Antigravity, 390_000, 1_500_000, 96.0, Some(5)),
@@ -5081,6 +5153,19 @@ mod tests {
                 .collect(),
             updated_at: now,
         };
+
+        for p in &mut multi_report.providers {
+            p.daily_tokens = multi_report.daily_tokens.clone();
+        }
+        assert!(inline_trend_rects(
+            D2D_RECT_F {
+                right: 200.,
+                ..Default::default()
+            },
+            154.,
+            [1.; 7]
+        )
+        .is_none());
 
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
             for compact_mode in [false, true] {
@@ -5215,6 +5300,48 @@ mod tests {
                         assert_eq!(pixel(start + 2, baseline - 1), accent);
                         assert_ne!(pixel(start + 56, baseline - 1), accent);
                         capture_frame(&surface, &format!("hover-{theme:?}-{compact_mode}"));
+                        let card_top = baseline
+                            + 7
+                            + if compact_mode {
+                                COMPACT_CARD_GAP
+                            } else {
+                                CARD_GAP
+                            } as usize;
+                        let bottom = card_top + if compact_mode { 77 } else { 91 };
+                        let left = width as usize - PAD_X as usize - 12 - 39;
+                        for i in 0..7 {
+                            let x = left + 6 * i;
+                            assert_ne!(pixel(x + 1, bottom - 1), pixel(x + 4, bottom - 1));
+                            let pointer = UiState {
+                                hover_point: Some(((x + 1) as f32, (bottom - 1) as f32)),
+                                ..base_state
+                            };
+                            let frame = renderer
+                                .render(surface.mem_dc, width, height, 96., &pointer)
+                                .unwrap();
+                            assert_eq!(pixel(x + 1, bottom - 1), accent);
+                            assert!(!frame.animating && !frame.ambient);
+                            assert_eq!(frame.content_height, measured);
+                            if i == 6 {
+                                capture_frame(
+                                    &surface,
+                                    &format!("inline-{theme:?}-{compact_mode}"),
+                                );
+                                let idle = renderer
+                                    .render(
+                                        surface.mem_dc,
+                                        width,
+                                        height,
+                                        96.,
+                                        &UiState {
+                                            reduced_motion: false,
+                                            ..pointer
+                                        },
+                                    )
+                                    .unwrap();
+                                assert!(!idle.animating && !idle.ambient);
+                            }
+                        }
                     }
                     assert!(!outcome.animating && !outcome.ambient);
                     let unique: std::collections::HashSet<_> =

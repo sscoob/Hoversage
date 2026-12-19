@@ -245,6 +245,7 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                     plan: None,
                     badge: None,
                     bars: vec![],
+                    daily_tokens: Vec::new(),
                     local_tokens: None,
                     note: None,
                     fetched_at: Utc::now(),

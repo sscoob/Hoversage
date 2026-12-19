@@ -234,6 +234,8 @@ pub struct AppConfig {
     pub hidden_providers: HashSet<ProviderId>,
     /// Window anchor (left, bottom) in physical pixels.
     pub popup_pos: Option<(i32, i32)>,
+    /// Keep a top dock fixed while auto-fit changes the height.
+    pub popup_docked_top: bool,
     /// Follow the Windows app theme (`theme` then holds the resolved light/dark mode).
     /// Missing in older configs, where the saved theme was an explicit choice.
     #[serde(default)]
@@ -307,6 +309,7 @@ impl Default for AppConfig {
             show_disconnected: false,
             hidden_providers: HashSet::new(),
             popup_pos: None,
+            popup_docked_top: false,
             theme_follows_system: true,
             limit_alerts: true,
             alert_preset: AlertPreset::default(),
@@ -583,6 +586,16 @@ mod tests {
             assert!(!restored.toggle_pinned_account("codex:work"));
             assert!(restored.pinned_accounts.is_empty());
         }
+    }
+
+    #[test]
+    fn docked_top_and_negative_monitor_anchor_round_trip() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"popup_pos":[-1830,521]}"#).unwrap();
+        assert!(!cfg.popup_docked_top);
+        cfg.popup_docked_top = true;
+        let saved: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.popup_pos, Some((-1830, 521)));
+        assert!(saved.popup_docked_top);
     }
 
     #[test]

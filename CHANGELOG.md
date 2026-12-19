@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-19
+
+### Added
+
+- **Streaming / Incremental Parallel Provider Refresh (`providers/mod.rs`, `tray.rs`):**
+  - Added `fetch_all_streaming` running provider probes in parallel and streaming partial merged `UsageReport` updates to the UI (coalesced at ~150ms) so fast local and API providers appear almost immediately instead of waiting on slower headless probes.
+  - Finalizes `last_good.json`, stale-account pruning, daily history persistence, and Windows limit alert checks strictly once on final completion — preventing duplicate notifications or premature `is_refreshing` clears.
+- **Per-Account 7-Day Token History, Inline Card Sparklines & `--history --provider` (`history.rs`, `types.rs`, `renderer.rs`, `anim.rs`, `main.rs`, `report_text.rs`):**
+  - Upgraded `daily_tokens.json` with full backward-compatible migration from `v0.18.0` flat format to track both combined daily totals and per-account monotonic daily totals (30-day retention, file-locked atomic writes).
+  - Rendered whisper-thin inline 7-bar sparklines right beside each provider card's token summary line (Dark/Light, Standard/Compact) with smooth accent hover highlighting and live day + token readouts (`Today · 47.0M`, `Dec 17 · 12.4M`), settling cleanly to `0%` idle CPU.
+  - Extended `hoversage --history --provider <QUERY>` to filter and aggregate the 7-day ASCII trend chart for matching providers/accounts.
+- **Multi-Monitor Magnetic Edge Snapping & Instant Corner Docking (`win_util.rs`, `tray.rs`, `config.rs`, `renderer.rs`):**
+  - Added DPI-aware 14-DIP magnetic edge snapping with 12-DIP margins on the active monitor work area during window drag.
+  - Added instant corner-dock shortcuts (`Ctrl+1` bottom-right, `Ctrl+2` top-right, `Ctrl+3` top-left, `Ctrl+4` bottom-left, `Ctrl+0` reset auto-fit) with top-dock anchor tracking, toast confirmation, and `?` Shortcuts sheet documentation.
+- **Test Coverage:** Expanded test suite to `180` unit tests + `1` CLI capture integration test (`181` total).
+
 ## [0.19.0] - 2026-12-19
 
 ### Added

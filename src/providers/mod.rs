@@ -23,7 +23,7 @@ use std::{
     io::Read,
     path::Path,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::Agent;
 
@@ -138,6 +138,7 @@ fn snapshot(id: ProviderId) -> ProviderSnapshot {
         plan: None,
         badge: None,
         bars: vec![],
+        daily_tokens: Vec::new(),
         local_tokens: None,
         note: None,
         fetched_at: Utc::now(),
@@ -155,6 +156,7 @@ fn snapshot_account(id: ProviderId, account_id: String, display_name: String) ->
         plan: None,
         badge: None,
         bars: vec![],
+        daily_tokens: Vec::new(),
         local_tokens: None,
         note: None,
         fetched_at: Utc::now(),
@@ -340,7 +342,11 @@ pub fn cached_report(
     }
     let updated_at = providers.iter().map(|s| s.fetched_at).min()?;
     Some(UsageReport {
-        daily_tokens: crate::history::week(chrono::Local::now().date_naive(), None),
+        daily_tokens: crate::history::week(
+            chrono::Local::now().date_naive(),
+            &mut providers,
+            false,
+        ),
         providers,
         updated_at,
     })
@@ -441,49 +447,118 @@ struct ProbeBatch {
     items: Vec<(ProviderSnapshot, bool)>,
 }
 
+fn partial_report(
+    ids: &[ProviderId],
+    batches: &HashMap<ProviderId, ProbeBatch>,
+    old: &UsageReport,
+) -> UsageReport {
+    let mut providers = Vec::new();
+    for id in ids {
+        let prior = old.providers.iter().filter(|p| p.id == *id);
+        let Some(batch) = batches.get(id) else {
+            providers.extend(prior.cloned());
+            continue;
+        };
+        // Replace the entire account group, preserving the previous week's
+        // chart until the final pass has recorded today's samples.
+        for (p, _) in &batch.items {
+            let mut p = p.clone();
+            if let Some(saved) = prior.clone().find(|q| q.account_id == p.account_id) {
+                p.daily_tokens.clone_from(&saved.daily_tokens);
+            }
+            providers.push(p);
+        }
+    }
+    UsageReport {
+        providers,
+        daily_tokens: old.daily_tokens.clone(),
+        updated_at: old.updated_at,
+    }
+}
+
+/// Collect in completion order but publish in registry order. A fixed deadline
+/// flushes even when the remaining workers are blocked on network timeouts.
+fn collect_probes(
+    ids: &[ProviderId],
+    previous: Option<&UsageReport>,
+    mut progress: impl FnMut(UsageReport),
+    run: impl Fn(ProviderId) -> (bool, Vec<(ProviderSnapshot, bool)>) + Sync,
+) -> Vec<ProbeBatch> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let mut batches = HashMap::new();
+    std::thread::scope(|scope| {
+        let (tx, rx) = channel();
+        for &id in ids {
+            let tx = tx.clone();
+            let run = &run;
+            scope.spawn(move || {
+                let (probed, items) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(id)))
+                        .unwrap_or_else(|_| {
+                            let mut s = snapshot(id);
+                            s.status = ProviderStatus::Error;
+                            s.note = Some("Provider check failed".into());
+                            (false, vec![(s, false)])
+                        });
+                let _ = tx.send(ProbeBatch { id, probed, items });
+            });
+        }
+        drop(tx);
+        let mut deadline: Option<Instant> = None;
+        while batches.len() < ids.len() {
+            let next = match deadline {
+                Some(end) => rx.recv_timeout(end.saturating_duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match next {
+                Ok(batch) => {
+                    batches.insert(batch.id, batch);
+                    if previous.is_some() {
+                        deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    deadline = None;
+                    if let Some(old) = previous {
+                        progress(partial_report(ids, &batches, old));
+                    }
+                }
+            }
+        }
+    });
+    ids.iter().filter_map(|id| batches.remove(id)).collect()
+}
+
 /// Check every provider except `skip` and `skip_accounts` (hidden in Settings: never read or contacted).
 pub fn fetch_all(
     skip: &HashSet<ProviderId>,
     skip_accounts: &HashSet<String>,
     aliases: &HashMap<String, Vec<String>>,
 ) -> UsageReport {
+    fetch_all_streaming(skip, skip_accounts, aliases, None, |_| {})
+}
+
+/// Progress is display-only. The return value is the sole completed report.
+pub fn fetch_all_streaming(
+    skip: &HashSet<ProviderId>,
+    skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+    previous: Option<&UsageReport>,
+    progress: impl FnMut(UsageReport),
+) -> UsageReport {
     let a = agent();
     let home = dirs::home_dir();
-    let results = std::thread::scope(|scope| {
-        let jobs: Vec<_> = ProviderId::all()
-            .iter()
-            .filter(|id| !skip.contains(id))
-            .map(|&id| {
-                (
-                    id,
-                    scope.spawn({
-                        let a = &a;
-                        let home = &home;
-                        move || {
-                            home.as_ref().map_or_else(
-                                || (false, vec![(snapshot(id), false)]),
-                                |p| (true, probe(id, a, p, skip_accounts, aliases)),
-                            )
-                        }
-                    }),
-                )
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|(id, j)| match j.join() {
-                Ok((probed, items)) => ProbeBatch { id, probed, items },
-                Err(_) => {
-                    let mut s = snapshot(id);
-                    s.status = ProviderStatus::Error;
-                    s.note = Some("Provider check failed".into());
-                    ProbeBatch {
-                        id,
-                        probed: false,
-                        items: vec![(s, false)],
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
+    let ids: Vec<_> = ProviderId::all()
+        .iter()
+        .copied()
+        .filter(|id| !skip.contains(id))
+        .collect();
+    let results = collect_probes(&ids, previous, progress, |id| {
+        home.as_ref().map_or_else(
+            || (false, vec![(snapshot(id), false)]),
+            |p| (true, probe(id, &a, p, skip_accounts, aliases)),
+        )
     });
     let mut cache_changed = false;
     let mut providers = Vec::new();
@@ -510,13 +585,8 @@ pub fn fetch_all(
     }
     let updated_at = Utc::now();
     let today = updated_at.with_timezone(&chrono::Local).date_naive();
-    let total = providers
-        .iter()
-        .filter(|p| p.fetched_at.with_timezone(&chrono::Local).date_naive() == today)
-        .filter_map(|p| p.local_tokens.as_ref())
-        .fold(0u64, |sum, t| sum.saturating_add(t.today_tokens));
     UsageReport {
-        daily_tokens: crate::history::week(today, Some(total)),
+        daily_tokens: crate::history::week(today, &mut providers, true),
         providers,
         updated_at,
     }
@@ -524,6 +594,109 @@ pub fn fetch_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_flushes_before_slow_probe_and_returns_once_in_registry_order() {
+        use std::sync::mpsc;
+        let ids = [ProviderId::Claude, ProviderId::Codex];
+        let mut old = UsageReport::empty();
+        old.providers.push(snapshot(ids[0]));
+        old.providers
+            .push(snapshot_account(ids[1], "gone".into(), "Gone".into()));
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let mut frames = Vec::new();
+        let batches = collect_probes(
+            &ids,
+            Some(&old),
+            |frame| {
+                frames.push(frame);
+                release.send(()).unwrap();
+            },
+            |id| {
+                if id == ids[0] {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                let mut p = snapshot(id);
+                p.status = ProviderStatus::Connected;
+                (true, vec![(p, true)])
+            },
+        );
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.providers.len(), 2);
+        assert_eq!(frame.providers[0].status, ProviderStatus::NotDetected);
+        assert_eq!(frame.providers[1].account_id, None);
+        assert_eq!(frame.providers[1].status, ProviderStatus::Connected);
+        assert_eq!(batches.iter().map(|b| b.id).collect::<Vec<_>>(), ids);
+        assert!(batches
+            .iter()
+            .all(|b| b.probed && b.items[0].0.status == ProviderStatus::Connected));
+        let fast = collect_probes(
+            &ids[..1],
+            Some(&old),
+            |_| panic!("redundant progress"),
+            |id| (true, vec![(snapshot(id), false)]),
+        );
+        assert_eq!(fast.len(), 1);
+        assert!(collect_probes(&[], None, |_| panic!(), |_| unreachable!()).is_empty());
+    }
+
+    #[test]
+    fn delayed_probes_merge_in_order_without_dropping_pending_accounts() {
+        use std::sync::mpsc;
+        let ids = [ProviderId::Claude, ProviderId::Codex, ProviderId::Kiro];
+        let mut old = UsageReport::empty();
+        old.providers
+            .push(snapshot_account(ids[0], "kept".into(), "Kept".into()));
+        old.providers.push(snapshot(ids[1]));
+        old.providers[1]
+            .daily_tokens
+            .push(("2026-12-17".into(), 42));
+        let (first, after_first) = mpsc::channel();
+        let (second, after_second) = mpsc::channel();
+        let gates = [Mutex::new(after_second), Mutex::new(after_first)];
+        let mut frames = Vec::new();
+        let batches = collect_probes(
+            &ids,
+            Some(&old),
+            |frame| {
+                frames.push(frame);
+                if frames.len() == 1 {
+                    first.send(()).unwrap();
+                } else {
+                    second.send(()).unwrap();
+                }
+            },
+            |id| {
+                if let Some(i) = ids[..2].iter().position(|&v| v == id) {
+                    gates[i]
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                let mut p = snapshot(id);
+                p.status = ProviderStatus::Connected;
+                (true, vec![(p, true)])
+            },
+        );
+        assert_eq!(frames.len(), 2);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.providers[0].key(), "claude:kept");
+            assert_eq!(
+                frame.providers[1].daily_tokens,
+                old.providers[1].daily_tokens
+            );
+            assert_eq!(frame.providers[2].status, ProviderStatus::Connected);
+            assert_eq!(frame.live_count(&HashSet::new(), &HashSet::new()), i + 1);
+        }
+        assert!(batches.iter().all(|b| b.probed));
+        assert_eq!(batches[0].items[0].0.key(), "claude");
+    }
+
     #[test]
     fn registry_round_trips_settings_cache_and_distinct_defaults() {
         let mut cache = HashMap::new();
