@@ -236,6 +236,7 @@ fn bars_eq(a: &[UsageBar], b: &[UsageBar]) -> bool {
             x.label == y.label
                 && x.used_percent.to_bits() == y.used_percent.to_bits()
                 && x.resets_at == y.resets_at
+                && x.window_seconds == y.window_seconds
                 && x.detail == y.detail
         })
 }
@@ -368,6 +369,17 @@ fn fetch_t3_profile(
         s.local_tokens = Some(tok);
     }
     let expected = profile_expected_email(&profile.dir);
+    // Fast path: reuse an already-running T3 Code `agy` daemon for this profile (`cli_*.json` / `hub_*.json`).
+    if daemon_quota(
+        a,
+        &profile.dir.join("antigravity-acp/daemon"),
+        expected.as_deref(),
+        s,
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
     if profile.is_primary {
         if let Some(email) = expected.as_deref() {
             if desktop_quota(a, home, Some(email), s).is_some() {
@@ -537,24 +549,46 @@ fn ls_quota(
     true
 }
 
-fn desktop_quota(
+fn is_daemon_discovery_file(name: &str) -> bool {
+    (name.starts_with("hub_") || name.starts_with("cli_")) && name.ends_with(".json")
+}
+
+fn find_pid_hub_file(daemon_dir: &Path, pid: u32) -> Option<(PathBuf, Hub)> {
+    let dir = fs::read_dir(daemon_dir).ok()?;
+    let mut files: Vec<_> = dir
+        .flatten()
+        .filter(|f| is_daemon_discovery_file(&f.file_name().to_string_lossy()))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
+    for file in files {
+        let path = file.path();
+        let Some(hub) = read(&path).and_then(|v| serde_json::from_value::<Hub>(v).ok()) else {
+            continue;
+        };
+        if hub.pid == pid && hub.http_port != 0 {
+            return Some((path, hub));
+        }
+    }
+    None
+}
+
+fn daemon_quota(
     a: &Agent,
-    home: &Path,
+    daemon_dir: &Path,
     expected_email: Option<&str>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
-    let dir = fs::read_dir(home.join(".gemini/antigravity/daemon")).ok()?;
-    // Closed hubs leave discovery files behind. Only send the hub credential
-    // to the loopback listener still owned by that file's process.
-    let listeners = netstat()?;
+    let dir = fs::read_dir(daemon_dir).ok()?;
     let mut files: Vec<_> = dir
         .flatten()
-        .filter(|f| {
-            let name = f.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("hub_") && name.ends_with(".json")
-        })
+        .filter(|f| is_daemon_discovery_file(&f.file_name().to_string_lossy()))
         .collect();
+    if files.is_empty() {
+        return None;
+    }
+    // Closed hubs/CLIs leave discovery files behind. Only send the credential
+    // to the loopback listener still owned by that file's process.
+    let listeners = netstat()?;
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     for file in files {
         let Some(hub) = read(&file.path()).and_then(|v| serde_json::from_value::<Hub>(v).ok())
@@ -565,13 +599,22 @@ fn desktop_quota(
             continue;
         }
         let addr = format!("127.0.0.1:{}", hub.http_port);
-        if owns_listener(&listeners, &addr, hub.pid)
-            && ls_quota(a, &addr, Some(&hub.csrf_token), expected_email, s)
+        let csrf = (!hub.csrf_token.is_empty()).then_some(hub.csrf_token.as_str());
+        if owns_listener(&listeners, &addr, hub.pid) && ls_quota(a, &addr, csrf, expected_email, s)
         {
             return Some(());
         }
     }
     None
+}
+
+fn desktop_quota(
+    a: &Agent,
+    home: &Path,
+    expected_email: Option<&str>,
+    s: &mut ProviderSnapshot,
+) -> Option<()> {
+    daemon_quota(a, &home.join(".gemini/antigravity/daemon"), expected_email, s)
 }
 
 /// Newest Antigravity CLI (`agy`), as installed by T3 Code or on PATH.
@@ -723,10 +766,13 @@ fn spawn_agy_quota(
     if force_file_storage {
         // Force agy's composite_token_storage to read `<gemini_dir>/<app_data_dir>/antigravity-oauth-token`
         // instead of the shared Windows Credential Manager (`gemini:antigravity`) entry.
-        cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        // agy 1.6.1+ checks `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`; older builds check `AGY_ACP_FORCE_FILE_STORAGE`.
+        cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
             .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
     } else {
-        cmd.env_remove("AGY_ACP_FORCE_FILE_STORAGE")
+        cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .env_remove("AGY_ACP_FORCE_FILE_STORAGE")
             .env_remove("SSH_CONNECTION")
             .env_remove("SSH_CLIENT")
             .env_remove("SSH_TTY");
@@ -746,21 +792,45 @@ fn spawn_agy_quota(
         ).as_bytes())
         .ok()?;
     stdin.flush().ok()?;
+    let daemon_dir = gemini_dir.join(app_data_dir).join("daemon");
+    let mut own_hub_file: Option<PathBuf> = None;
+    let mut found = None;
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(25) {
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(350));
         if matches!(h.child.try_wait(), Ok(Some(_))) {
-            return None;
+            break;
         }
-        let listeners = netstat()?;
-        for addr in listening(&listeners, pid) {
-            if ls_quota(a, &addr, None, expected_email, s) {
-                drop(stdin);
-                return Some(());
+        // agy 1.6.1+ writes `<gemini_dir>/<app_data_dir>/daemon/cli_<port>.json` with a mandatory CSRF token.
+        if let Some((path, hub)) = find_pid_hub_file(&daemon_dir, pid) {
+            own_hub_file = Some(path);
+            let addr = format!("127.0.0.1:{}", hub.http_port);
+            let csrf = (!hub.csrf_token.is_empty()).then_some(hub.csrf_token.as_str());
+            if ls_quota(a, &addr, csrf, expected_email, s) {
+                found = Some(());
+                break;
+            }
+            continue;
+        }
+        // Fallback for older agy builds that expose an unauthenticated loopback listener without a discovery file.
+        if let Some(listeners) = netstat() {
+            for addr in listening(&listeners, pid) {
+                if ls_quota(a, &addr, None, expected_email, s) {
+                    found = Some(());
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
             }
         }
     }
-    None
+    drop(stdin);
+    drop(h);
+    if let Some(path) = own_hub_file {
+        let _ = fs::remove_file(path);
+    }
+    found
 }
 
 fn agy_scratch_dir() -> Option<std::path::PathBuf> {
@@ -900,18 +970,20 @@ fn summary_bars(data: &Value) -> Vec<UsageBar> {
         let Some(buckets) = group["buckets"].as_array() else {
             continue;
         };
-        for (window, label) in [("5h", "5h"), ("weekly", "Weekly")] {
+        for (window, label, window_secs) in [("5h", "5h", 5 * 3600i64), ("weekly", "Weekly", 7 * 86400i64)] {
             if let Some((fraction, reset)) = buckets.iter().find_map(|v| {
                 if v["window"] != window || v["disabled"] == true {
                     return None;
                 }
                 Some((number(&v["remainingFraction"])?, epoch(&v["resetTime"])))
             }) {
-                bars.push(bar(
+                let mut b = bar(
                     &format!("{family} · {label}"),
                     (1. - fraction) * 100.,
                     reset,
-                ));
+                );
+                b.window_seconds = Some(window_secs);
+                bars.push(b);
             }
         }
     }
@@ -1402,6 +1474,44 @@ mod tests {
             profile_expected_email(&root).as_deref(),
             Some("divy@example.com")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_discovery_finds_cli_and_hub_files_by_pid_with_csrf() {
+        assert!(is_daemon_discovery_file("cli_56093.json"));
+        assert!(is_daemon_discovery_file("hub_12345.json"));
+        assert!(!is_daemon_discovery_file("other.json"));
+        assert!(!is_daemon_discovery_file("cli_56093.txt"));
+
+        let root = std::env::temp_dir().join(format!(
+            "hs-ag-daemon-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("cli_56091.json"),
+            json!({"pid": 1111, "httpPort": 56091, "csrfToken": "tok-a"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("cli_56092.json"),
+            json!({"pid": 2222, "httpPort": 0, "csrfToken": "tok-zero"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("cli_56093.json"),
+            json!({"pid": 3333, "httpPort": 56093, "csrfToken": "tok-live"}).to_string(),
+        )
+        .unwrap();
+
+        let (path, hub) = find_pid_hub_file(&root, 3333).expect("matches live cli discovery");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("cli_56093.json"));
+        assert_eq!(hub.http_port, 56093);
+        assert_eq!(hub.csrf_token, "tok-live");
+        assert!(find_pid_hub_file(&root, 2222).is_none());
+        assert!(find_pid_hub_file(&root, 9999).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

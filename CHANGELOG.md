@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-19
+
+### Fixed
+
+- **Antigravity Stuck on `Cached` with `agy.exe 1.6.1+` (`providers/antigravity.rs`):**
+  - `agy.exe 1.6.1+` began writing CSRF-protected `daemon/cli_<port>.json` discovery files and rejecting unauthenticated local RPCs with `401 Unauthorized`, while checking `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for per-profile file storage.
+  - Added fast-path reuse of already-running T3 Code profile `cli_*.json` / `hub_*.json` daemons with `owns_listener` + CSRF + `expected_email` verification (<50ms when already running).
+  - Updated headless `spawn_agy_quota` to set both `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_TOKEN_STORAGE=1` (and remove both in standalone mode), read `cli_<port>.json` for the child PID's CSRF token, fall back cleanly for older `agy` versions, and delete its ephemeral discovery file on exit.
+  - Added exact `window_seconds` (`5h` / `7d`) to `summary_bars` and included `window_seconds` in `bars_eq`, dropping full 5-account live sync from 76s (4 stuck on Cached) to ~10s with all 5 accounts live (`[ok]`).
+- **Test Coverage:** Expanded test suite to `165` unit tests + `1` CLI capture integration test (`166` total).
+
 ## [0.18.0] - 2026-12-19
 
 ### Added
