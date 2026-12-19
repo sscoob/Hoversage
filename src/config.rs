@@ -5,6 +5,45 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertPreset {
+    #[default]
+    Standard,
+    Early,
+    Critical,
+    Exhausted,
+}
+
+impl AlertPreset {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Standard => Self::Early,
+            Self::Early => Self::Critical,
+            Self::Critical => Self::Exhausted,
+            Self::Exhausted => Self::Standard,
+        }
+    }
+
+    pub fn thresholds(self) -> &'static [f64] {
+        match self {
+            Self::Standard => &[80.0, 95.0, 100.0],
+            Self::Early => &[70.0, 90.0, 100.0],
+            Self::Critical => &[90.0, 95.0, 100.0],
+            Self::Exhausted => &[100.0],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "80 / 95 / 100%",
+            Self::Early => "70 / 90 / 100%",
+            Self::Critical => "90 / 95 / 100%",
+            Self::Exhausted => "100% only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -199,9 +238,11 @@ pub struct AppConfig {
     /// Missing in older configs, where the saved theme was an explicit choice.
     #[serde(default)]
     pub theme_follows_system: bool,
-    /// Windows notification when a limit passes 80%, 95%, or runs out.
+    /// Windows notification when a limit crosses a selected threshold.
     #[serde(default = "default_true")]
     pub limit_alerts: bool,
+    #[serde(default)]
+    pub alert_preset: AlertPreset,
     /// Keep the Hoversage window floating above other windows.
     #[serde(default)]
     pub always_on_top: bool,
@@ -268,6 +309,7 @@ impl Default for AppConfig {
             popup_pos: None,
             theme_follows_system: true,
             limit_alerts: true,
+            alert_preset: AlertPreset::default(),
             always_on_top: false,
             auto_hide_on_blur: false,
             compact_mode: false,
@@ -562,6 +604,28 @@ mod tests {
         assert_eq!(cfg.window_opacity, 100);
         let fresh = AppConfig::default();
         assert!(fresh.theme_follows_system && fresh.limit_alerts && fresh.global_hotkey);
+    }
+
+    #[test]
+    fn alert_presets_round_trip_and_cycle() {
+        let mut preset = AppConfig::default().alert_preset;
+        for (name, levels, label) in [
+            ("standard", &[80., 95., 100.][..], "80 / 95 / 100%"),
+            ("early", &[70., 90., 100.], "70 / 90 / 100%"),
+            ("critical", &[90., 95., 100.], "90 / 95 / 100%"),
+            ("exhausted", &[100.], "100% only"),
+        ] {
+            let value = serde_json::to_value(preset).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(
+                serde_json::from_value::<AlertPreset>(value).unwrap(),
+                preset
+            );
+            assert_eq!(preset.thresholds(), levels);
+            assert_eq!(preset.label(), label);
+            preset = preset.cycle();
+        }
+        assert_eq!(preset, AlertPreset::Standard);
     }
 
     #[test]

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-19
+
+### Added
+
+- **Configurable Alert Threshold Presets (`config.rs`, `report_text.rs`, `tray.rs`, `renderer.rs`):**
+  - Added `AlertPreset` (`Standard` `80 / 95 / 100%`, `Early` `70 / 90 / 100%`, `Critical` `90 / 95 / 100%`, `Exhausted` `100% only`) with an **Alert Levels** cycling pill under **Settings -> Alerts** and matching quota bar threshold ticks.
+- **"Hot Only" Focus Mode (`H` Shortcut, Filter Pill & Tray Menu):**
+  - Added shared `is_attention_needed()` filter (rate-limited, expired, error, or `>= 70%` used) toggleable via `H`, the `Hot` filter bar pill, or tray right-click **Show Hot Only**, complete with an `All limits are cool` empty state and `?` Shortcuts sheet entry.
+- **Interactive 7-Day Sparkline Hover Readout (`renderer.rs`, `anim.rs`, `tray.rs`):**
+  - Hovering any of the 7 sparkline bars inside the Total Tokens card smoothly highlights that bar in the active accent color and swaps the micro-label live to the hovered day's exact readout (e.g. `Today · 68.9M` / `Dec 17 · 142.3M`), settling cleanly to `0%` idle CPU.
+- **CLI `--hot` Attention Filter (`main.rs`, `report_text.rs`):**
+  - Added `--hot` flag filtering `--summary`, `--tokens`, `--csv`, `--json`, `--watch`, and `--out` to attention-needed providers (`>= 70%`, rate-limited, expired, or error).
+
+### Fixed
+
+- **Expired Sign-In Visibility (`types.rs`, `providers/mod.rs`):** Added explicit `Expired` status handling so cache fallback no longer masks expired sign-ins.
+- **Test Coverage:** Expanded test suite to `170` unit tests + `1` CLI capture integration test (`171` total).
+
 ## [0.18.1] - 2026-12-19
 
 ### Fixed

@@ -113,17 +113,19 @@ pub fn tooltip(
     format!("Hoversage\n+{} tools", items.len())
 }
 
-fn level(used: f64) -> u8 {
-    match used {
-        u if u >= 100.0 => 3,
-        u if u >= 95.0 => 2,
-        u if u >= 80.0 => 1,
-        _ => 0,
-    }
+pub fn is_attention_needed(p: &ProviderSnapshot) -> bool {
+    matches!(
+        p.status,
+        ProviderStatus::RateLimited | ProviderStatus::Expired | ProviderStatus::Error
+    ) || p
+        .bars
+        .iter()
+        .any(|b| b.used_percent.is_finite() && b.used_percent >= 70.0)
 }
 
-/// Limits that crossed 80%, 95%, or 100% since the previous report (never on first sight).
+/// Report each newly crossed limit once, skipping first sight.
 pub fn crossings(
+    thresholds: &[f64],
     old: &UsageReport,
     new: &UsageReport,
     hidden: &HashSet<ProviderId>,
@@ -150,15 +152,10 @@ pub fn crossings(
                 (Some(a), Some(c)) => (a - c).num_minutes().abs() < 10,
                 _ => true,
             };
-            if !same_window && b.used_percent < 80.0 {
-                continue;
-            }
-            let base = if same_window {
-                level(prev.used_percent)
-            } else {
-                0
-            };
-            if level(b.used_percent) > base {
+            let base = if same_window { prev.used_percent } else { 0.0 };
+            if b.used_percent.is_finite()
+                && thresholds.iter().any(|&t| base < t && b.used_percent >= t)
+            {
                 let what = if b.used_percent >= 100.0 {
                     "used up".to_string()
                 } else {
@@ -273,6 +270,7 @@ fn status_tag(status: ProviderStatus) -> &'static str {
         ProviderStatus::RateLimited => "limit hit",
         ProviderStatus::Stale => "cached",
         ProviderStatus::NotDetected => "offline",
+        ProviderStatus::Expired => "expired",
         ProviderStatus::Error => "error",
     }
 }
@@ -454,16 +452,21 @@ pub fn format_csv_report(report: &UsageReport) -> String {
 }
 
 /// Compact plain-text CLI summary of active providers, tightest bars, balances, and token totals.
-pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>) -> String {
+pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bool) -> String {
     let active: Vec<&ProviderSnapshot> = report
         .providers
         .iter()
-        .filter(|p| is_active_status(p.status))
+        .filter(|p| hot_only || is_active_status(p.status))
         .collect();
 
     let stamp = now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p");
     if active.is_empty() {
-        return format!("Hoversage Summary · {stamp}\nNo active providers.");
+        let message = if hot_only {
+            "All limits are cool"
+        } else {
+            "No active providers."
+        };
+        return format!("Hoversage Summary · {stamp}\n{message}");
     }
 
     let label_width = active
@@ -474,7 +477,8 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>) -> String {
         .unwrap_or(8)
         .clamp(8, 22);
 
-    let mut out = format!("Hoversage Summary · {stamp} ({} active)\n", active.len());
+    let kind = if hot_only { "hot" } else { "active" };
+    let mut out = format!("Hoversage Summary · {stamp} ({} {kind})\n", active.len());
     let mut total_today = 0u64;
     let mut total_week = 0u64;
     let mut total_month = 0u64;
@@ -863,24 +867,52 @@ mod tests {
     }
 
     #[test]
+    fn attention_checks_status_and_finite_bars() {
+        let mut p = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("a", 69.9), ("b", 70.)],
+        );
+        assert!(is_attention_needed(&p));
+        for value in [0., f64::NAN, f64::INFINITY] {
+            p.bars[1].used_percent = value;
+            assert!(!is_attention_needed(&p));
+        }
+        for status in [
+            ProviderStatus::RateLimited,
+            ProviderStatus::Expired,
+            ProviderStatus::Error,
+        ] {
+            p.status = status;
+            assert!(is_attention_needed(&p));
+        }
+    }
+
+    #[test]
     fn alerts_fire_once_per_threshold() {
         let id = ProviderId::Claude;
         let at = |u| report(vec![snap(id, ProviderStatus::Connected, &[("5h", u)])]);
         let none = HashSet::new();
         let no_accts = HashSet::new();
-        assert!(crossings(&at(70.0), &at(79.0), &none, &no_accts).is_empty());
+        let standard = crate::config::AlertPreset::Standard.thresholds();
         assert_eq!(
-            crossings(&at(79.0), &at(81.0), &none, &no_accts),
+            crossings(&[70., 90.], &at(69.), &at(70.), &none, &no_accts).len(),
+            1
+        );
+        assert!(crossings(&[100.], &at(69.), &at(99.), &none, &no_accts).is_empty());
+        assert!(crossings(standard, &at(70.0), &at(79.0), &none, &no_accts).is_empty());
+        assert_eq!(
+            crossings(standard, &at(79.0), &at(81.0), &none, &no_accts),
             ["Claude 5h: 81% used"]
         );
-        assert!(crossings(&at(81.0), &at(90.0), &none, &no_accts).is_empty());
+        assert!(crossings(standard, &at(81.0), &at(90.0), &none, &no_accts).is_empty());
         assert_eq!(
-            crossings(&at(90.0), &at(100.0), &none, &no_accts),
+            crossings(standard, &at(90.0), &at(100.0), &none, &no_accts),
             ["Claude 5h: used up"]
         );
         // First sight of a provider is never an alert, nor a hidden one
-        assert!(crossings(&report(vec![]), &at(99.0), &none, &no_accts).is_empty());
-        assert!(crossings(&at(10.0), &at(99.0), &[id].into(), &no_accts).is_empty());
+        assert!(crossings(standard, &report(vec![]), &at(99.0), &none, &no_accts).is_empty());
+        assert!(crossings(standard, &at(10.0), &at(99.0), &[id].into(), &no_accts).is_empty());
 
         // Multi-account alerts stay isolated per account
         let mut a1 = snap(
@@ -900,6 +932,7 @@ mod tests {
         let mut a1_next = a1.clone();
         a1_next.bars[0].used_percent = 82.0;
         let alerts = crossings(
+            standard,
             &report(vec![a1, a2.clone()]),
             &report(vec![a1_next, a2]),
             &none,
@@ -974,9 +1007,24 @@ mod tests {
         s.note = Some("  ".into());
         assert_eq!(provider_summary(&s, Utc::now()), "Kiro\n  5h: 0% used");
 
-        let old = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", 50.0)])]);
-        let new = report(vec![snap(ProviderId::Claude, ProviderStatus::Connected, &[("5h", f64::NAN)])]);
-        assert!(crossings(&old, &new, &HashSet::new(), &HashSet::new()).is_empty());
+        let old = report(vec![snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", 50.0)],
+        )]);
+        let new = report(vec![snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", f64::NAN)],
+        )]);
+        assert!(crossings(
+            crate::config::AlertPreset::Standard.thresholds(),
+            &old,
+            &new,
+            &HashSet::new(),
+            &HashSet::new()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1062,6 +1110,7 @@ mod tests {
         let out = format_cli_summary(
             &report(vec![claude, openrouter, codex, offline, errored]),
             now,
+            false,
         );
 
         assert!(out.contains("(3 active)"), "{out}");
@@ -1098,7 +1147,7 @@ mod tests {
     #[test]
     fn cli_summary_handles_empty_and_zero_token_reports() {
         let now = Utc::now();
-        let empty_out = format_cli_summary(&report(vec![]), now);
+        let empty_out = format_cli_summary(&report(vec![]), now, false);
         assert!(empty_out.contains("No active providers."), "{empty_out}");
 
         let mut claude = snap(
@@ -1107,7 +1156,7 @@ mod tests {
             &[("5h", f64::NAN)],
         );
         claude.local_tokens = Some(TokenSummary::default());
-        let out = format_cli_summary(&report(vec![claude]), now);
+        let out = format_cli_summary(&report(vec![claude]), now, false);
         assert!(out.contains("[----------]") && out.contains("0% used"), "{out}");
         assert!(!out.contains("Tokens:"), "{out}");
         assert!(!out.contains("Total tokens:"), "{out}");

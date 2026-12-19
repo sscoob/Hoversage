@@ -62,7 +62,8 @@ const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
 const SHARE_BAR_GAP_DIP: f32 = 1.5;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
-const DISPLAY_PREFS_COUNT: usize = 11;
+const DISPLAY_PREFS_COUNT: usize = 10;
+const ALERT_PREFS_COUNT: usize = 2;
 const FLASH_DURATION_SECS: f32 = 2.2;
 
 fn sanitize_dpi(dpi: f32) -> f32 {
@@ -114,6 +115,8 @@ pub enum UiAction {
     ToggleShortcut,
     ToggleShowDisconnected,
     ToggleLimitAlerts,
+    CycleAlertPreset,
+    ToggleHotOnly,
     ToggleAutoHide,
     ToggleCompactMode,
     CycleOpacity,
@@ -159,6 +162,7 @@ pub struct UiState<'a> {
     pub hover_point: Option<(f32, f32)>,
     pub pressed_action: Option<UiAction>,
     pub focused_action: Option<UiAction>,
+    pub hot_only: bool,
     pub filter_active: bool,
     pub filter_query: &'a str,
     /// Seconds since the window was shown.
@@ -396,6 +400,7 @@ fn settings_body_height_dip(report: &UsageReport) -> f32 {
         .sum();
     12.0 + (22.0 + WINDOW_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
         + (22.0 + DISPLAY_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
+        + (22.0 + ALERT_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
         + (22.0 + providers_count as f32 * SETTINGS_ROW_H + 16.0)
 }
 
@@ -410,6 +415,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("P", "Switch % Used / % Remaining"),
     ("K", "Switch token window (Today / 7d / 30d)"),
     ("[  /  ]", "Adjust window opacity"),
+    ("H", "Show hot providers only"),
     ("/  or  Ctrl + F", "Filter providers"),
     ("Ctrl + S", "Export CSV snapshot"),
     ("Ctrl + C", "Copy full usage summary"),
@@ -710,12 +716,14 @@ impl D2dRenderer {
         report: &'a UsageReport,
         config: &AppConfig,
         filter_query: &str,
+        hot_only: bool,
     ) -> Vec<&'a ProviderSnapshot> {
         let q = filter_query.trim().to_ascii_lowercase();
         let mut list: Vec<&'a ProviderSnapshot> = report
             .providers
             .iter()
             .filter(|p| !config.is_snapshot_hidden(p))
+            .filter(|p| !hot_only || crate::report_text::is_attention_needed(p))
             .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
             .filter(|p| {
                 q.is_empty()
@@ -763,9 +771,20 @@ impl D2dRenderer {
         h + 12.0
     }
 
-    pub fn account_offset(report: &UsageReport, config: &AppConfig, query: &str, key: AccountKey) -> f32 {
-        let gap = if config.compact_mode { COMPACT_CARD_GAP } else { CARD_GAP };
-        Self::visible_providers(report, config, query).into_iter()
+    pub fn account_offset(
+        report: &UsageReport,
+        config: &AppConfig,
+        query: &str,
+        hot_only: bool,
+        key: AccountKey,
+    ) -> f32 {
+        let gap = if config.compact_mode {
+            COMPACT_CARD_GAP
+        } else {
+            CARD_GAP
+        };
+        Self::visible_providers(report, config, query, hot_only)
+            .into_iter()
             .take_while(|p| p.account_key() != key)
             .map(|p| card_height(p, config) + gap)
             .sum()
@@ -777,6 +796,7 @@ impl D2dRenderer {
         view: ViewMode,
         filter_active: bool,
         filter_query: &str,
+        hot_only: bool,
     ) -> f32 {
         if let Some(custom) = config.custom_height_dip.filter(|h| h.is_finite()) {
             return custom.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP);
@@ -785,12 +805,12 @@ impl D2dRenderer {
             ViewMode::Settings => settings_body_height_dip(report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => {
-                let visible = Self::visible_providers(report, config, filter_query);
+                let visible = Self::visible_providers(report, config, filter_query, hot_only);
                 Self::dashboard_height_dip(
                     &report.daily_tokens,
                     &visible,
                     config,
-                    filter_active || !filter_query.is_empty(),
+                    hot_only || filter_active || !filter_query.is_empty(),
                 )
             }
         };
@@ -920,11 +940,16 @@ impl D2dRenderer {
         let h = (phys_h.max(1) as f32) * 96.0 / dpi;
 
         let visible = if state.view == ViewMode::Dashboard {
-            Self::visible_providers(state.report, state.config, state.filter_query)
+            Self::visible_providers(
+                state.report,
+                state.config,
+                state.filter_query,
+                state.hot_only,
+            )
         } else {
             Vec::new()
         };
-        let show_filter = state.filter_active || !state.filter_query.is_empty();
+        let show_filter = state.hot_only || state.filter_active || !state.filter_query.is_empty();
         let expected_height = match state.view {
             ViewMode::Settings => settings_body_height_dip(state.report),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
@@ -1519,11 +1544,47 @@ impl D2dRenderer {
                 D2D_RECT_F {
                     left: fr.left + 28.0,
                     top: fr.top,
-                    right: fr.right - 28.0,
+                    right: fr.right - 74.0,
                     bottom: fr.bottom,
                 },
                 brush,
             );
+            let hot = D2D_RECT_F {
+                left: fr.right - 70.0,
+                right: fr.right - 28.0,
+                top: fr.top + 4.0,
+                bottom: fr.bottom - 4.0,
+            };
+            let bg = if state.hot_only {
+                with_alpha(pal.accent, 0.16)
+            } else if is_hovered(body_hover, hot) {
+                pal.btn_hover
+            } else {
+                pal.pill_bg
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: hot,
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                },
+                b.set_scratch(bg),
+            );
+            self.draw_text(
+                rt,
+                "Hot",
+                &self.fmt_pill,
+                hot,
+                if state.hot_only {
+                    &b.accent_text
+                } else {
+                    &b.text_sec
+                },
+            );
+            hit_zones.push(HitZone {
+                rect: hot,
+                action: UiAction::ToggleHotOnly,
+            });
             let clear_r = D2D_RECT_F {
                 left: fr.right - 24.0,
                 top: fr.top + 2.0,
@@ -1534,7 +1595,7 @@ impl D2dRenderer {
                 rect: D2D_RECT_F {
                     left: fr.left,
                     top: fr.top,
-                    right: clear_r.left,
+                    right: hot.left - 1.0,
                     bottom: fr.bottom,
                 },
                 action: UiAction::FocusFilter,
@@ -1556,7 +1617,11 @@ impl D2dRenderer {
             y += FILTER_BAR_H;
         }
 
-        if visible.is_empty() && state.is_refreshing && state.filter_query.is_empty() {
+        if visible.is_empty()
+            && !state.hot_only
+            && state.is_refreshing
+            && state.filter_query.is_empty()
+        {
             // Pulsing skeleton card while the first sync runs
             let pulse = if state.reduced_motion {
                 0.75
@@ -1612,7 +1677,14 @@ impl D2dRenderer {
         }
 
         if visible.is_empty() {
-            let (title, msg) = if !state.filter_query.is_empty() {
+            let (title, msg) = if state.hot_only && state.filter_query.is_empty() {
+                let hint = if state.filter_active {
+                    "Press Esc to show all providers"
+                } else {
+                    "Press H to show all providers"
+                };
+                ("All limits are cool", hint)
+            } else if !state.filter_query.is_empty() {
                 (
                     "No matching tools",
                     "Press Esc to clear the filter or check Settings.",
@@ -1909,26 +1981,32 @@ impl D2dRenderer {
                 if let Some(bars) = bars {
                     let bottom = card_rect.bottom - 7.0;
                     let start = card_rect.left + 13.0;
-                    for (idx, height) in bars.into_iter().enumerate() {
-                        let left = start + idx as f32 * 9.0;
-                        let bar = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left,
-                                right: left + 6.0,
-                                top: bottom - height,
-                                bottom,
-                            },
-                            radiusX: 1.0,
-                            radiusY: 1.0,
+                    let rects = trend_rects(start, bottom, bars);
+                    let hovered = rects.iter().position(|&rect| is_hovered(body_hover, rect));
+                    for (idx, rect) in rects.into_iter().enumerate() {
+                        let fade = self.anim.borrow_mut().hover(
+                            HoverKey::TrendBar(idx),
+                            hovered == Some(idx),
+                            state.reduced_motion,
+                        );
+                        let idle = if idx == 6 && hovered.is_none() {
+                            pal.accent
+                        } else {
+                            pal.text_muted
                         };
                         rt.FillRoundedRectangle(
-                            &bar,
-                            if idx == 6 { &b.accent } else { &b.text_muted },
+                            &D2D1_ROUNDED_RECT {
+                                rect,
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            b.set_scratch(mix(idle, pal.accent, fade)),
                         );
                     }
+                    let label = hovered.map(|i| trend_label(&state.report.daily_tokens[i], i == 6));
                     self.draw_text(
                         rt,
-                        "7d trend",
+                        label.as_deref().unwrap_or("7d trend"),
                         &self.fmt_small,
                         D2D_RECT_F {
                             left: start + 69.0,
@@ -2017,7 +2095,9 @@ impl D2dRenderer {
             // Small status dot
             let dot_brush = match provider.status {
                 ProviderStatus::Connected => &b.accent,
-                ProviderStatus::RateLimited | ProviderStatus::Error => &b.danger,
+                ProviderStatus::RateLimited | ProviderStatus::Expired | ProviderStatus::Error => {
+                    &b.danger
+                }
                 ProviderStatus::Stale => &b.warn,
                 ProviderStatus::NotDetected => &b.text_muted,
             };
@@ -2085,6 +2165,9 @@ impl D2dRenderer {
                             &b.warn_bg,
                             &b.warn_text,
                         )),
+                        ProviderStatus::Expired => {
+                            Some(("Expired".to_string(), &b.danger_bg, &b.danger_text))
+                        }
                         ProviderStatus::Error => {
                             Some(("Error".to_string(), &b.danger_bg, &b.danger_text))
                         }
@@ -2522,13 +2605,19 @@ impl D2dRenderer {
                             &b.track,
                         );
 
-                        // Subtle instrument ticks at the 80% / 95% alert thresholds (flipped for % Left)
-                        let marks = match state.config.percent_display {
-                            PercentDisplay::Used => [0.80f32, 0.95f32],
-                            PercentDisplay::Remaining => [0.20f32, 0.05f32],
-                        };
+                        // The track edge already marks exhaustion.
+                        let marks = state
+                            .config
+                            .alert_preset
+                            .thresholds()
+                            .iter()
+                            .filter(|&&t| t < 100.0)
+                            .map(|&t| match state.config.percent_display {
+                                PercentDisplay::Used => t as f32 / 100.0,
+                                PercentDisplay::Remaining => (100.0 - t) as f32 / 100.0,
+                            });
                         let track_tick = b.set_scratch(with_alpha(pal.border, 0.9));
-                        for mark in marks {
+                        for mark in marks.clone() {
                             if fill_frac <= mark {
                                 let mx = inner_l + full_w * mark;
                                 rt.DrawLine(
@@ -2899,14 +2988,26 @@ impl D2dRenderer {
                 UiAction::ToggleShowDisconnected,
             ),
             (
+                "Ambient Motion",
+                PrefControl::Toggle(state.config.ambient_motion),
+                UiAction::ToggleAmbientMotion,
+            ),
+        ];
+
+        let alert_prefs: [(&str, PrefControl, UiAction); ALERT_PREFS_COUNT] = [
+            (
                 "Limit Alerts",
                 PrefControl::Toggle(state.config.limit_alerts),
                 UiAction::ToggleLimitAlerts,
             ),
             (
-                "Ambient Motion",
-                PrefControl::Toggle(state.config.ambient_motion),
-                UiAction::ToggleAmbientMotion,
+                "Alert Levels",
+                PrefControl::Pill {
+                    text: state.config.alert_preset.label().to_string(),
+                    accent: state.config.alert_preset != crate::config::AlertPreset::Standard,
+                    swatch: false,
+                },
+                UiAction::CycleAlertPreset,
             ),
         ];
 
@@ -2941,6 +3042,21 @@ impl D2dRenderer {
             &mut busy,
         ) + 14.0;
 
+        y = self.draw_pref_section(
+            rt,
+            b,
+            pal,
+            w,
+            y,
+            2,
+            "ALERTS",
+            &alert_prefs,
+            state,
+            body_hover,
+            hit_zones,
+            &mut busy,
+        ) + 14.0;
+
         let provider_rows = provider_setting_rows(state.report, state.config);
         let provider_prefs: Vec<(&str, PrefControl, UiAction)> = provider_rows
             .iter()
@@ -2961,7 +3077,7 @@ impl D2dRenderer {
             pal,
             w,
             y,
-            2,
+            3,
             "PROVIDERS",
             &provider_prefs,
             state,
@@ -3690,6 +3806,7 @@ fn collapsed_pill<'a>(
 ) -> Option<(String, &'a ID2D1SolidColorBrush, &'a ID2D1SolidColorBrush)> {
     match p.status {
         ProviderStatus::NotDetected => Some(("Offline".into(), &b.pill_bg, &b.text_muted)),
+        ProviderStatus::Expired => Some(("Expired".into(), &b.danger_bg, &b.danger_text)),
         ProviderStatus::Error => Some(("Error".into(), &b.danger_bg, &b.danger_text)),
         ProviderStatus::RateLimited => Some(("Limit hit".into(), &b.danger_bg, &b.danger_text)),
         _ => {
@@ -3790,6 +3907,29 @@ fn total_tokens_summary(
         }
     }
     (count > 0 || trend).then_some((today, week, month, count))
+}
+
+fn trend_rects(start: f32, bottom: f32, heights: [f32; 7]) -> [D2D_RECT_F; 7] {
+    std::array::from_fn(|i| {
+        let left = start + i as f32 * 9.0;
+        D2D_RECT_F {
+            left,
+            right: left + 6.0,
+            top: bottom - heights[i],
+            bottom,
+        }
+    })
+}
+
+fn trend_label((date, count): &(String, u64), today: bool) -> String {
+    let day = if today {
+        "Today".to_owned()
+    } else {
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map(|d| d.format("%b %-d").to_string())
+            .unwrap_or_else(|_| date.clone())
+    };
+    format!("{day} · {}", format_tokens(*count))
 }
 
 fn sparkline(days: &[(String, u64)]) -> Option<[f32; 7]> {
@@ -3994,7 +4134,7 @@ fn card_footer_lines(
     });
     match p.status {
         ProviderStatus::Error => [p.note.clone(), None],
-        ProviderStatus::Stale => [p.note.clone(), tokens],
+        ProviderStatus::Expired | ProviderStatus::Stale => [p.note.clone(), tokens],
         _ if p.id == ProviderId::RooCode => [tokens, p.note.clone()],
         _ => [tokens.or_else(|| p.note.clone()), None],
     }
@@ -4063,7 +4203,7 @@ mod tests {
         let expected_h = (HEADER_H + settings_body_height_dip(&empty) + FOOTER_H)
             .min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
-            D2dRenderer::desired_height_dip(&empty, &cfg, ViewMode::Settings, false, ""),
+            D2dRenderer::desired_height_dip(&empty, &cfg, ViewMode::Settings, false, "", false),
             expected_h
         );
     }
@@ -4122,6 +4262,7 @@ mod tests {
                 hover_point: None,
                 pressed_action: None,
                 focused_action: None,
+                hot_only: false,
                 filter_active: false,
                 filter_query: "",
                 open_t: 1.0,
@@ -4182,6 +4323,7 @@ mod tests {
             hover_point: None,
             pressed_action: None,
             focused_action: None,
+            hot_only: false,
             filter_active: false,
             filter_query: "",
             open_t: 1.0,
@@ -4205,6 +4347,7 @@ mod tests {
             seen.extend(frame.hit_zones.into_iter().map(|zone| zone.action));
             capture_frame(&surface, &format!("settings-{scroll_y}"));
         }
+        assert!(seen.contains(&UiAction::CycleAlertPreset));
         assert!(seen.contains(&UiAction::ToggleProviderIcons) && seen.contains(&UiAction::ToggleGlobalHotkey));
         let bottom = UiState { scroll_y: f32::MAX, ..state };
         let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
@@ -4250,32 +4393,42 @@ mod tests {
             sort_order: SortOrder::Tightest,
             ..AppConfig::default()
         };
-        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "")
+        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "", false)
             .into_iter()
             .map(|p| p.id)
             .collect();
         assert_eq!(ids, [ProviderId::Codex, ProviderId::Kiro, ProviderId::Claude]);
 
         cfg.sort_order = SortOrder::SoonestReset;
-        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "")
+        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "", false)
             .into_iter()
             .map(|p| p.id)
             .collect();
         assert_eq!(ids, [ProviderId::Kiro, ProviderId::Codex, ProviderId::Claude]);
 
         let account = &report.providers[0];
-        let before = D2dRenderer::account_offset(&report, &cfg, "", account.account_key());
+        let before = D2dRenderer::account_offset(&report, &cfg, "", false, account.account_key());
         assert!(before > 0.0);
         cfg.toggle_pinned_account(&account.key());
-        assert_eq!(D2dRenderer::account_offset(&report, &cfg, "", account.account_key()), 0.0);
+        assert_eq!(
+            D2dRenderer::account_offset(&report, &cfg, "", false, account.account_key()),
+            0.0
+        );
         cfg.toggle_pinned_account(&account.key());
-        assert_eq!(D2dRenderer::account_offset(&report, &cfg, "", account.account_key()), before);
+        assert_eq!(
+            D2dRenderer::account_offset(&report, &cfg, "", false, account.account_key()),
+            before
+        );
 
-        let filtered: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "cla")
+        let filtered: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "cla", false)
             .into_iter()
             .map(|p| p.id)
             .collect();
         assert_eq!(filtered, [ProviderId::Claude]);
+        let hot = D2dRenderer::visible_providers(&report, &cfg, "", true);
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].id, ProviderId::Codex);
+        assert!(D2dRenderer::visible_providers(&report, &cfg, "cla", true).is_empty());
     }
 
     #[test]
@@ -4346,6 +4499,7 @@ mod tests {
                     hover_point: None,
                     pressed_action: None,
                     focused_action: None,
+                    hot_only: false,
                     filter_active: false,
                     filter_query: "",
                     open_t: 0.0,
@@ -4510,6 +4664,7 @@ mod tests {
             hover_point: None,
             pressed_action: None,
             focused_action: None,
+            hot_only: false,
             filter_active: false,
             filter_query: "",
             open_t: 0.5,
@@ -4567,8 +4722,34 @@ mod tests {
             )
             .unwrap();
         assert!(!filtering.ambient && filtering.caret_blink);
-        assert!(filtering.hit_zones.iter().any(|z| z.action == UiAction::FocusFilter));
-        assert!(filtering.hit_zones.iter().any(|z| z.action == UiAction::ClearFilter));
+        assert!(filtering
+            .hit_zones
+            .iter()
+            .any(|z| z.action == UiAction::ToggleHotOnly));
+        assert!(filtering
+            .hit_zones
+            .iter()
+            .any(|z| z.action == UiAction::FocusFilter));
+        assert!(filtering
+            .hit_zones
+            .iter()
+            .any(|z| z.action == UiAction::ClearFilter));
+
+        let hot = renderer
+            .render(
+                surface.mem_dc,
+                416,
+                460,
+                96.,
+                &UiState {
+                    hot_only: true,
+                    ..settled_state
+                },
+            )
+            .unwrap();
+        assert_eq!(hot.content_height, 160.0 + FILTER_BAR_H);
+        assert!(!hot.ambient && !hot.caret_blink);
+        capture_frame(&surface, "hot-empty");
 
         // Sync completion wave & footer flash animate briefly, then settle to 0% idle CPU.
         let syncing_done = renderer
@@ -4636,9 +4817,10 @@ mod tests {
             custom_height_dip: Some(f32::NAN),
             ..AppConfig::default()
         };
-        let h = D2dRenderer::desired_height_dip(&report, &cfg, ViewMode::Dashboard, false, "");
+        let h =
+            D2dRenderer::desired_height_dip(&report, &cfg, ViewMode::Dashboard, false, "", false);
         assert!(h.is_finite() && (MIN_POPUP_HEIGHT_DIP..=MAX_POPUP_HEIGHT_DIP).contains(&h));
-        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "")
+        let ids: Vec<_> = D2dRenderer::visible_providers(&report, &cfg, "", false)
             .into_iter()
             .map(|p| p.id)
             .collect();
@@ -4689,6 +4871,7 @@ mod tests {
             hover_point: None,
             pressed_action: None,
             focused_action: None,
+            hot_only: false,
             filter_active: false,
             filter_query: "",
             open_t: f32::NAN,
@@ -4816,6 +4999,26 @@ mod tests {
     }
 
     #[test]
+    fn trend_readout_matches_bar_and_excludes_gaps() {
+        assert_eq!(
+            trend_label(&("2026-12-17".into(), 142_300_000), false),
+            "Dec 17 · 142.3M"
+        );
+        assert_eq!(
+            trend_label(&("2026-12-19".into(), 68_900_000), true),
+            "Today · 68.9M"
+        );
+        let bars = trend_rects(20., 80., [2., 4., 8., 4., 16., 2., 12.]);
+        let hit = |x, y| bars.iter().position(|&r| is_hovered(Some((x, y)), r));
+        for i in 0..7 {
+            let x = 20. + i as f32 * 9.;
+            assert_eq!(hit(x + 3., 79.), Some(i));
+            assert_eq!(hit(x + 7., 79.), None);
+        }
+        assert_eq!(hit(23., 77.), None);
+    }
+
+    #[test]
     fn trend_bars_have_a_baseline_floor_and_scaled_peak() {
         let days = [0, 1, 50, 25, 100, 0, 75].map(|v| (String::new(), v));
         assert_eq!(
@@ -4871,7 +5074,11 @@ mod tests {
                 mk_tok(ProviderId::Codex, 80_000, 400_000, 45.0, Some(120)),
                 mk_tok(ProviderId::Kiro, 50_000, 250_000, 20.0, None),
             ],
-            daily_tokens: [1, 2, 0, 0, 0, 5, 10].map(|v| (String::new(), v)).to_vec(),
+            daily_tokens: [1, 2, 0, 0, 0, 5, 10]
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (format!("2026-12-{}", 13 + i), v * 10_000_000))
+                .collect(),
             updated_at: now,
         };
 
@@ -4899,7 +5106,7 @@ mod tests {
                         ambient_motion: false,
                         ..AppConfig::default()
                     };
-                    let visible = D2dRenderer::visible_providers(rep, &config, "");
+                    let visible = D2dRenderer::visible_providers(rep, &config, "", false);
                     assert_eq!(
                         total_tokens_card_height(
                             &visible,
@@ -4927,6 +5134,7 @@ mod tests {
                         ViewMode::Dashboard,
                         false,
                         "",
+                        false,
                     );
                     assert_eq!(
                         desired,
@@ -4948,6 +5156,7 @@ mod tests {
                         hover_point: None,
                         pressed_action: None,
                         focused_action: None,
+                        hot_only: false,
                         filter_active: false,
                         filter_query: "",
                         open_t: 5.0,
@@ -4994,6 +5203,18 @@ mod tests {
                             pixel(start + 56, baseline - 1)
                         );
                         capture_frame(&surface, &format!("trend-{theme:?}-{compact_mode}"));
+                        let accent = pixel(start + 56, baseline - 1).to_vec();
+                        let hover = UiState {
+                            hover_point: Some(((start + 2) as f32, (baseline - 1) as f32)),
+                            ..base_state
+                        };
+                        let frame = renderer
+                            .render(surface.mem_dc, width, height, 96., &hover)
+                            .unwrap();
+                        assert!(!frame.animating && !frame.ambient);
+                        assert_eq!(pixel(start + 2, baseline - 1), accent);
+                        assert_ne!(pixel(start + 56, baseline - 1), accent);
+                        capture_frame(&surface, &format!("hover-{theme:?}-{compact_mode}"));
                     }
                     assert!(!outcome.animating && !outcome.ambient);
                     let unique: std::collections::HashSet<_> =
@@ -5025,6 +5246,7 @@ mod tests {
                         hover_point: None,
                         pressed_action: None,
                         focused_action: None,
+                        hot_only: false,
                         filter_active: false,
                         filter_query: "",
                         open_t: 5.0,

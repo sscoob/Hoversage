@@ -112,6 +112,7 @@ enum SnapPreset {
     Center,
 }
 
+const MENU_HOT: usize = 1017;
 const MENU_OPEN: usize = 1001;
 const MENU_REFRESH: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
@@ -198,9 +199,9 @@ struct AppState {
     content_height: f32,
     viewport_height: f32,
     hover_point: Option<(f32, f32)>,
-    last_hover_sig: Option<(Option<usize>, i32, i32, bool, bool)>,
     pressed_action: Option<UiAction>,
     focused_action: Option<UiAction>,
+    hot_only: bool,
     filter_active: bool,
     suppress_next_filter_char: bool,
     filter_query: String,
@@ -773,6 +774,7 @@ impl AppState {
         let finished = self.refresh_done.swap(false, Ordering::AcqRel);
         if let Some(report) = report {
             let crossed = report_text::crossings(
+                self.config.alert_preset.thresholds(),
                 &self.report,
                 &report,
                 &self.config.hidden_providers,
@@ -824,6 +826,7 @@ impl AppState {
                 self.view,
                 self.filter_active,
                 &self.filter_query,
+                self.hot_only,
             );
             let desired_h = (desired_h_dip * scale).round() as i32;
 
@@ -963,7 +966,6 @@ impl AppState {
         }
         self.tracking_mouse = false;
         self.hover_point = None;
-        self.last_hover_sig = None;
         self.pressed_action = None;
         self.focused_action = None;
         self.filter_active = false;
@@ -1116,6 +1118,7 @@ impl AppState {
                 MENU_ALERTS,
                 w!("Limit Alerts"),
             );
+            let _ = AppendMenuW(menu, check(self.hot_only), MENU_HOT, w!("Show Hot Only"));
             let hotkey_label = windows::core::HSTRING::from(format!(
                 "Global Hotkey: {}",
                 self.config.effective_hotkey_preset().label()
@@ -1303,9 +1306,20 @@ impl AppState {
                     .iter()
                     .find(|p| p.account_key() == akey)
                 {
-                    let offset = |cfg: &AppConfig| D2dRenderer::account_offset(&self.report, cfg, &self.filter_query, akey);
-                    let anchor = self.focused_action.and_then(UiAction::card_account)
-                        .filter(|&key| key == akey).map(|_| offset(&self.config));
+                    let offset = |cfg: &AppConfig| {
+                        D2dRenderer::account_offset(
+                            &self.report,
+                            cfg,
+                            &self.filter_query,
+                            self.hot_only,
+                            akey,
+                        )
+                    };
+                    let anchor = self
+                        .focused_action
+                        .and_then(UiAction::card_account)
+                        .filter(|&key| key == akey)
+                        .map(|_| offset(&self.config));
                     let pinned = self.config.toggle_pinned_account(&p.key());
                     let verb = if pinned { "Pinned" } else { "Unpinned" };
                     let message = format!("{verb} {}", p.alert_label());
@@ -1372,6 +1386,22 @@ impl AppState {
                 self.config.save();
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
+            }
+            UiAction::CycleAlertPreset => {
+                self.config.alert_preset = self.config.alert_preset.cycle();
+                self.config.save();
+                self.request_repaint();
+            }
+            UiAction::ToggleHotOnly => {
+                self.hot_only = !self.hot_only;
+                if self.view == ViewMode::Dashboard {
+                    self.filter_active = false;
+                    self.scroll_y = 0.0;
+                    self.renderer.snap_scroll(0.0);
+                    self.focused_action = None;
+                    self.position_and_resize(Place::Keep, false);
+                    self.request_repaint();
+                }
             }
             UiAction::ToggleLimitAlerts => {
                 self.config.limit_alerts = !self.config.limit_alerts;
@@ -1480,6 +1510,7 @@ impl AppState {
                 self.filter_active = false;
                 self.suppress_next_filter_char = false;
                 self.filter_query.clear();
+                self.hot_only = false;
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
@@ -1516,6 +1547,7 @@ impl AppState {
                 hover_point: self.hover_point,
                 pressed_action: self.pressed_action,
                 focused_action: self.focused_action,
+                hot_only: self.hot_only,
                 filter_active: self.filter_active,
                 filter_query: &self.filter_query,
                 open_t: self.shown_at.elapsed().as_secs_f32(),
@@ -1752,9 +1784,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             content_height: 0.0,
             viewport_height: 200.0,
             hover_point: None,
-            last_hover_sig: None,
             pressed_action: None,
             focused_action: None,
+            hot_only: false,
             filter_active: false,
             suppress_next_filter_char: false,
             filter_query: String::new(),
@@ -2009,6 +2041,7 @@ unsafe extern "system" fn wnd_proc(
                 MENU_COMPACT => state.handle_action(UiAction::ToggleCompactMode),
                 MENU_AUTOSTART => state.handle_action(UiAction::ToggleAutostart),
                 MENU_SHORTCUT => state.handle_action(UiAction::ToggleShortcut),
+                MENU_HOT => state.handle_action(UiAction::ToggleHotOnly),
                 MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
                 MENU_HOTKEY => state.cycle_hotkey_preset(),
                 MENU_EXPORT => state.export_snapshot(),
@@ -2190,6 +2223,14 @@ unsafe extern "system" fn wnd_proc(
                 k if k == VK_OEM_2.0 && shift && !ctrl && first => {
                     state.handle_action(UiAction::ToggleShortcuts);
                 }
+                k if k == u16::from(b'H')
+                    && first
+                    && !ctrl
+                    && !shift
+                    && state.view == ViewMode::Dashboard =>
+                {
+                    state.handle_action(UiAction::ToggleHotOnly);
+                }
                 k if (k == u16::from(b'R') || k == VK_F5.0) && first => {
                     state.handle_action(UiAction::Refresh);
                 }
@@ -2274,7 +2315,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let pt = dip_point(hwnd, lparam);
-            state.hover_point = Some(pt);
+            let moved = state.hover_point.replace(pt) != Some(pt);
             if !state.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2286,18 +2327,8 @@ unsafe extern "system" fn wnd_proc(
                 state.tracking_mouse = true;
                 state.apply_opacity();
             }
-            // Only repaint when the interactive hover target or vertical band actually changed.
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let h_dip = (rc.bottom - rc.top) as f32 * 96.0 / state.dpi();
-            let hit_idx = state.hit_test_action(pt.0, pt.1).map(|(i, _)| i);
-            let band_x = (pt.0 / 8.0) as i32;
-            let band_y = (pt.1 / 14.0) as i32;
-            let near_bottom = pt.1 >= h_dip - RESIZE_BORDER_DIP - 2.0;
-            let near_edge = pt.0 >= POPUP_WIDTH_DIP - 18.0;
-            let sig = Some((hit_idx, band_x, band_y, near_bottom, near_edge));
-            if sig != state.last_hover_sig {
-                state.last_hover_sig = sig;
+            // Narrow trend bars need exact pointer transitions. Ignore stationary messages.
+            if moved {
                 state.request_repaint();
             }
             LRESULT(0)
@@ -2305,7 +2336,6 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             state.tracking_mouse = false;
             state.hover_point = None;
-            state.last_hover_sig = None;
             state.pressed_action = None;
             state.apply_opacity();
             state.request_repaint();
@@ -2449,6 +2479,7 @@ unsafe extern "system" fn wnd_proc(
                     state.view,
                     state.filter_active,
                     &state.filter_query,
+                    state.hot_only,
                 );
                 let work = work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
                 let (phys_w, phys_h) = fit_popup(

@@ -121,6 +121,7 @@ pub enum HoverKey {
     Card(AccountKey),
     BarRow(AccountKey, usize),
     TotalTokensCard,
+    TrendBar(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

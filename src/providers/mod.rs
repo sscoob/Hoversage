@@ -172,7 +172,12 @@ fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapsho
     );
     let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let removed = s.status == ProviderStatus::NotDetected && cache.remove(&s.key()).is_some();
-    let shown = with_last_good(s, &mut cache, Utc::now());
+    // Cache fallback can replace the login error with cached numbers or an offline hint.
+    let expired = s.status == ProviderStatus::Error && s.note.as_deref() == Some(EXPIRED);
+    let mut shown = with_last_good(s, &mut cache, Utc::now());
+    if expired {
+        shown.status = ProviderStatus::Expired;
+    }
     (shown, fresh || removed)
 }
 
@@ -617,6 +622,13 @@ mod tests {
         assert!(cache.contains_key("kiro"));
         assert!(cache.contains_key("antigravity:antigravity_alt"));
     }
+    #[test]
+    fn expired_sign_in_survives_display_fallback() {
+        let (shown, _) = finish_probe(snapshot(ProviderId::Kiro), Err(EXPIRED));
+        assert_eq!(shown.status, ProviderStatus::Expired);
+        assert!(crate::report_text::is_attention_needed(&shown));
+    }
+
     #[test]
     fn expired_sign_in_keeps_data_until_a_reset() {
         let mut cache = HashMap::new();

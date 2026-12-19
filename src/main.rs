@@ -28,6 +28,7 @@ struct CliArgs {
     tokens: bool,
     history: bool,
     out: Option<String>,
+    hot: bool,
     provider: Option<String>,
     install_shortcut: bool,
     uninstall_shortcut: bool,
@@ -82,6 +83,7 @@ impl CliArgs {
                         .ok_or("Missing value for --out <PATH>.")?;
                     parsed.out = Some(path.as_ref().to_owned());
                 }
+                "--hot" => parsed.hot = true,
                 "--csv" => parsed.csv = true,
                 "--watch" | "-w" => {
                     let value = iter.next_if(|next| {
@@ -135,9 +137,10 @@ impl CliArgs {
                 || parsed.csv
                 || parsed.tokens
                 || parsed.summary
+                || parsed.hot
                 || parsed.provider.is_some())
         {
-            return Err("--history shows all providers and cannot be combined with another report format or --provider.".into());
+            return Err("--history shows all providers and cannot be combined with another report format, --hot or --provider.".into());
         }
         if (parsed.csv && parsed.json)
             || ((parsed.csv || parsed.json) && (parsed.summary || parsed.tokens))
@@ -155,6 +158,7 @@ impl CliArgs {
             || self.json
             || self.summary
             || self.tokens
+            || self.hot
             || self.provider.is_some()
     }
 }
@@ -204,6 +208,7 @@ CLI OUTPUT:
   -w, --watch [SECS]         Refresh until Ctrl+C (default 30s, range 5-3600)
                              Also accepts --watch=SECS
   -j, --json                 Print full usage report as JSON
+      --hot                  Only rate-limited, expired, error or >=70% used providers
   -p, --provider <QUERY>     Filter CLI output by id, name, or account label
                              (also supports --provider=<QUERY>)
 
@@ -223,7 +228,7 @@ GENERAL:
     )
 }
 
-fn fetch_cli_report(provider_filter: Option<&str>) -> types::UsageReport {
+fn fetch_cli_report(cli: &CliArgs) -> types::UsageReport {
     let cfg = config::AppConfig::load();
     let mut report = providers::fetch_all(
         &cfg.hidden_providers,
@@ -231,7 +236,14 @@ fn fetch_cli_report(provider_filter: Option<&str>) -> types::UsageReport {
         &cfg.hidden_profile_aliases,
     );
     report.providers.retain(|p| !cfg.is_snapshot_hidden(p));
-    if let Some(query) = provider_filter {
+    filter_cli_report(report, cli)
+}
+
+fn filter_cli_report(mut report: types::UsageReport, cli: &CliArgs) -> types::UsageReport {
+    if cli.hot {
+        report.providers.retain(report_text::is_attention_needed);
+    }
+    if let Some(query) = cli.provider.as_deref() {
         report_text::filter_report_by_provider(&report, query)
     } else {
         report
@@ -282,7 +294,7 @@ fn write_cli_report(
             writeln!(
                 out,
                 "{}",
-                report_text::format_cli_summary(report, Utc::now())
+                report_text::format_cli_summary(report, Utc::now(), cli.hot)
             )?;
         }
         if cli.tokens {
@@ -385,7 +397,7 @@ fn main() {
         let mut first = true;
         let terminal = io::stdout().is_terminal();
         loop {
-            let report = fetch_cli_report(cli.provider.as_deref());
+            let report = fetch_cli_report(&cli);
             if cli.watch.is_some() && !first && terminal {
                 clear_watch_screen();
             }
@@ -431,6 +443,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_filter_composes_with_provider_and_output_modes() {
+        use types::{ProviderId, ProviderSnapshot, ProviderStatus, UsageReport};
+        assert!(CliArgs::parse(["--hot"]).unwrap().wants_cli_report());
+        assert!(CliArgs::parse(["--hot", "--history"]).is_err());
+        let mut report = UsageReport::empty();
+        for (id, status) in [
+            (ProviderId::Claude, ProviderStatus::Connected),
+            (ProviderId::Claude, ProviderStatus::Expired),
+            (ProviderId::Codex, ProviderStatus::Error),
+        ] {
+            report.providers.push(ProviderSnapshot {
+                id,
+                status,
+                name: id.display_name().into(),
+                account_id: None,
+                account_label: None,
+                profile_aliases: None,
+                plan: None,
+                badge: None,
+                bars: vec![],
+                local_tokens: None,
+                note: None,
+                fetched_at: report.updated_at,
+            });
+        }
+        for mode in [
+            "--summary",
+            "--tokens",
+            "--csv",
+            "--json",
+            "--watch",
+            "--out=file",
+        ] {
+            let cli = CliArgs::parse([mode, "--provider=claude", "--hot"]).unwrap();
+            let filtered = filter_cli_report(report.clone(), &cli);
+            assert_eq!(filtered.providers.len(), 1);
+            assert_eq!(filtered.providers[0].status, ProviderStatus::Expired);
+            if cli.summary {
+                let mut bytes = Vec::new();
+                write_cli_report(&mut bytes, &cli, &filtered, true, false).unwrap();
+                assert!(String::from_utf8(bytes).unwrap().contains("[expired]"));
+            }
+        }
+    }
 
     #[test]
     fn cli_parses_flags_and_provider_forms() {
@@ -554,6 +612,7 @@ mod tests {
             "--json",
             "--summary",
             "--tokens",
+            "--hot",
             "--provider",
             "--tray",
             "--open",

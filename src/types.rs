@@ -52,6 +52,7 @@ providers! {
 pub enum ProviderStatus {
     Connected,
     RateLimited,
+    Expired,
     Stale,
     NotDetected,
     Error,
