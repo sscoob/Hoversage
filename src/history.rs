@@ -35,13 +35,21 @@ impl History {
     }
 
     fn record_today(&mut self, today: NaiveDate, total: u64, accounts: &[(String, u64)]) -> bool {
+        // Allow up to 30 days ahead so stale refreshes older than the 30-day window are still
+        // ignored, while pruning far-future clock skew so it cannot permanently lock out history.
+        let max_allowed = today.checked_add_days(Days::new(30)).unwrap_or(today);
+        let mut changed = false;
+        for days in std::iter::once(&mut self.days).chain(self.accounts.values_mut()) {
+            let before = days.len();
+            days.retain(|&day, _| day <= max_allowed);
+            changed |= before != days.len();
+        }
         // A refresh from before midnight can acquire the lock after a newer one.
         let newest = self
             .days
             .last_key_value()
-            .map_or(today, |(&day, _)| day.max(today));
+            .map_or(today, |(&day, _)| day.max(today).min(max_allowed));
         let recent = |day: NaiveDate| (newest - day).num_days() < 30;
-        let mut changed = false;
         for days in std::iter::once(&mut self.days).chain(self.accounts.values_mut()) {
             let before = days.len();
             days.retain(|day, _| recent(*day));
@@ -311,5 +319,22 @@ mod tests {
         History::update(&path, day, 20, &[]).unwrap();
         assert_eq!(History::load(&path).unwrap().days[&day], 20);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn future_clock_skew_is_pruned_and_does_not_lock_out_today() {
+        let mut h = History::default();
+        let today = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+        let far_future = NaiveDate::from_ymd_opt(2030, 1, 1).unwrap();
+        h.days.insert(far_future, 999);
+        h.accounts
+            .entry("work".into())
+            .or_default()
+            .insert(far_future, 999);
+
+        assert!(h.record_today(today, 42, &[("work".into(), 42)]));
+        assert!(!h.days.contains_key(&far_future));
+        assert_eq!(h.days.get(&today).copied(), Some(42));
+        assert_eq!(h.accounts["work"].get(&today).copied(), Some(42));
     }
 }

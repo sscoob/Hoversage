@@ -197,16 +197,25 @@ fn watch_interval(value: &str) -> Result<u64, String> {
 
 fn attach_parent_console() {
     use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
-    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows::Win32::System::Console::{
+        GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
     unsafe {
-        let redirected = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-            .into_iter()
-            .any(|kind| {
-                GetStdHandle(kind)
-                    .is_ok_and(|h| matches!(GetFileType(h), FILE_TYPE_PIPE | FILE_TYPE_DISK))
+        let saved: [_; 2] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|kind| {
+            let handle = GetStdHandle(kind).ok().filter(|&h| {
+                !h.is_invalid() && matches!(GetFileType(h), FILE_TYPE_PIPE | FILE_TYPE_DISK)
             });
-        if !redirected {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            (kind, handle)
+        });
+        if saved.iter().all(|(_, h)| h.is_some()) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            for (kind, handle) in saved {
+                if let Some(h) = handle {
+                    let _ = SetStdHandle(kind, h);
+                }
+            }
         }
     }
 }

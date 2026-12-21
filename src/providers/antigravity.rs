@@ -165,7 +165,10 @@ fn access(a: &Agent, c: Config) -> Result<String> {
             e
         }
     })?;
-    let token = string(&data["access_token"]).ok_or(INVALID)?.to_owned();
+    let token = string(&data["access_token"])
+        .and_then(balance::clean_token)
+        .ok_or(INVALID)?
+        .to_owned();
     if let Some(ttl) = data["expires_in"].as_i64().filter(|n| *n > 60) {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(
@@ -517,7 +520,7 @@ fn ls_quota(
     let rpc = |method, body| {
         let url = format!("http://{addr}/exa.language_server_pb.LanguageServerService/{method}");
         let mut req = a.post(&url).timeout(Duration::from_secs(4));
-        if let Some(csrf) = csrf {
+        if let Some(csrf) = csrf.and_then(balance::clean_token) {
             req = req.set("x-codeium-csrf-token", csrf);
         }
         capped_response(req.send_json(body))

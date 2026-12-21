@@ -4,7 +4,7 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 pub fn shortcut_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA").filter(|s| !s.is_empty())?;
@@ -29,8 +29,8 @@ fn read_target(lnk: &Path) -> Option<PathBuf> {
         let wide = HSTRING::from(lnk.as_os_str());
         persist.Load(&wide, STGM_READ).ok()?;
         let mut buf = [0u16; 1024];
-        let mut icon_idx = 0i32;
-        link.GetIconLocation(&mut buf, &mut icon_idx).ok()?;
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let s = String::from_utf16_lossy(&buf[..len]);
         (!s.trim().is_empty()).then(|| PathBuf::from(s))

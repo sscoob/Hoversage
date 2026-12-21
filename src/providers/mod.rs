@@ -32,13 +32,16 @@ const INVALID: &str = "Unrecognized usage response";
 /// The provider's own app owns the login and refreshes it the next time it runs.
 const EXPIRED: &str = "Sign-in expired";
 
-fn agent() -> Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(8))
-        .timeout(Duration::from_secs(15))
-        .build()
+fn agent() -> &'static Agent {
+    static AGENT: OnceLock<Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .build()
+    })
 }
 
 fn response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
@@ -559,7 +562,7 @@ pub fn fetch_all_streaming(
     let results = collect_probes(&ids, previous, progress, |id| {
         home.as_ref().map_or_else(
             || (false, vec![(snapshot(id), false)]),
-            |p| (true, probe(id, &a, p, skip_accounts, aliases)),
+            |p| (true, probe(id, a, p, skip_accounts, aliases)),
         )
     });
     let mut cache_changed = false;
@@ -858,7 +861,7 @@ mod tests {
             ProviderId::Cline,
         ] {
             assert_eq!(
-                probe(id, &a, &dir, &no_accts, &HashMap::new())[0].0.status,
+                probe(id, a, &dir, &no_accts, &HashMap::new())[0].0.status,
                 ProviderStatus::NotDetected
             );
         }

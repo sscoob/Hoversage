@@ -1613,17 +1613,13 @@ impl D2dRenderer {
                 } else {
                     // Reserve the caret width even while hidden so long names never jump.
                     let limit = field.right - field.left - 6.0;
-                    let tail = draft
-                        .char_indices()
-                        .map(|(i, _)| &draft[i..])
-                        .find(|s| self.measure_text_width(s, &self.fmt_label) <= limit)
-                        .unwrap_or_default();
+                    let tail = self.fit_text_tail(draft, &self.fmt_label, limit);
                     if selected {
                         rt.FillRectangle(
                             &D2D_RECT_F {
                                 left: field.left - 2.0,
                                 right: field.left
-                                    + self.measure_text_width(tail, &self.fmt_label)
+                                    + self.measure_text_width_uncached(tail, &self.fmt_label)
                                     + 2.0,
                                 top: fr.top + 4.0,
                                 bottom: fr.bottom - 4.0,
@@ -1645,7 +1641,9 @@ impl D2dRenderer {
                     &b.text_muted,
                 )
             } else {
-                (format!("{}{caret}", state.filter_query), &b.text_pri)
+                let limit = field.right - field.left - 6.0;
+                let tail = self.fit_text_tail(state.filter_query, &self.fmt_label, limit);
+                (format!("{tail}{caret}"), &b.text_pri)
             };
             if !renaming {
                 draw_search_icon(rt, fr.left + 14.0, fr.top + 14.0, &b.text_muted);
@@ -1852,8 +1850,11 @@ impl D2dRenderer {
             let bars = sparkline(&state.report.daily_tokens);
             if let Some(breakdown) = total_tokens_breakdown(visible, active_period, bars.is_some())
             {
-                let card_h = total_tokens_card_height(visible, active_period, bars.is_some())
-                    .unwrap_or(TOTAL_TOKENS_CARD_H);
+                let card_h = if breakdown.active_total > 0 {
+                    TOTAL_TOKENS_INSIGHT_CARD_H
+                } else {
+                    TOTAL_TOKENS_CARD_H
+                } + if bars.is_some() { TREND_ROW_H } else { 0.0 };
                 let card_rect = D2D_RECT_F {
                     left: PAD_X,
                     top: y,
@@ -2815,7 +2816,6 @@ impl D2dRenderer {
                                     },
                                     0.38 + 0.18 * row_hv,
                                 );
-                                let tip_b = b.set_scratch(tip_col);
                                 let tip_center = D2D_POINT_2F {
                                     x: fill_rect.right - rad,
                                     y: (bar_top + bar_bot) * 0.5,
@@ -2837,6 +2837,7 @@ impl D2dRenderer {
                                         glow_b,
                                     );
                                 }
+                                let tip_b = b.set_scratch(tip_col);
                                 rt.FillEllipse(
                                     &D2D1_ELLIPSE {
                                         point: tip_center,
@@ -4008,6 +4009,51 @@ impl D2dRenderer {
         );
     }
 
+    unsafe fn measure_text_width_uncached(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        if let Ok(layout) = self
+            .dwrite_factory
+            .CreateTextLayout(&wide, fmt, 1000.0, 40.0)
+        {
+            let mut metrics = Default::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+        text.chars().count() as f32 * 7.2
+    }
+
+    unsafe fn fit_text_tail<'a>(
+        &self,
+        text: &'a str,
+        fmt: &IDWriteTextFormat,
+        limit: f32,
+    ) -> &'a str {
+        if text.is_empty() || limit <= 0.0 {
+            return "";
+        }
+        if self.measure_text_width_uncached(text, fmt) <= limit {
+            return text;
+        }
+        let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let mut lo = 0usize;
+        let mut hi = offsets.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.measure_text_width_uncached(&text[offsets[mid]..], fmt) <= limit {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        offsets.get(lo).map_or("", |&idx| &text[idx..])
+    }
+
     unsafe fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -4022,24 +4068,7 @@ impl D2dRenderer {
         {
             return hit;
         }
-        let width = {
-            let mut wide = self.utf16_buf.borrow_mut();
-            wide.clear();
-            wide.extend(text.encode_utf16());
-            if let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, fmt, 1000.0, 40.0)
-            {
-                let mut metrics = Default::default();
-                if layout.GetMetrics(&mut metrics).is_ok() {
-                    metrics.widthIncludingTrailingWhitespace
-                } else {
-                    text.chars().count() as f32 * 7.2
-                }
-            } else {
-                text.chars().count() as f32 * 7.2
-            }
-        };
+        let width = self.measure_text_width_uncached(text, fmt);
         let mut cache = self.width_cache.borrow_mut();
         let total: usize = cache.values().map(HashMap::len).sum();
         if total >= 512 {

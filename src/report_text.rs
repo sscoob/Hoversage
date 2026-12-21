@@ -469,6 +469,20 @@ fn write_csv_file(
     Ok(name)
 }
 
+fn csv_safe_text(field: &str) -> std::borrow::Cow<'_, str> {
+    let starts_formula = |s: &str| {
+        matches!(
+            s.as_bytes().first(),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+        )
+    };
+    if starts_formula(field) || starts_formula(field.trim_start()) {
+        std::borrow::Cow::Owned(format!("'{field}"))
+    } else {
+        std::borrow::Cow::Borrowed(field)
+    }
+}
+
 /// Export one row per account. Primary quota is the provider's first ordered bar.
 pub fn format_csv_report(report: &UsageReport) -> String {
     let mut out = String::from("provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens\r\n");
@@ -518,16 +532,21 @@ pub fn format_csv_report(report: &UsageReport) -> String {
             week.as_deref().unwrap_or(""),
             month.as_deref().unwrap_or(""),
         ];
-        for (index, field) in fields.iter().enumerate() {
+        for (index, raw_field) in fields.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
+            let field = if matches!(index, 1 | 2 | 6) {
+                csv_safe_text(raw_field)
+            } else {
+                std::borrow::Cow::Borrowed(*raw_field)
+            };
             if field.contains([',', '"', '\r', '\n']) {
                 out.push('"');
                 out.push_str(&field.replace('"', "\"\""));
                 out.push('"');
             } else {
-                out.push_str(field);
+                out.push_str(&field);
             }
         }
         out.push_str("\r\n");
@@ -1567,5 +1586,19 @@ mod tests {
             multi_out.contains("Total tokens: 1.5K today, 3.0K in 7d, 5.0K in 30d"),
             "{multi_out}"
         );
+    }
+
+    #[test]
+    fn csv_report_neutralizes_formula_injection_in_text_columns() {
+        let mut p = snap(ProviderId::DeepSeek, ProviderStatus::Connected, &[("Quota", 12.5)]);
+        p.name = "=HYPERLINK(\"http://evil\")".into();
+        p.account_label = Some("  +cmd|' /C calc'!A0".into());
+        p.badge = Some("@SUM(A1:A2)".into());
+        let csv = format_csv_report(&report(vec![p]));
+        let row = csv.lines().nth(1).unwrap();
+        assert!(row.contains("\"'=HYPERLINK(\"\"http://evil\"\")\""), "{row}");
+        assert!(row.contains("'  +cmd|' /C calc'!A0"), "{row}");
+        assert!(row.contains("'@SUM(A1:A2)"), "{row}");
+        assert!(row.contains(",12.5,"), "{row}");
     }
 }

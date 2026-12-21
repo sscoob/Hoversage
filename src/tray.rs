@@ -347,6 +347,7 @@ struct AppState {
     syncing_style: bool,
     sizing_start_h_dip: Option<f32>,
     tray_icon: Option<HICON>,
+    last_tray_icon_frame: Option<IconFrame>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
     last_win_icon_key: Option<(crate::config::AccentColor, u8)>,
@@ -654,7 +655,18 @@ impl AppState {
     }
 
     fn export_snapshot(&mut self) {
-        match report_text::save_csv_snapshot(&self.report) {
+        let filtered = UsageReport {
+            providers: self
+                .report
+                .providers
+                .iter()
+                .filter(|p| !self.config.is_snapshot_hidden(p))
+                .cloned()
+                .collect(),
+            updated_at: self.report.updated_at,
+            daily_tokens: self.report.daily_tokens.clone(),
+        };
+        match report_text::save_csv_snapshot(&filtered) {
             Ok(name) => self.show_toast(format!("Saved {name}"), false),
             Err(err) => self.show_toast(format!("CSV export failed: {err}"), true),
         }
@@ -802,24 +814,37 @@ impl AppState {
             }
         }
         self.icon_timer_on = active;
-        let new_icon = create_tray_icon(frame);
-        let old_icon = if new_icon.is_some() {
-            std::mem::replace(&mut self.tray_icon, new_icon)
+        let needs_add = add_new || !self.tray_added;
+        let include_tip = with_tip || needs_add;
+        let icon_changed =
+            needs_add || self.tray_icon.is_none() || self.last_tray_icon_frame != Some(frame);
+        if !icon_changed && !include_tip {
+            return;
+        }
+        let old_icon = if icon_changed {
+            let new_icon = create_tray_icon(frame);
+            if new_icon.is_some() {
+                self.last_tray_icon_frame = Some(frame);
+                std::mem::replace(&mut self.tray_icon, new_icon)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let needs_add = add_new || !self.tray_added;
-        let include_tip = with_tip || needs_add;
+        let mut flags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(0);
+        if needs_add || include_tip {
+            flags |= NIF_MESSAGE | NIF_TIP;
+        }
+        if needs_add || icon_changed {
+            flags |= NIF_ICON;
+        }
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: 1,
-            uFlags: if include_tip {
-                NIF_MESSAGE | NIF_ICON | NIF_TIP
-            } else {
-                NIF_ICON
-            },
+            uFlags: flags,
             uCallbackMessage: WM_APP_TRAY,
             hIcon: self.tray_icon.unwrap_or_default(),
             ..Default::default()
@@ -2031,6 +2056,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             syncing_style: false,
             sizing_start_h_dip: None,
             tray_icon: None,
+            last_tray_icon_frame: None,
             win_icon_big: None,
             win_icon_small: None,
             last_win_icon_key: None,

@@ -147,7 +147,7 @@ fn resolve_account_id(creds: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| string(&tokens["id_token"]).and_then(jwt_account_id))
         .or_else(|| string(&tokens["access_token"]).and_then(jwt_account_id))
-        .filter(|id| !id.bytes().any(|b| b == b'\r' || b == b'\n'))
+        .and_then(|id| balance::clean_token(&id).map(str::to_owned))
 }
 
 fn call_wham_usage(
@@ -169,8 +169,8 @@ fn call_wham_usage(
 
 fn refreshed_codex_creds(path: &Path, prev_token: &str) -> Option<(String, Option<String>)> {
     let creds = t3::read_stable_json(path)?;
-    let tok = string(&creds["tokens"]["access_token"])?;
-    if tok == prev_token || tok.bytes().any(|b| b == b'\r' || b == b'\n') {
+    let tok = string(&creds["tokens"]["access_token"]).and_then(balance::clean_token)?;
+    if tok == prev_token {
         return None;
     }
     Some((tok.to_owned(), resolve_account_id(&creds)))
@@ -179,12 +179,12 @@ fn refreshed_codex_creds(path: &Path, prev_token: &str) -> Option<(String, Optio
 fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let auth_path = codex_dir.join("auth.json");
     let creds = t3::read_stable_json(&auth_path).unwrap_or_default();
-    let Some(initial_token) = string(&creds["tokens"]["access_token"]) else {
+    let Some(raw_token) = string(&creds["tokens"]["access_token"]) else {
         return Ok(());
     };
-    if initial_token.bytes().any(|b| b == b'\r' || b == b'\n') {
+    let Some(initial_token) = balance::clean_token(raw_token) else {
         return Err(EXPIRED);
-    }
+    };
     let mut token = initial_token.to_owned();
     let mut account = resolve_account_id(&creds);
     let today = Local::now().date_naive();
@@ -546,7 +546,7 @@ mod tests {
         }));
         assert_eq!(session.data.daily_tokens[&today], 42);
 
-        assert!(fetch_monthly(&agent(), "tok", "").is_none());
+        assert!(fetch_monthly(agent(), "tok", "").is_none());
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
         let huge = ureq::Response::new(200, "OK", &big).unwrap();
         assert_eq!(codex_response(Ok(huge), now), Err((INVALID, None)));

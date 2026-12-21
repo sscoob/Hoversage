@@ -585,7 +585,7 @@ const OAUTH_CLIENT_SECRET = "s-2";"#;
         .unwrap();
 
         let mut s = snapshot(ProviderId::GeminiCli);
-        fetch(&agent(), &home, &mut s).unwrap();
+        fetch(agent(), &home, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Connected);
         assert_eq!(s.note.as_deref(), Some("Sessions 1 today · API key mode"));
         assert_eq!(s.local_tokens.unwrap().today_tokens, 20);

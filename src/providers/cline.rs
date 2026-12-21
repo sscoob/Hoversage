@@ -209,7 +209,7 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         return finish_local_only(real_home, standalone, s);
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
-    let Some(token) = string(&login["accessToken"]) else {
+    let Some(token) = string(&login["accessToken"]).and_then(balance::clean_token) else {
         return finish_local_only(real_home, standalone, s);
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
@@ -331,7 +331,7 @@ mod tests {
         .unwrap();
 
         let mut s = snapshot(ProviderId::Cline);
-        fetch(&agent(), &home, &mut s).unwrap();
+        fetch(agent(), &home, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Connected);
         let t = s.local_tokens.unwrap();
         assert_eq!((t.today_tokens, t.today_sessions), (55, 1));
@@ -357,7 +357,7 @@ mod tests {
         ));
         std::fs::create_dir_all(home.join(".cline/tasks")).unwrap();
         let mut s = snapshot(ProviderId::Cline);
-        fetch(&agent(), &home, &mut s).unwrap();
+        fetch(agent(), &home, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::NotDetected);
 
         let task_dir = home.join(".cline/tasks/t1");
@@ -368,7 +368,7 @@ mod tests {
         )
         .unwrap();
         let mut s2 = snapshot(ProviderId::Cline);
-        fetch(&agent(), &home, &mut s2).unwrap();
+        fetch(agent(), &home, &mut s2).unwrap();
         assert_eq!(s2.status, ProviderStatus::Connected);
         assert_eq!(s2.local_tokens.unwrap().today_tokens, 25);
         assert_eq!(s2.badge.as_deref(), Some("$0.15 this week"));

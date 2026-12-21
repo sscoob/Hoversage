@@ -165,9 +165,10 @@ pub fn query_one(db: &Path, sql: &str) -> Option<String> {
                 return None;
             }
             // Call `column_text` before `column_bytes` per SQLite's conversion/lifetime rules.
+            const MAX_COL_BYTES: c_int = 4 * 1024 * 1024;
             let p = (api.text)(stmt, 0);
             let n = (api.bytes)(stmt, 0);
-            if p.is_null() || n < 0 {
+            if p.is_null() || !(0..=MAX_COL_BYTES).contains(&n) {
                 return None;
             }
             if n == 0 {

@@ -175,8 +175,8 @@ fn call_usage(a: &Agent, token: &str, now: DateTime<Utc>) -> std::result::Result
 fn valid_fresh_token(path: &Path, prev_token: &str, now: DateTime<Utc>) -> Option<(String, Option<String>)> {
     let creds = t3::read_stable_json(path)?;
     let oauth = &creds["claudeAiOauth"];
-    let tok = string(&oauth["accessToken"])?;
-    if tok == prev_token || tok.bytes().any(|b| b == b'\r' || b == b'\n') || is_token_expired(oauth, now) {
+    let tok = string(&oauth["accessToken"]).and_then(balance::clean_token)?;
+    if tok == prev_token || is_token_expired(oauth, now) {
         return None;
     }
     Some((tok.to_owned(), parse_plan(oauth)))
@@ -186,12 +186,12 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
     let creds_path = claude_dir.join(".credentials.json");
     let creds = t3::read_stable_json(&creds_path).unwrap_or_default();
     let oauth = &creds["claudeAiOauth"];
-    let Some(initial_token) = string(&oauth["accessToken"]) else {
+    let Some(raw_token) = string(&oauth["accessToken"]) else {
         return Ok(());
     };
-    if initial_token.bytes().any(|b| b == b'\r' || b == b'\n') {
+    let Some(initial_token) = balance::clean_token(raw_token) else {
         return Err(EXPIRED);
-    }
+    };
     s.plan = parse_plan(oauth);
     let today = Local::now().date_naive();
     s.local_tokens = Some(scan_claude_logs(&claude_dir.join("projects"), today));

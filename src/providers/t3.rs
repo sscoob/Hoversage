@@ -159,21 +159,39 @@ struct InstanceMeta {
     home_path: Option<PathBuf>,
 }
 
+fn is_safe_local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let valid_root = match first {
+        Component::Prefix(p) => {
+            matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                && matches!(comps.next(), Some(Component::RootDir))
+        }
+        Component::RootDir => !cfg!(windows),
+        _ => false,
+    };
+    valid_root && comps.all(|c| !matches!(c, Component::ParentDir | Component::Prefix(_)))
+}
+
 fn resolve_home_path(home: &Path, raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "~" {
-        return Some(home.to_path_buf());
-    }
-    if let Some(rest) = trimmed
+    let resolved = if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        return Some(home.join(rest));
-    }
-    Some(PathBuf::from(trimmed))
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    is_safe_local_path(&resolved).then_some(resolved)
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex (zero external crates).
@@ -684,5 +702,29 @@ mod tests {
         assert_eq!(found[1].dir, joshua);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_home_path_rejects_unc_device_relative_and_traversal() {
+        let home = std::env::temp_dir();
+        assert_eq!(resolve_home_path(&home, "~"), Some(home.clone()));
+        assert_eq!(
+            resolve_home_path(&home, "~/.codex-alt"),
+            Some(home.join(".codex-alt"))
+        );
+        for bad in [
+            "",
+            "   ",
+            "relative/path",
+            "~/../../escape",
+            "\\\\evil\\share\\codex",
+            "//evil/share/codex",
+            "\\\\?\\UNC\\evil\\share",
+            "\\\\.\\pipe\\test",
+            "C:relative\\path",
+            "C:\\Users\\test\\..\\escape",
+        ] {
+            assert_eq!(resolve_home_path(&home, bad), None, "should reject {bad:?}");
+        }
     }
 }

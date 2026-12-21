@@ -16,7 +16,7 @@ const MAX_CACHED_SESSIONS: usize = 4096;
 struct CachedSession {
     len: u64,
     modified: SystemTime,
-    daily_tokens: HashMap<NaiveDate, u64>,
+    daily_tokens: Option<HashMap<NaiveDate, u64>>,
 }
 
 static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
@@ -212,7 +212,9 @@ enum VibeCandidate {
     Summary(PathBuf),
     Legacy {
         meta: PathBuf,
+        meta_stamp: Option<(SystemTime, u64)>,
         messages: PathBuf,
+        messages_stamp: Option<(SystemTime, u64)>,
     },
 }
 
@@ -269,10 +271,19 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         let sdir = entry.path();
         let meta = sdir.join("meta.json");
         let messages = sdir.join("messages.jsonl");
-        if let Some((modified, len)) = file_stamp(&meta, cutoff) {
-            candidates.push((modified, len, VibeCandidate::Legacy { meta, messages }));
-        } else if let Some((modified, len)) = file_stamp(&messages, cutoff) {
-            candidates.push((modified, len, VibeCandidate::Legacy { meta, messages }));
+        let meta_stamp = file_stamp(&meta, cutoff);
+        let messages_stamp = file_stamp(&messages, cutoff);
+        if let Some((modified, len)) = meta_stamp.or(messages_stamp) {
+            candidates.push((
+                modified,
+                len,
+                VibeCandidate::Legacy {
+                    meta,
+                    meta_stamp,
+                    messages,
+                    messages_stamp,
+                },
+            ));
         }
     }
 
@@ -282,13 +293,32 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     }
 
     let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut active = HashSet::new();
     let mut summary = TokenSummary::default();
 
+    let lookup = |path: &Path, modified: SystemTime, len: u64| -> Option<Option<HashMap<NaiveDate, u64>>> {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(path)
+            .filter(|c| c.len == len && c.modified == modified)
+            .map(|c| c.daily_tokens.clone())
+    };
+    let store = |path: PathBuf, modified: SystemTime, len: u64, daily_tokens: Option<HashMap<NaiveDate, u64>>| {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            path,
+            CachedSession {
+                len,
+                modified,
+                daily_tokens,
+            },
+        );
+    };
+
     for (modified, len, cand) in candidates {
-        let mut record_daily = |path: PathBuf, daily: &HashMap<NaiveDate, u64>| {
+        let mut record_daily = |path: PathBuf, daily: Option<&HashMap<NaiveDate, u64>>| {
             active.insert(path);
+            let Some(daily) = daily else { return };
             let mut active_today = false;
             for (&day, &tokens) in daily {
                 if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
@@ -302,75 +332,56 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
 
         match cand {
             VibeCandidate::Summary(path) => {
-                if let Some(hit) = cache
-                    .get(&path)
-                    .filter(|c| c.len == len && c.modified == modified)
-                    .cloned()
-                {
-                    record_daily(path, &hit.daily_tokens);
-                } else if let Some(daily) = parse_summary_or_meta(&path) {
-                    cache.insert(
-                        path.clone(),
-                        CachedSession {
-                            len,
-                            modified,
-                            daily_tokens: daily.clone(),
-                        },
-                    );
-                    record_daily(path, &daily);
+                if let Some(hit) = lookup(&path, modified, len) {
+                    record_daily(path, hit.as_ref());
                 } else {
-                    cache.remove(&path);
+                    let parsed = parse_summary_or_meta(&path);
+                    store(path.clone(), modified, len, parsed.clone());
+                    record_daily(path, parsed.as_ref());
                 }
             }
-            VibeCandidate::Legacy { meta, messages } => {
-                if let Some(hit) = cache
-                    .get(&meta)
-                    .filter(|c| c.len == len && c.modified == modified)
-                    .cloned()
-                {
-                    record_daily(meta, &hit.daily_tokens);
-                    continue;
+            VibeCandidate::Legacy {
+                meta,
+                meta_stamp,
+                messages,
+                messages_stamp,
+            } => {
+                if let Some((meta_mod, meta_len)) = meta_stamp {
+                    if let Some(hit) = lookup(&meta, meta_mod, meta_len) {
+                        let has_stats = hit.is_some();
+                        record_daily(meta.clone(), hit.as_ref());
+                        if has_stats {
+                            continue;
+                        }
+                    } else {
+                        let parsed = parse_summary_or_meta(&meta);
+                        store(meta.clone(), meta_mod, meta_len, parsed.clone());
+                        let has_stats = parsed.is_some();
+                        record_daily(meta.clone(), parsed.as_ref());
+                        if has_stats {
+                            continue;
+                        }
+                    }
                 }
-                if let Some(daily) = parse_summary_or_meta(&meta) {
-                    cache.insert(
-                        meta.clone(),
-                        CachedSession {
-                            len,
-                            modified,
-                            daily_tokens: daily.clone(),
-                        },
-                    );
-                    record_daily(meta, &daily);
-                    continue;
-                }
-                let Some((msg_mod, msg_len)) = file_stamp(&messages, cutoff) else {
+                let Some((msg_mod, msg_len)) = messages_stamp else {
                     continue;
                 };
-                if let Some(hit) = cache
-                    .get(&messages)
-                    .filter(|c| c.len == msg_len && c.modified == msg_mod)
-                    .cloned()
-                {
-                    record_daily(messages, &hit.daily_tokens);
+                if let Some(hit) = lookup(&messages, msg_mod, msg_len) {
+                    record_daily(messages, hit.as_ref());
                     continue;
                 }
                 let fallback_ts = read(&meta).as_ref().and_then(meta_timestamp);
-                if let Some(daily) = parse_messages_jsonl(&messages, fallback_ts, msg_mod) {
-                    cache.insert(
-                        messages.clone(),
-                        CachedSession {
-                            len: msg_len,
-                            modified: msg_mod,
-                            daily_tokens: daily.clone(),
-                        },
-                    );
-                    record_daily(messages, &daily);
-                }
+                let parsed = parse_messages_jsonl(&messages, fallback_ts, msg_mod);
+                store(messages.clone(), msg_mod, msg_len, parsed.clone());
+                record_daily(messages, parsed.as_ref());
             }
         }
     }
 
-    cache.retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
+    cache_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
     summary
 }
 

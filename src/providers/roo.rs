@@ -268,11 +268,8 @@ pub(super) fn scan_task_roots(
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTask>>> = OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    scan_roots(roots, name, today, &mut cache, s)
+    let cache = CACHE.get_or_init(Mutex::default);
+    scan_roots_locked(roots, name, today, cache, s)
 }
 
 #[cfg(test)]
@@ -298,14 +295,17 @@ fn scan(
     .into_iter()
     .map(|host| root.join(host).join("User/globalStorage").join(ext_id).join("tasks"))
     .collect();
-    scan_roots(&roots, name, today, cache, s)
+    let mutex = Mutex::new(std::mem::take(cache));
+    let res = scan_roots_locked(&roots, name, today, &mutex, s);
+    *cache = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+    res
 }
 
-fn scan_roots(
+fn scan_roots_locked(
     roots: &[PathBuf],
     name: &'static str,
     today: NaiveDate,
-    cache: &mut HashMap<PathBuf, CachedTask>,
+    cache_mutex: &Mutex<HashMap<PathBuf, CachedTask>>,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
     let mut summary = TokenSummary::default();
@@ -313,6 +313,7 @@ fn scan_roots(
     let mut today_spend = 0.;
     let mut week_sessions = 0u64;
     let mut detected = false;
+    let mut read_error = false;
     // An editor migration can leave two copies of a task. Use the newest (tie-break largest) copy.
     let mut files = HashMap::new();
     let mut unreadable = 0u32;
@@ -321,11 +322,8 @@ fn scan_roots(
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                return Err(match name {
-                    "Roo Code" => "Cannot read Roo Code tasks",
-                    "Cline" => "Cannot read Cline tasks",
-                    _ => "Cannot read extension tasks",
-                });
+                read_error = true;
+                continue;
             }
         };
         detected = true;
@@ -364,58 +362,86 @@ fn scan_roots(
         file_list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         file_list.truncate(MAX_CACHED_TASKS);
     }
+    let mut misses = Vec::new();
     let mut active = HashSet::new();
-    for (modified, size, path) in file_list {
-        if size == 0 {
-            continue;
-        }
-        if size > MAX_TASK_FILE_BYTES {
-            unreadable = unreadable.saturating_add(1);
-            continue;
-        }
-        if !cache
-            .get(&path)
-            .is_some_and(|c| c.modified == modified && c.size == size)
-        {
-            let Some(task) = File::open(&path)
-                .ok()
-                .and_then(|file| parse(std::io::BufReader::new(file)).ok())
-            else {
+    {
+        let cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        for (modified, size, path) in &file_list {
+            if *size == 0 {
+                continue;
+            }
+            if *size > MAX_TASK_FILE_BYTES {
                 unreadable = unreadable.saturating_add(1);
                 continue;
-            };
-            cache.insert(
-                path.clone(),
-                CachedTask {
-                    modified,
-                    size,
-                    task,
-                },
-            );
-        }
-        let mut this_week = false;
-        for (&date, day) in &cache[&path].task.0 {
-            if logs::add_date(&mut summary, today, date, day.tokens) {
-                if day.tokens > 0 || day.spend > 0.0 {
-                    summary.today_sessions = summary.today_sessions.saturating_add(1);
-                }
-                if (today_spend + day.spend).is_finite() {
-                    today_spend += day.spend;
-                }
             }
-            if (0..7).contains(&(today - date).num_days()) {
-                if (spend + day.spend).is_finite() {
-                    spend += day.spend;
-                }
-                if day.tokens > 0 || day.spend > 0.0 {
-                    this_week = true;
-                }
+            if cache
+                .get(path)
+                .is_some_and(|c| c.modified == *modified && c.size == *size)
+            {
+                active.insert(path.clone());
+            } else {
+                misses.push((*modified, *size, path.clone()));
             }
         }
-        week_sessions += u64::from(this_week);
-        active.insert(path);
     }
-    cache.retain(|p, _| !roots.iter().any(|r| p.starts_with(r)) || active.contains(p));
+    let mut parsed_misses = Vec::with_capacity(misses.len());
+    for (modified, size, path) in misses {
+        let Some(task) = File::open(&path)
+            .ok()
+            .and_then(|file| parse(std::io::BufReader::new(file)).ok())
+        else {
+            unreadable = unreadable.saturating_add(1);
+            continue;
+        };
+        active.insert(path.clone());
+        parsed_misses.push((
+            path,
+            CachedTask {
+                modified,
+                size,
+                task,
+            },
+        ));
+    }
+    {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, entry) in parsed_misses {
+            cache.insert(path, entry);
+        }
+        for path in &active {
+            let Some(cached) = cache.get(path) else {
+                continue;
+            };
+            let mut this_week = false;
+            for (&date, day) in &cached.task.0 {
+                if logs::add_date(&mut summary, today, date, day.tokens) {
+                    if day.tokens > 0 || day.spend > 0.0 {
+                        summary.today_sessions = summary.today_sessions.saturating_add(1);
+                    }
+                    if (today_spend + day.spend).is_finite() {
+                        today_spend += day.spend;
+                    }
+                }
+                if (0..7).contains(&(today - date).num_days()) {
+                    if (spend + day.spend).is_finite() {
+                        spend += day.spend;
+                    }
+                    if day.tokens > 0 || day.spend > 0.0 {
+                        this_week = true;
+                    }
+                }
+            }
+            week_sessions += u64::from(this_week);
+        }
+        cache.retain(|p, _| !roots.iter().any(|r| p.starts_with(r)) || active.contains(p));
+    }
+    if !detected && read_error {
+        return Err(match name {
+            "Roo Code" => "Cannot read Roo Code tasks",
+            "Cline" => "Cannot read Cline tasks",
+            _ => "Cannot read extension tasks",
+        });
+    }
     if detected {
         if unreadable > 0 && active.is_empty() {
             return Err(match name {
@@ -635,6 +661,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roo.local_tokens.unwrap().today_sessions, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_editor_root_does_not_abort_other_editors() {
+        let ts = Utc::now();
+        let today = logs::local_date(ts);
+        let root = std::env::temp_dir().join(format!(
+            "hs-roo-partial-root-{}-{}",
+            std::process::id(),
+            ts.timestamp_nanos_opt().unwrap()
+        ));
+        // Create a regular file where "Code/.../tasks" expects a directory so read_dir fails.
+        let bad_parent = root.join("Code/User/globalStorage/rooveterinaryinc.roo-cline");
+        fs::create_dir_all(&bad_parent).unwrap();
+        fs::write(bad_parent.join("tasks"), b"not a directory").unwrap();
+
+        let good_task = root.join("Cursor/User/globalStorage/rooveterinaryinc.roo-cline/tasks/t1");
+        fs::create_dir_all(&good_task).unwrap();
+        fs::write(
+            good_task.join("ui_messages.json"),
+            json!([{"ts": ts.timestamp_millis(), "say": "api_req_started", "text": "{\"tokensIn\":25,\"tokensOut\":15,\"cost\":0.01}"}]).to_string(),
+        )
+        .unwrap();
+
+        let mut cache = HashMap::new();
+        let mut s = snapshot(ProviderId::RooCode);
+        scan(
+            &root,
+            "rooveterinaryinc.roo-cline",
+            "Roo Code",
+            today,
+            &mut cache,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.status, ProviderStatus::Connected);
+        assert_eq!(s.local_tokens.unwrap().today_tokens, 40);
         fs::remove_dir_all(root).unwrap();
     }
 }
