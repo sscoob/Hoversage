@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-21
+
+### Fixed
+
+- **Multi-Account T3 Code `setupMode: "existing"` (`config.homePath`) Discovery (`providers/t3.rs`, `providers/codex.rs`, `providers/claude.rs`):**
+  - `t3::discover_profiles` now discovers enabled T3 Code provider instances configured with `config.homePath` / `config.configDir` (including `~/` expansion) even when no hashed `~/.t3/userdata/providers/<driver>/` directory exists — immediately detecting multi-account Codex and Claude Code setups like `Codex JOSHUA` (`~/.codex-joshua`).
+  - Added `t3::primary_display_name()` so when multiple accounts exist, the default account displays its T3 Code `displayName` (e.g. `Codex ME` alongside `Codex JOSHUA`).
+- **Test Coverage:** Expanded test suite to `197` unit tests + `2` CLI integration tests (`199` total).
+
 ## [0.22.0] - 2026-12-21
 
 ### Added

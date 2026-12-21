@@ -156,6 +156,24 @@ struct InstanceMeta {
     key: String,
     display_name: Option<String>,
     enabled: bool,
+    home_path: Option<PathBuf>,
+}
+
+fn resolve_home_path(home: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(home.to_path_buf());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return Some(home.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex (zero external crates).
@@ -252,6 +270,12 @@ fn load_instance_meta(home: &Path, driver_names: &[&str]) -> HashMap<String, Ins
         }
         let display_name = string(&val["displayName"]).map(|s| s.trim().to_owned());
         let enabled = val["enabled"].as_bool().unwrap_or(true);
+        let home_path = val
+            .pointer("/config/homePath")
+            .or_else(|| val.pointer("/config/configDir"))
+            .or_else(|| val.pointer("/homePath"))
+            .and_then(string)
+            .and_then(|raw| resolve_home_path(home, raw));
         let hash = sha256_hex(key.as_bytes());
         by_hash.insert(
             hash,
@@ -259,13 +283,30 @@ fn load_instance_meta(home: &Path, driver_names: &[&str]) -> HashMap<String, Ins
                 key: key.clone(),
                 display_name,
                 enabled,
+                home_path,
             },
         );
     }
     by_hash
 }
 
+/// Display name configured in T3 Code for the primary driver instance (e.g. `"Codex ME"`),
+/// when that instance uses the provider's default home directory instead of a hashed subdir.
+pub(super) fn primary_display_name(
+    home: &Path,
+    driver_names: &[&str],
+    primary_key: &str,
+) -> Option<String> {
+    load_instance_meta(home, driver_names)
+        .into_values()
+        .find(|m| m.enabled && m.key == primary_key)
+        .and_then(|m| m.display_name)
+        .filter(|name| !name.is_empty())
+}
+
 /// Discover all active T3 Code profile directories for a provider driver.
+/// Scans both isolated hashed directories (`~/.t3/userdata/providers/<dir>/<sha256>`) and
+/// `setupMode: "existing"` instances configured with `config.homePath` in `settings.json`.
 /// `primary_key` (e.g. `"antigravity"`) is sorted first; others follow alphabetically by name.
 pub(super) fn discover_profiles(
     home: &Path,
@@ -273,40 +314,56 @@ pub(super) fn discover_profiles(
     driver_names: &[&str],
     primary_key: &str,
 ) -> Vec<T3Profile> {
-    let root = home.join(".t3/userdata/providers").join(dir_name);
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
     let meta = load_instance_meta(home, driver_names);
     let mut profiles = Vec::new();
+    let mut found_keys = HashSet::new();
 
-    for entry in entries.flatten() {
-        let is_dir = entry
-            .file_type()
-            .is_ok_and(|k| k.is_dir() || (k.is_symlink() && entry.path().is_dir()));
-        if !is_dir {
-            continue;
-        }
-        let hash = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let dir = entry.path();
-        if let Some(m) = meta.get(&hash) {
-            if !m.enabled {
+    let root = home.join(".t3/userdata/providers").join(dir_name);
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let is_dir = entry
+                .file_type()
+                .is_ok_and(|k| k.is_dir() || (k.is_symlink() && entry.path().is_dir()));
+            if !is_dir {
                 continue;
             }
-            profiles.push(T3Profile {
-                id: m.key.clone(),
-                display_name: m.display_name.clone(),
-                dir,
-                is_primary: m.key == primary_key,
-            });
-        } else if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            profiles.push(T3Profile {
-                id: hash,
-                display_name: None,
-                dir,
-                is_primary: false,
-            });
+            let hash = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let dir = entry.path();
+            if let Some(m) = meta.get(&hash) {
+                found_keys.insert(m.key.clone());
+                if !m.enabled {
+                    continue;
+                }
+                profiles.push(T3Profile {
+                    id: m.key.clone(),
+                    display_name: m.display_name.clone(),
+                    dir,
+                    is_primary: m.key == primary_key,
+                });
+            } else if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                profiles.push(T3Profile {
+                    id: hash,
+                    display_name: None,
+                    dir,
+                    is_primary: false,
+                });
+            }
         }
+    }
+
+    for m in meta.values() {
+        if !m.enabled || found_keys.contains(&m.key) {
+            continue;
+        }
+        let Some(dir) = m.home_path.as_ref().filter(|p| p.is_dir()) else {
+            continue;
+        };
+        profiles.push(T3Profile {
+            id: m.key.clone(),
+            display_name: m.display_name.clone(),
+            dir: dir.clone(),
+            is_primary: m.key == primary_key,
+        });
     }
 
     profiles.sort_by(|a, b| {
@@ -557,5 +614,75 @@ mod tests {
         );
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0.name, "Claude Code #1");
+    }
+
+    #[test]
+    fn discover_profiles_reads_existing_home_path_without_hashed_root() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-t3-homepath-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let userdata = root.join(".t3/userdata");
+        let joshua = root.join(".codex-joshua");
+        let tilde_alt = root.join(".codex-alt");
+        let disabled = root.join(".codex-disabled");
+        fs::create_dir_all(&userdata).unwrap();
+        fs::create_dir_all(&joshua).unwrap();
+        fs::create_dir_all(&tilde_alt).unwrap();
+        fs::create_dir_all(&disabled).unwrap();
+
+        let settings = serde_json::json!({
+            "providerInstances": {
+                "codex": {
+                    "driver": "codex",
+                    "displayName": "Codex ME"
+                },
+                "codex_2": {
+                    "driver": "codex",
+                    "displayName": "Codex JOSHUA",
+                    "enabled": true,
+                    "config": {
+                        "setupMode": "existing",
+                        "homePath": joshua.to_string_lossy()
+                    }
+                },
+                "codex_3": {
+                    "driver": "codex",
+                    "displayName": "Codex Alt",
+                    "enabled": true,
+                    "config": {
+                        "setupMode": "existing",
+                        "homePath": "~/.codex-alt"
+                    }
+                },
+                "codex_off": {
+                    "driver": "codex",
+                    "displayName": "Codex Disabled",
+                    "enabled": false,
+                    "config": {
+                        "setupMode": "existing",
+                        "homePath": disabled.to_string_lossy()
+                    }
+                }
+            }
+        });
+        fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+
+        assert_eq!(
+            primary_display_name(&root, &["codex"], "codex").as_deref(),
+            Some("Codex ME")
+        );
+
+        let found = discover_profiles(&root, "codex", &["codex"], "codex");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, "codex_3");
+        assert_eq!(found[0].display_name.as_deref(), Some("Codex Alt"));
+        assert_eq!(found[0].dir, tilde_alt);
+        assert_eq!(found[1].id, "codex_2");
+        assert_eq!(found[1].display_name.as_deref(), Some("Codex JOSHUA"));
+        assert_eq!(found[1].dir, joshua);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -68,7 +68,7 @@ pub(super) fn fetch_all(
     aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<(ProviderSnapshot, bool)> {
     let profiles = t3::discover_profiles(home, "codex", &["codex"], "codex").into_iter();
-    let targets = t3::account_targets(
+    let mut targets = t3::account_targets(
         ProviderId::Codex,
         home.join(".codex"),
         profiles,
@@ -80,6 +80,16 @@ pub(super) fn fetch_all(
             string(data.pointer("/tokens/access_token")?).map(str::to_owned)
         },
     );
+    if targets.len() > 1 {
+        if let Some((default, _)) = targets.first_mut() {
+            if default.account_id.is_none() && default.account_label.is_none() {
+                if let Some(label) = t3::primary_display_name(home, &["codex"], "codex") {
+                    default.name = label.clone();
+                    default.account_label = Some(label);
+                }
+            }
+        }
+    }
     t3::probe_targets(targets, |dir, s| fetch_dir(a, dir, s))
 }
 

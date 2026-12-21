@@ -57,7 +57,7 @@ pub(super) fn fetch_all(
     let profiles = ["claudeAgent", "claude"].into_iter().flat_map(|dir| {
         t3::discover_profiles(home, dir, &["claudeAgent", "claude"], "claudeAgent")
     });
-    let targets = t3::account_targets(
+    let mut targets = t3::account_targets(
         ProviderId::Claude,
         home.join(".claude"),
         profiles,
@@ -69,6 +69,18 @@ pub(super) fn fetch_all(
             string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
         },
     );
+    if targets.len() > 1 {
+        if let Some((default, _)) = targets.first_mut() {
+            if default.account_id.is_none() && default.account_label.is_none() {
+                if let Some(label) =
+                    t3::primary_display_name(home, &["claudeAgent", "claude"], "claudeAgent")
+                {
+                    default.name = label.clone();
+                    default.account_label = Some(label);
+                }
+            }
+        }
+    }
     t3::probe_targets(targets, |dir, s| fetch_dir(a, dir, s))
 }
 
