@@ -193,6 +193,9 @@ pub struct ProviderSnapshot {
     /// Optional short label for tooltips/alerts when multiple accounts exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
+    /// Display override only. Keep provider identities and persisted probe data intact.
+    #[serde(skip)]
+    pub nickname: Option<String>,
     /// T3 profile keys merged into this row. Only identifiers are stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_aliases: Option<Vec<String>>,
@@ -228,11 +231,16 @@ impl ProviderSnapshot {
         AccountKey::from_key(&self.key())
     }
 
+    pub fn display_name(&self) -> &str {
+        self.nickname.as_deref().unwrap_or(&self.name)
+    }
+
     /// Label used in alerts and summaries (keeps account distinction clear).
     pub fn alert_label(&self) -> String {
-        self.account_label
-            .as_deref()
-            .map(str::trim)
+        self.nickname
+            .as_ref()
+            .or(self.account_label.as_ref())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| self.id.short_name().to_string())
@@ -240,6 +248,9 @@ impl ProviderSnapshot {
 
     /// Compact label for the 127-character Windows tray tooltip.
     pub fn tooltip_label(&self) -> String {
+        if let Some(name) = &self.nickname {
+            return name.clone();
+        }
         match self
             .account_label
             .as_deref()
@@ -275,6 +286,12 @@ pub struct UsageReport {
 }
 
 impl UsageReport {
+    pub fn apply_nicknames(&mut self, names: &std::collections::HashMap<String, String>) {
+        for p in &mut self.providers {
+            p.nickname = names.get(&p.key()).cloned();
+        }
+    }
+
     pub fn empty() -> Self {
         Self {
             daily_tokens: Vec::new(),
@@ -587,6 +604,7 @@ mod tests {
             id: ProviderId::Antigravity,
             account_id: Some("a".into()),
             account_label: Some("   ".into()),
+            nickname: None,
             profile_aliases: None,
             name: "Antigravity".into(),
             status: ProviderStatus::Connected,

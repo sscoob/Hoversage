@@ -172,7 +172,7 @@ pub fn crossings(
 /// Readable copy of a single provider card.
 pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    let mut head = p.name.clone();
+    let mut head = p.display_name().to_owned();
     if let Some(plan) = non_empty(p.plan.as_deref()) {
         head.push_str(&format!(" ({plan})"));
     }
@@ -277,6 +277,9 @@ fn status_tag(status: ProviderStatus) -> &'static str {
 }
 
 fn provider_display_label(p: &ProviderSnapshot) -> String {
+    if let Some(name) = &p.nickname {
+        return format!("{} ({name})", p.id.display_name());
+    }
     match non_empty(p.account_label.as_deref()) {
         Some(lbl)
             if !lbl.eq_ignore_ascii_case(&p.name)
@@ -320,10 +323,17 @@ fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
-fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
+pub(crate) fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
     p.id.as_str().to_lowercase().contains(query)
         || p.id.display_name().to_lowercase().contains(query)
+        || p.id.short_name().to_lowercase().contains(query)
         || p.name.to_lowercase().contains(query)
+        || p.nickname
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(query))
+        || p.account_id
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(query))
         || p.account_label
             .as_deref()
             .is_some_and(|lbl| lbl.to_lowercase().contains(query))
@@ -489,9 +499,14 @@ pub fn format_csv_report(report: &UsageReport) -> String {
         };
         let fields = [
             p.id.as_str(),
-            &p.name,
-            p.account_label
+            if p.nickname.is_some() {
+                p.id.display_name()
+            } else {
+                &p.name
+            },
+            p.nickname
                 .as_deref()
+                .or(p.account_label.as_deref())
                 .filter(|label| !label.trim().is_empty())
                 .or(p.account_id.as_deref())
                 .unwrap_or(""),
@@ -516,6 +531,50 @@ pub fn format_csv_report(report: &UsageReport) -> String {
             }
         }
         out.push_str("\r\n");
+    }
+    out
+}
+
+pub fn format_cli_resets(report: &UsageReport, now: DateTime<Utc>) -> String {
+    let mut resets = Vec::new();
+    for p in report
+        .providers
+        .iter()
+        .filter(|p| is_active_status(p.status))
+    {
+        for bar in &p.bars {
+            if let Some(at) = bar.resets_at.filter(|&at| at > now) {
+                resets.push((at, p, bar));
+            }
+        }
+    }
+    if resets.is_empty() {
+        return "No upcoming quota resets.".into();
+    }
+    resets.sort_by_key(|row| row.0);
+    let today = now.with_timezone(&Local).date_naive();
+    let mut out = String::from("Upcoming quota resets · local time");
+    for (at, p, bar) in resets {
+        let local = at.with_timezone(&Local);
+        let clock = local.format(if local.date_naive() == today {
+            "%-I:%M %p"
+        } else {
+            "%b %-d %-I:%M %p"
+        });
+        let countdown = if (at - now).num_seconds() < 60 {
+            "<1m".into()
+        } else {
+            format_reset_countdown(at, now)
+        };
+        out.push_str(&format!(
+            "\n  in {countdown:<8}  {clock:<16}  {} · {} · {}% used",
+            provider_display_label(p),
+            bar.label,
+            format_percent(bar.used_percent)
+        ));
+        if let Some(pace) = bar.pace_label(p.id, now) {
+            out.push_str(&format!(" ({pace})"));
+        }
     }
     out
 }
@@ -804,6 +863,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: id.display_name().into(),
             status,
@@ -1184,6 +1244,101 @@ mod tests {
 
         let none = filter_report_by_provider(&full, "nonexistent");
         assert!(none.providers.is_empty());
+    }
+
+    #[test]
+    fn nicknames_reach_reports_and_alerts_without_changing_identity() {
+        let now = Utc::now();
+        let mut row = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[("5h", 90.)],
+        );
+        row.account_id = Some("profile1".into());
+        row.name = "Original account".into();
+        row.account_label = Some("Personal".into());
+        row.local_tokens = Some(TokenSummary {
+            today_tokens: 42,
+            ..Default::default()
+        });
+        row.bars[0].resets_at = Some(now + chrono::Duration::hours(2));
+        let mut data = report(vec![row]);
+        let mut old = data.clone();
+        old.providers[0].bars[0].used_percent = 10.;
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.set_account_nickname("claude:profile1", "Studio, Élan");
+        data.apply_nicknames(&cfg.account_nicknames);
+        for query in ["éLAN", "original", "PERSONAL", "claude code", "profile1"] {
+            let filtered = filter_report_by_provider(&data, query);
+            assert_eq!(filtered.providers.len(), 1);
+            assert_eq!(filtered.providers[0].key(), "claude:profile1");
+        }
+        let alerts = crossings(&[80.], &old, &data, &HashSet::new(), &HashSet::new());
+        assert_eq!(alerts, ["Studio, Élan 5h: 90% used"]);
+        for text in [
+            format_cli_summary(&data, now, false),
+            format_cli_tokens(&data),
+            format_cli_resets(&data, now),
+            provider_summary(&data.providers[0], now),
+            tooltip(
+                &data,
+                &HashSet::new(),
+                &HashSet::new(),
+                PercentDisplay::Used,
+                false,
+            ),
+        ] {
+            assert!(text.contains("Studio, Élan"), "{text}");
+        }
+        assert!(format_csv_report(&data).contains("claude,Claude Code,\"Studio, Élan\",ok,"));
+        assert!(!serde_json::to_string(&data).unwrap().contains("Studio"));
+        data.apply_nicknames(&Default::default());
+        assert_eq!(data.providers[0].display_name(), "Original account");
+        assert_eq!(data.providers[0].alert_label(), "Personal");
+    }
+
+    #[test]
+    fn resets_sort_all_future_windows_and_show_local_time_and_pace() {
+        use chrono::{Duration, TimeZone};
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 21, 14, 0, 0)
+            .unwrap()
+            .to_utc();
+        let mut a = snap(
+            ProviderId::Claude,
+            ProviderStatus::Connected,
+            &[
+                ("Weekly", 10.),
+                ("5h", 80.),
+                ("Past", 30.),
+                ("Now", 10.),
+                ("Unknown", 2.),
+            ],
+        );
+        a.bars[0].resets_at = Some(now + Duration::days(3));
+        a.bars[1].resets_at = Some(now + Duration::minutes(100));
+        a.bars[2].resets_at = Some(now - Duration::seconds(1));
+        a.bars[3].resets_at = Some(now);
+        let mut b = snap(
+            ProviderId::Codex,
+            ProviderStatus::RateLimited,
+            &[("Session", 100.)],
+        );
+        b.bars[0].resets_at = Some(now + Duration::seconds(15));
+        let mut offline = b.clone();
+        offline.status = ProviderStatus::NotDetected;
+        assert_eq!(
+            format_cli_resets(&report(vec![offline.clone()]), now),
+            "No upcoming quota resets."
+        );
+        let text = format_cli_resets(&report(vec![a, offline, b]), now);
+        let rows: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 3, "{text}");
+        assert!(rows[0].contains("in <1m") && rows[0].contains("Codex · Session · 100% used"));
+        assert!(rows[1].contains("in 1h 40m") && rows[1].contains("3:40 PM"));
+        assert!(rows[1].ends_with("Claude Code · 5h · 80% used (~0h 50m at pace)"));
+        assert!(rows[2].contains("Dec 24 2:00 PM") && rows[2].contains("Weekly"));
+        assert_eq!(text.matches("at pace").count(), 1);
     }
 
     #[test]

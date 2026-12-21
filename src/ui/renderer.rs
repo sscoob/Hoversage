@@ -65,7 +65,7 @@ const SHARE_BAR_GAP_DIP: f32 = 1.5;
 const SETTINGS_ROW_H: f32 = 34.0;
 const WINDOW_PREFS_COUNT: usize = 7;
 const DISPLAY_PREFS_COUNT: usize = 10;
-const ALERT_PREFS_COUNT: usize = 2;
+const ALERT_PREFS_COUNT: usize = 3;
 const FLASH_DURATION_SECS: f32 = 2.2;
 
 fn sanitize_dpi(dpi: f32) -> f32 {
@@ -120,6 +120,7 @@ pub enum UiAction {
     ToggleShortcut,
     ToggleShowDisconnected,
     ToggleLimitAlerts,
+    ToggleAlertSound,
     CycleAlertPreset,
     ToggleHotOnly,
     ToggleAutoHide,
@@ -132,6 +133,10 @@ pub enum UiAction {
     OpenConsoleLink(AccountKey),
     ToggleCollapseCard(AccountKey),
     CopyProvider(AccountKey),
+    RenameAccount(AccountKey),
+    FocusRename,
+    SaveRename,
+    CancelRename,
     FocusFilter,
     ClearFilter,
 }
@@ -143,6 +148,7 @@ impl UiAction {
             | Self::OpenConsoleLink(key)
             | Self::ToggleCollapseCard(key)
             | Self::CopyProvider(key)
+            | Self::RenameAccount(key)
             | Self::ToggleFavorite(key) => Some(key),
             _ => None,
         }
@@ -170,6 +176,8 @@ pub struct UiState<'a> {
     pub hot_only: bool,
     pub filter_active: bool,
     pub filter_query: &'a str,
+    /// Draft and whether the prefilled name is selected for replacement.
+    pub rename: Option<(&'a str, bool)>,
     /// Seconds since the window was shown.
     pub open_t: f32,
     /// Seconds since the window was shown or the view switched (drives staggered reveal).
@@ -193,7 +201,7 @@ pub struct RenderOutcome {
     pub animating: bool,
     /// Active spinner/shimmer or brief open pulse: repaint at 25 fps.
     pub ambient: bool,
-    /// Filter input caret blink: repaint at 2 fps.
+    /// Inline input caret blink: repaint at 2 fps.
     pub caret_blink: bool,
 }
 
@@ -365,7 +373,11 @@ fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<Provid
     for &pid in ProviderId::all() {
         let matches: Vec<&ProviderSnapshot> =
             report.providers.iter().filter(|p| p.id == pid).collect();
-        if matches.len() > 1 || matches.first().is_some_and(|s| config.hidden_accounts.contains(&s.key())) {
+        if matches.len() > 1
+            || matches
+                .first()
+                .is_some_and(|s| config.hidden_accounts.contains(&s.key()))
+        {
             let provider_hidden = config.hidden_providers.contains(&pid);
             for snap in matches {
                 let key = snap.key();
@@ -375,7 +387,7 @@ fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<Provid
                     ProviderStatus::Connected | ProviderStatus::RateLimited
                 );
                 rows.push(ProviderSettingRow {
-                    label: snap.name.clone(),
+                    label: snap.display_name().to_owned(),
                     shown,
                     live,
                     action: UiAction::ToggleAccountVisibility(snap.account_key()),
@@ -390,7 +402,11 @@ fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<Provid
                 )
             });
             rows.push(ProviderSettingRow {
-                label: pid.display_name().to_string(),
+                label: matches
+                    .first()
+                    .and_then(|p| p.nickname.clone())
+                    .or_else(|| config.account_nicknames.get(pid.as_str()).cloned())
+                    .unwrap_or_else(|| pid.display_name().to_string()),
                 shown,
                 live,
                 action: UiAction::ToggleProviderVisibility(pid),
@@ -416,6 +432,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("A", "Pin / unpin Always on Top"),
     ("M", "Toggle Compact mode"),
     ("F", "Favorite or unfavorite the focused account"),
+    ("F2", "Rename the focused account"),
     ("O", "Cycle card sort order"),
     ("T", "Open token history (30 days)"),
     ("Shift + T", "Switch Dark / Light theme"),
@@ -727,19 +744,14 @@ impl D2dRenderer {
         filter_query: &str,
         hot_only: bool,
     ) -> Vec<&'a ProviderSnapshot> {
-        let q = filter_query.trim().to_ascii_lowercase();
+        let q = filter_query.trim().to_lowercase();
         let mut list: Vec<&'a ProviderSnapshot> = report
             .providers
             .iter()
             .filter(|p| !config.is_snapshot_hidden(p))
             .filter(|p| !hot_only || crate::report_text::is_attention_needed(p))
             .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
-            .filter(|p| {
-                q.is_empty()
-                    || p.name.to_ascii_lowercase().contains(&q)
-                    || p.id.short_name().to_ascii_lowercase().contains(&q)
-                    || p.id.display_name().to_ascii_lowercase().contains(&q)
-            })
+            .filter(|p| q.is_empty() || crate::report_text::matches_provider(p, &q))
             .collect();
 
         crate::tray::sort_providers(&mut list, config);
@@ -803,7 +815,7 @@ impl D2dRenderer {
         report: &UsageReport,
         config: &AppConfig,
         view: ViewMode,
-        filter_active: bool,
+        input_active: bool,
         filter_query: &str,
         hot_only: bool,
     ) -> f32 {
@@ -820,7 +832,7 @@ impl D2dRenderer {
                     &report.daily_tokens,
                     &visible,
                     config,
-                    hot_only || filter_active || !filter_query.is_empty(),
+                    hot_only || input_active || !filter_query.is_empty(),
                 )
             }
         };
@@ -959,7 +971,8 @@ impl D2dRenderer {
         } else {
             Vec::new()
         };
-        let show_filter = state.hot_only || state.filter_active || !state.filter_query.is_empty();
+        let input_active = state.filter_active || state.rename.is_some();
+        let show_filter = state.hot_only || input_active || !state.filter_query.is_empty();
         let expected_height = match state.view {
             ViewMode::History => history_body_height(state.report, state.config),
             ViewMode::Settings => settings_body_height_dip(state.report),
@@ -1239,7 +1252,8 @@ impl D2dRenderer {
                                     ProviderStatus::Connected | ProviderStatus::RateLimited
                                 )
                             })))));
-        let caret_blink = !state.reduced_motion && state.filter_active;
+        let caret_blink = !state.reduced_motion
+            && (state.filter_active || matches!(state.rename, Some((_, false))));
         Ok(RenderOutcome {
             hit_zones,
             card_bounds,
@@ -1554,6 +1568,8 @@ impl D2dRenderer {
         let mut y = start_y + 10.0;
 
         if show_filter {
+            let renaming = state.rename.is_some();
+            let active = renaming || state.filter_active;
             let fr = D2D_RECT_F {
                 left: PAD_X,
                 top: y,
@@ -1566,26 +1582,60 @@ impl D2dRenderer {
                 radiusY: 8.0,
             };
             rt.FillRoundedRectangle(&frr, &b.card);
-            rt.DrawRoundedRectangle(
-                &frr,
-                if state.filter_active {
-                    &b.accent
-                } else {
-                    &b.border
-                },
-                1.0,
-                None,
-            );
-            draw_search_icon(rt, fr.left + 14.0, fr.top + 14.0, &b.text_muted);
-
-            let caret = if state.filter_active
+            rt.DrawRoundedRectangle(&frr, if active { &b.accent } else { &b.border }, 1.0, None);
+            let caret = if active
                 && (state.reduced_motion || ((state.time * 2.0) as u32).is_multiple_of(2))
             {
                 "|"
             } else {
                 ""
             };
-            let (display, brush) = if state.filter_query.is_empty() {
+            let mut field = D2D_RECT_F {
+                left: fr.left + 28.0,
+                top: fr.top,
+                right: fr.right - 74.0,
+                bottom: fr.bottom,
+            };
+            let (display, brush) = if let Some((draft, selected)) = state.rename {
+                self.draw_text(
+                    rt,
+                    "Rename",
+                    &self.fmt_pill,
+                    D2D_RECT_F {
+                        right: fr.left + 60.0,
+                        ..fr
+                    },
+                    &b.accent_text,
+                );
+                field.left = fr.left + 62.0;
+                if draft.is_empty() {
+                    (format!("{caret}Use default name"), &b.text_muted)
+                } else {
+                    // Reserve the caret width even while hidden so long names never jump.
+                    let limit = field.right - field.left - 6.0;
+                    let tail = draft
+                        .char_indices()
+                        .map(|(i, _)| &draft[i..])
+                        .find(|s| self.measure_text_width(s, &self.fmt_label) <= limit)
+                        .unwrap_or_default();
+                    if selected {
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: field.left - 2.0,
+                                right: field.left
+                                    + self.measure_text_width(tail, &self.fmt_label)
+                                    + 2.0,
+                                top: fr.top + 4.0,
+                                bottom: fr.bottom - 4.0,
+                            },
+                            b.set_scratch(with_alpha(pal.accent, 0.22)),
+                        );
+                        (tail.to_owned(), &b.text_pri)
+                    } else {
+                        (format!("{tail}{caret}"), &b.text_pri)
+                    }
+                }
+            } else if state.filter_query.is_empty() {
                 (
                     if state.filter_active {
                         format!("Filter providers...{caret}")
@@ -1597,34 +1647,31 @@ impl D2dRenderer {
             } else {
                 (format!("{}{caret}", state.filter_query), &b.text_pri)
             };
-            self.draw_text(
-                rt,
-                &display,
-                &self.fmt_label,
-                D2D_RECT_F {
-                    left: fr.left + 28.0,
-                    top: fr.top,
-                    right: fr.right - 74.0,
-                    bottom: fr.bottom,
-                },
-                brush,
-            );
-            let hot = D2D_RECT_F {
+            if !renaming {
+                draw_search_icon(rt, fr.left + 14.0, fr.top + 14.0, &b.text_muted);
+            }
+            self.draw_text(rt, &display, &self.fmt_label, field, brush);
+            let button = D2D_RECT_F {
                 left: fr.right - 70.0,
                 right: fr.right - 28.0,
                 top: fr.top + 4.0,
                 bottom: fr.bottom - 4.0,
             };
-            let bg = if state.hot_only {
+            let highlighted = renaming || state.hot_only;
+            let bg = if renaming && state.pressed_action == Some(UiAction::SaveRename) {
+                with_alpha(pal.accent, 0.32)
+            } else if renaming && is_hovered(body_hover, button) {
+                with_alpha(pal.accent, 0.24)
+            } else if highlighted {
                 with_alpha(pal.accent, 0.16)
-            } else if is_hovered(body_hover, hot) {
+            } else if is_hovered(body_hover, button) {
                 pal.btn_hover
             } else {
                 pal.pill_bg
             };
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: hot,
+                    rect: button,
                     radiusX: 10.0,
                     radiusY: 10.0,
                 },
@@ -1632,18 +1679,22 @@ impl D2dRenderer {
             );
             self.draw_text(
                 rt,
-                "Hot",
+                if renaming { "Save" } else { "Hot" },
                 &self.fmt_pill,
-                hot,
-                if state.hot_only {
+                button,
+                if highlighted {
                     &b.accent_text
                 } else {
                     &b.text_sec
                 },
             );
             hit_zones.push(HitZone {
-                rect: hot,
-                action: UiAction::ToggleHotOnly,
+                rect: button,
+                action: if renaming {
+                    UiAction::SaveRename
+                } else {
+                    UiAction::ToggleHotOnly
+                },
             });
             let clear_r = D2D_RECT_F {
                 left: fr.right - 24.0,
@@ -1653,12 +1704,14 @@ impl D2dRenderer {
             };
             hit_zones.push(HitZone {
                 rect: D2D_RECT_F {
-                    left: fr.left,
-                    top: fr.top,
-                    right: hot.left - 1.0,
-                    bottom: fr.bottom,
+                    right: button.left - 1.0,
+                    ..fr
                 },
-                action: UiAction::FocusFilter,
+                action: if renaming {
+                    UiAction::FocusRename
+                } else {
+                    UiAction::FocusFilter
+                },
             });
             draw_close_icon(
                 rt,
@@ -1672,7 +1725,11 @@ impl D2dRenderer {
             );
             hit_zones.push(HitZone {
                 rect: clear_r,
-                action: UiAction::ClearFilter,
+                action: if renaming {
+                    UiAction::CancelRename
+                } else {
+                    UiAction::ClearFilter
+                },
             });
             y += FILTER_BAR_H;
         }
@@ -2023,7 +2080,9 @@ impl D2dRenderer {
                         }
                     }
 
-                    let legend = format_share_legend(&breakdown);
+                    let legend = format_share_legend(&breakdown, |text| {
+                        self.measure_text_width(text, &self.fmt_small) <= bar_w
+                    });
                     self.draw_text(
                         rt,
                         &legend,
@@ -2378,7 +2437,7 @@ impl D2dRenderer {
             // Provider name
             let max_name_w = (left_limit - name_left).max(40.0);
             let name_w = self
-                .measure_text_width(&provider.name, &self.fmt_card_title)
+                .measure_text_width(provider.display_name(), &self.fmt_card_title)
                 .clamp(20.0, max_name_w);
             let name_rect = D2D_RECT_F {
                 left: name_left,
@@ -2396,7 +2455,7 @@ impl D2dRenderer {
             }
             self.draw_text(
                 rt,
-                &provider.name,
+                provider.display_name(),
                 &self.fmt_card_title,
                 name_rect,
                 if name_hover {
@@ -3109,6 +3168,11 @@ impl D2dRenderer {
                 UiAction::ToggleLimitAlerts,
             ),
             (
+                "Alert Sound",
+                PrefControl::Toggle(state.config.alert_sound),
+                UiAction::ToggleAlertSound,
+            ),
+            (
                 "Alert Levels",
                 PrefControl::Pill {
                     text: state.config.alert_preset.label().to_string(),
@@ -3593,7 +3657,7 @@ impl D2dRenderer {
             let split = right - self.measure_text_width(&value, &self.fmt_mono_right).ceil() - 4.0;
             self.draw_text(
                 rt,
-                &account.name,
+                account.display_name(),
                 &self.fmt_label,
                 rect(left, ry, split - 8.0, ry + 25.0),
                 &b.text_pri,
@@ -4451,23 +4515,45 @@ fn share_bar_segments(left: f32, width: f32, gap: f32, counts: &[u64]) -> Vec<(f
     out
 }
 
-fn format_share_legend(breakdown: &TotalTokensBreakdown) -> String {
+fn format_share_legend(breakdown: &TotalTokensBreakdown, fits: impl Fn(&str) -> bool) -> String {
     if breakdown.active_total == 0 || breakdown.segments.is_empty() {
         return String::new();
     }
     let total = breakdown.active_total as f64;
-    let mut out = String::with_capacity(64);
-    for (idx, seg) in breakdown.segments.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(" · ");
+    let legend = |limit: usize| {
+        let mut out = String::with_capacity(64);
+        for (idx, seg) in breakdown.segments.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" · ");
+            }
+            let pct = (seg.tokens as f64 / total) * 100.0;
+            if seg.label.chars().count() > limit {
+                out.extend(seg.label.chars().take(limit.saturating_sub(1)));
+                out.push('…');
+            } else {
+                out.push_str(&seg.label);
+            }
+            out.push(' ');
+            out.push_str(&format_percent(pct));
+            out.push('%');
         }
-        let pct = (seg.tokens as f64 / total) * 100.0;
-        out.push_str(&seg.label);
-        out.push(' ');
-        out.push_str(&format_percent(pct));
-        out.push('%');
+        out
+    };
+    // Keep every percentage visible when several accounts have long nicknames.
+    let full = legend(usize::MAX);
+    if fits(&full) {
+        return full;
     }
-    out
+    let (mut lo, mut hi) = (1, crate::config::NICKNAME_LIMIT);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(&legend(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    legend(lo)
 }
 
 struct FooterLine {
@@ -4598,6 +4684,7 @@ mod tests {
             id: ProviderId::Antigravity,
             account_id: Some(aid.into()),
             account_label: Some(name.into()),
+            nickname: None,
             profile_aliases: None,
             name: name.into(),
             status: ProviderStatus::Connected,
@@ -4647,6 +4734,7 @@ mod tests {
                 hot_only: false,
                 filter_active: false,
                 filter_query: "",
+                rename: None,
                 open_t: 1.0,
                 intro_t: 1.0,
                 time: 0.0,
@@ -4690,6 +4778,118 @@ mod tests {
     }
 
     #[test]
+    fn inline_rename_uses_one_input_row_and_keeps_the_filter_in_both_themes() {
+        let mut renderer = D2dRenderer::new().unwrap();
+        let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 420) }.unwrap();
+        let mut report = UsageReport::empty();
+        let mut cfg = AppConfig {
+            ambient_motion: false,
+            ..Default::default()
+        };
+        cfg.set_account_nickname("claude", "Studio");
+        report.providers.push(ProviderSnapshot {
+            id: ProviderId::Claude,
+            account_id: None,
+            account_label: None,
+            nickname: None,
+            profile_aliases: None,
+            name: "Claude Code".into(),
+            status: ProviderStatus::Connected,
+            plan: Some("Pro".into()),
+            badge: None,
+            bars: vec![crate::types::UsageBar {
+                window_seconds: None,
+                label: "5h Session".into(),
+                used_percent: 75.,
+                resets_at: None,
+                detail: None,
+            }],
+            daily_tokens: vec![("2026-12-21".into(), 123)],
+            local_tokens: Some(TokenSummary {
+                today_tokens: 123,
+                ..Default::default()
+            }),
+            note: None,
+            fetched_at: report.updated_at,
+        });
+        report.apply_nicknames(&cfg.account_nicknames);
+        assert_eq!(provider_setting_rows(&report, &cfg)[0].label, "Studio");
+        assert_eq!(contributors(&report, &cfg)[0].0.display_name(), "Studio");
+        let visible = D2dRenderer::visible_providers(&report, &cfg, "STUDIO", true);
+        let breakdown = total_tokens_breakdown(&visible, TokenPeriod::Today, false).unwrap();
+        assert_eq!(format_share_legend(&breakdown, |_| true), "Studio 100%");
+        let base = D2dRenderer::dashboard_height_dip(&[], &visible, &cfg, false);
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            cfg.theme = theme;
+            let long = "W".repeat(40);
+            for (kind, text, selected, query) in [
+                ("selected", "Studio", true, ""),
+                ("typing", "Research", false, "claude"),
+                ("long", long.as_str(), false, "studio"),
+                ("clear", "", false, ""),
+            ] {
+                let state = UiState {
+                    report: &report,
+                    config: &cfg,
+                    view: ViewMode::Dashboard,
+                    is_refreshing: false,
+                    autostart_enabled: false,
+                    shortcut_enabled: false,
+                    scroll_y: 0.,
+                    hover_point: None,
+                    pressed_action: None,
+                    focused_action: None,
+                    hot_only: !query.is_empty(),
+                    filter_active: false,
+                    filter_query: query,
+                    rename: Some((text, selected)),
+                    open_t: 6.,
+                    intro_t: 6.,
+                    time: 6.,
+                    sync_pulse_t: None,
+                    reduced_motion: true,
+                    flash: None,
+                };
+                let frame = renderer
+                    .render(surface.mem_dc, 416, 420, 96., &state)
+                    .unwrap();
+                assert_eq!(frame.content_height, base + FILTER_BAR_H);
+                assert_eq!(
+                    D2dRenderer::desired_height_dip(
+                        &report,
+                        &cfg,
+                        state.view,
+                        true,
+                        query,
+                        state.hot_only
+                    ),
+                    HEADER_H + frame.content_height + FOOTER_H
+                );
+                assert!(!frame.caret_blink && !frame.ambient);
+                let has = |a| frame.hit_zones.iter().any(|z| z.action == a);
+                assert!(has(UiAction::SaveRename) && has(UiAction::CancelRename));
+                assert!(!has(UiAction::FocusFilter) && !has(UiAction::ToggleHotOnly));
+                assert_eq!(frame.card_bounds.len(), 1);
+                capture_frame(&surface, &format!("rename-{theme:?}-{kind}"));
+                let active = renderer
+                    .render(
+                        surface.mem_dc,
+                        416,
+                        420,
+                        96.,
+                        &UiState {
+                            reduced_motion: false,
+                            ..state
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(active.caret_blink, !selected);
+                assert!(!active.ambient);
+            }
+        }
+    }
+
+    #[test]
     fn settings_drawn_height_matches_expected_height() {
         let mut renderer = D2dRenderer::new().unwrap();
         let surface = unsafe { OffscreenSurface::new(HDC::default(), 416, 600) }.unwrap();
@@ -4712,6 +4912,7 @@ mod tests {
             hot_only: false,
             filter_active: false,
             filter_query: "",
+            rename: None,
             open_t: 1.0,
             intro_t: 1.0,
             time: 0.0,
@@ -4734,6 +4935,7 @@ mod tests {
             capture_frame(&surface, &format!("settings-{scroll_y}"));
         }
         assert!(seen.contains(&UiAction::CycleAlertPreset));
+        assert!(seen.contains(&UiAction::ToggleAlertSound));
         assert!(seen.contains(&UiAction::ToggleProviderIcons) && seen.contains(&UiAction::ToggleGlobalHotkey));
         let bottom = UiState { scroll_y: f32::MAX, ..state };
         let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
@@ -4750,6 +4952,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
@@ -4850,6 +5053,7 @@ mod tests {
                 id,
                 account_id: None,
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: id.display_name().into(),
                 status,
@@ -4890,6 +5094,7 @@ mod tests {
                     hot_only: false,
                     filter_active: false,
                     filter_query: "",
+                    rename: None,
                     open_t: 0.0,
                     intro_t: 0.0,
                     time: 0.0,
@@ -5016,6 +5221,7 @@ mod tests {
                 id: ProviderId::Claude,
                 account_id: None,
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: "Claude Code".into(),
                 status: ProviderStatus::Connected,
@@ -5056,6 +5262,7 @@ mod tests {
             hot_only: false,
             filter_active: false,
             filter_query: "",
+            rename: None,
             open_t: 0.5,
             intro_t: 0.5,
             time: 0.5,
@@ -5180,6 +5387,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
@@ -5227,6 +5435,7 @@ mod tests {
                 id: ProviderId::Claude,
                 account_id: None,
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: "Claude Code".into(),
                 status: ProviderStatus::Connected,
@@ -5265,6 +5474,7 @@ mod tests {
             hot_only: false,
             filter_active: false,
             filter_query: "",
+            rename: None,
             open_t: f32::NAN,
             intro_t: f32::NAN,
             time: f32::NAN,
@@ -5307,6 +5517,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
@@ -5356,9 +5567,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            format_share_legend(&bd_today),
+            format_share_legend(&bd_today, |_| true),
             "Claude 48% · Antigravity 39% · Codex 8% · Other 5%"
         );
+        let narrow = format_share_legend(&bd_today, |text| text.chars().count() <= 41);
+        assert!(narrow.contains('…') && narrow.chars().count() <= 41);
+        assert_eq!(narrow.matches('%').count(), 4);
 
         let bd_month = total_tokens_breakdown(&visible, TokenPeriod::Month, false).unwrap();
         assert_eq!(bd_month.segments[0].label, "Antigravity");
@@ -5430,6 +5644,7 @@ mod tests {
             id: ProviderId::Claude,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: "Claude Work".into(),
             status: ProviderStatus::Connected,
@@ -5471,6 +5686,7 @@ mod tests {
                     hot_only: false,
                     filter_active: false,
                     filter_query: "",
+                    rename: None,
                     open_t: 5.,
                     intro_t: 5.,
                     time: 5.,
@@ -5513,6 +5729,7 @@ mod tests {
                 id: ProviderId::Claude,
                 account_id: Some(i.to_string()),
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: name.to_string(),
                 status: ProviderStatus::Connected,
@@ -5565,6 +5782,7 @@ mod tests {
                     hot_only: false,
                     filter_active: false,
                     filter_query: "",
+                    rename: None,
                     open_t: 5.,
                     intro_t: 5.,
                     time: 5.,
@@ -5633,6 +5851,7 @@ mod tests {
                 id,
                 account_id: None,
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: id.display_name().into(),
                 status: ProviderStatus::Connected,
@@ -5767,6 +5986,7 @@ mod tests {
                         hot_only: false,
                         filter_active: false,
                         filter_query: "",
+                        rename: None,
                         open_t: 5.0,
                         intro_t: 5.0,
                         time: 5.0,
@@ -5901,6 +6121,7 @@ mod tests {
                         hot_only: false,
                         filter_active: false,
                         filter_query: "",
+                        rename: None,
                         open_t: 5.0,
                         intro_t: 5.0,
                         time: 5.0,

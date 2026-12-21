@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-21
+
+### Added
+
+- **Custom Account Nicknames & Inline Rename (`config.rs`, `types.rs`, `renderer.rs`, `tray.rs`, `report_text.rs`, `main.rs`):**
+  - Added `account_nicknames` persistence (trimmed, control-char stripped, 40-char Unicode-safe cap, sanitized on load) with a sleek Direct2D inline rename bar triggered via **Card Right-Click -> Rename Account...** or `F2` on a focused card (`Enter` saves, empty restores default, `Esc` cancels; documented in `?`).
+  - Applied nicknames consistently across dashboard cards, Settings account list, Total Tokens share legend, History Top Contributors, hover tooltips, Windows alerts, and CLI output (`--summary`, `--tokens`, `--csv`, `--resets`, and `--provider <QUERY>` matching both nickname and original name).
+- **Alert Sound Toggle & 1-Hour Alert Snooze (`config.rs`, `tray.rs`, `renderer.rs`, `Cargo.toml`):**
+  - Added animated **Alert Sound** toggle under **Settings -> Alerts** playing a zero-dep native Windows chime (`MessageBeep`) when enabled on threshold crossings.
+  - Added in-memory **Snooze Alerts (1h)** / **Unsnooze Alerts (XXm left)** in the tray right-click menu, muting notifications and sound with automatic expiry and zero background timers.
+- **CLI `--resets` Chronological Reset Schedule (`main.rs`, `report_text.rs`):**
+  - Added `hoversage --resets` (compatible with `--provider`, `--hot`, `--watch`, and `--out`) listing all upcoming quota resets soonest-first with countdown, local wall-clock time, `% used`, and burn-rate pace ETA.
+- **Test Coverage:** Expanded test suite to `196` unit tests + `2` CLI integration tests (`198` total).
+
 ## [0.21.0] - 2026-12-20
 
 ### Added

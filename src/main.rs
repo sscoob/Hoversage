@@ -26,6 +26,7 @@ struct CliArgs {
     watch: Option<u64>,
     summary: bool,
     tokens: bool,
+    resets: bool,
     history: bool,
     days: Option<usize>,
     out: Option<String>,
@@ -116,6 +117,7 @@ impl CliArgs {
                 "--json" | "-j" => parsed.json = true,
                 "--summary" | "-s" => parsed.summary = true,
                 "--tokens" | "-t" => parsed.tokens = true,
+                "--resets" => parsed.resets = true,
                 "--provider" | "-p" => {
                     let Some(next) = iter.next() else {
                         return Err(format!("Missing value for {arg} <query>."));
@@ -150,6 +152,11 @@ impl CliArgs {
         if parsed.days.is_some() && !parsed.history {
             return Err("--days requires --history.".into());
         }
+        if parsed.resets
+            && (parsed.json || parsed.csv || parsed.tokens || parsed.summary || parsed.history)
+        {
+            return Err("--resets cannot be combined with another report format.".into());
+        }
         if parsed.history
             && (parsed.json || parsed.csv || parsed.tokens || parsed.summary || parsed.hot)
         {
@@ -165,6 +172,7 @@ impl CliArgs {
 
     fn wants_cli_report(&self) -> bool {
         self.history
+            || self.resets
             || self.out.is_some()
             || self.csv
             || self.watch.is_some()
@@ -215,6 +223,7 @@ USAGE:
 CLI OUTPUT:
   -s, --summary              Print compact active-provider summary
   -t, --tokens               Print token-consumption breakdown table
+      --resets               List upcoming quota resets in local time, soonest first
   -H, --history              Print a daily token usage chart
       --days <N>             Local days for --history (default 7, clamped to 1-30, also --days=N)
   -o, --out <PATH>           Save report atomically (also --out=PATH, incompatible with --watch)
@@ -223,7 +232,7 @@ CLI OUTPUT:
                              Also accepts --watch=SECS
   -j, --json                 Print full usage report as JSON
       --hot                  Only rate-limited, expired, error or >=70% used providers
-  -p, --provider <QUERY>     Filter CLI output by id, name, or account label
+  -p, --provider <QUERY>     Filter CLI output by id, name, account label, or nickname
                              (also supports --provider=<QUERY>)
 
 APP & TRAY:
@@ -244,16 +253,21 @@ GENERAL:
 
 fn fetch_cli_report(cli: &CliArgs) -> types::UsageReport {
     let cfg = config::AppConfig::load();
-    let mut report = providers::fetch_all(
+    let report = providers::fetch_all(
         &cfg.hidden_providers,
         &cfg.hidden_accounts,
         &cfg.hidden_profile_aliases,
     );
-    report.providers.retain(|p| !cfg.is_snapshot_hidden(p));
-    filter_cli_report(report, cli)
+    filter_cli_report(report, cli, &cfg)
 }
 
-fn filter_cli_report(mut report: types::UsageReport, cli: &CliArgs) -> types::UsageReport {
+fn filter_cli_report(
+    mut report: types::UsageReport,
+    cli: &CliArgs,
+    cfg: &config::AppConfig,
+) -> types::UsageReport {
+    report.providers.retain(|p| !cfg.is_snapshot_hidden(p));
+    report.apply_nicknames(&cfg.account_nicknames);
     if cli.history {
         // History matches stable account keys as well as the usual display fields.
         return report;
@@ -307,7 +321,14 @@ fn write_cli_report(
                 "Hoversage watch · every {seconds}s · updated {updated} · Ctrl+C to stop"
             )?;
         }
-        let show_summary = cli.summary || !cli.tokens;
+        if cli.resets {
+            writeln!(
+                out,
+                "{}",
+                report_text::format_cli_resets(report, Utc::now())
+            )?;
+        }
+        let show_summary = cli.summary || (!cli.tokens && !cli.resets);
         if show_summary {
             writeln!(
                 out,
@@ -479,6 +500,7 @@ mod tests {
                 name: id.display_name().into(),
                 account_id: None,
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 plan: None,
                 badge: None,
@@ -498,7 +520,7 @@ mod tests {
             "--out=file",
         ] {
             let cli = CliArgs::parse([mode, "--provider=claude", "--hot"]).unwrap();
-            let filtered = filter_cli_report(report.clone(), &cli);
+            let filtered = filter_cli_report(report.clone(), &cli, &config::AppConfig::default());
             assert_eq!(filtered.providers.len(), 1);
             assert_eq!(filtered.providers[0].status, ProviderStatus::Expired);
             if cli.summary {
@@ -506,6 +528,66 @@ mod tests {
                 write_cli_report(&mut bytes, &cli, &filtered, true, false).unwrap();
                 assert!(String::from_utf8(bytes).unwrap().contains("[expired]"));
             }
+        }
+    }
+
+    #[test]
+    fn reset_schedule_accepts_filters_watch_and_export() {
+        assert!(CliArgs::parse(["--resets"]).unwrap().wants_cli_report());
+        for format in ["--history", "--csv", "--json", "--tokens", "--summary"] {
+            assert!(CliArgs::parse(["--resets", format]).is_err());
+        }
+        let cli = CliArgs::parse(["--resets", "--provider", "work", "--hot", "-w=15"]).unwrap();
+        assert!(cli.resets && cli.hot);
+        assert_eq!(cli.provider.as_deref(), Some("work"));
+        assert_eq!(cli.watch, Some(15));
+        let mut bytes = Vec::new();
+        write_cli_report(&mut bytes, &cli, &types::UsageReport::empty(), true, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("every 15s"));
+        assert!(text.contains("No upcoming quota resets."));
+        assert!(!text.contains("Summary"));
+        let export = CliArgs::parse(["--resets", "--out=schedule.txt"]).unwrap();
+        assert!(export.resets);
+        assert_eq!(export.out.as_deref(), Some("schedule.txt"));
+    }
+
+    #[test]
+    fn reset_export_combines_nicknames_hot_and_hidden_account_filters() {
+        let mut cfg = config::AppConfig::default();
+        let mut report = types::UsageReport::empty();
+        for (id, nickname, used) in [
+            ("a", "Work", 80),
+            ("b", "Work 2", 25),
+            ("c", "Home", 90),
+            ("d", "Work 3", 100),
+        ] {
+            cfg.set_account_nickname(&format!("claude:{id}"), nickname);
+            let account = serde_json::json!({
+                "id": "claude", "account_id": id, "name": format!("Profile {id}"),
+                "status": "connected", "fetched_at": report.updated_at,
+                "bars": [{
+                    "label": "Session", "used_percent": used,
+                    "resets_at": report.updated_at + chrono::Duration::hours(2),
+                }]
+            });
+            report
+                .providers
+                .push(serde_json::from_value(account).unwrap());
+        }
+        cfg.hide_account(&report.providers[3]);
+        for query in ["work", "Profile a"] {
+            let cli =
+                CliArgs::parse(["--resets", "--hot", "-p", query, "-o", "resets.txt"]).unwrap();
+            let filtered = filter_cli_report(report.clone(), &cli, &cfg);
+            let mut bytes = Vec::new();
+            write_cli_report(&mut bytes, &cli, &filtered, true, false).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text.lines().count(), 2, "{text}");
+            assert!(
+                text.contains("Claude Code (Work) · Session · 80% used"),
+                "{text}"
+            );
         }
     }
 
@@ -660,6 +742,7 @@ mod tests {
     fn help_text_lists_all_documented_flags() {
         let help = help_text();
         for flag in [
+            "--resets",
             "--history",
             "--days",
             "--out",

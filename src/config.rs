@@ -219,6 +219,19 @@ where
         .collect())
 }
 
+pub const NICKNAME_LIMIT: usize = 40;
+
+fn clean_nickname(name: &str) -> String {
+    let mut name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .skip_while(|c| c.is_whitespace())
+        .take(NICKNAME_LIMIT)
+        .collect();
+    name.truncate(name.trim_end().len());
+    name
+}
+
 fn default_opacity() -> u8 {
     100
 }
@@ -244,6 +257,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub limit_alerts: bool,
     #[serde(default)]
+    pub alert_sound: bool,
+    #[serde(default)]
     pub alert_preset: AlertPreset,
     /// Keep the Hoversage window floating above other windows.
     #[serde(default)]
@@ -259,6 +274,8 @@ pub struct AppConfig {
     pub show_provider_icons: bool,
     #[serde(default)]
     pub pinned_accounts: HashSet<String>,
+    #[serde(default)]
+    pub account_nicknames: HashMap<String, String>,
     /// Card ordering on the dashboard.
     #[serde(default)]
     pub sort_order: SortOrder,
@@ -312,12 +329,14 @@ impl Default for AppConfig {
             popup_docked_top: false,
             theme_follows_system: true,
             limit_alerts: true,
+            alert_sound: false,
             alert_preset: AlertPreset::default(),
             always_on_top: false,
             auto_hide_on_blur: false,
             compact_mode: false,
             show_provider_icons: true,
             pinned_accounts: HashSet::new(),
+            account_nicknames: HashMap::new(),
             sort_order: SortOrder::Default,
             accent: AccentColor::Sage,
             window_opacity: 100,
@@ -375,6 +394,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppConfig {
+    pub fn set_account_nickname(&mut self, key: &str, name: &str) -> Option<String> {
+        let name = clean_nickname(name);
+        if key.trim().is_empty() || name.is_empty() {
+            self.account_nicknames.remove(key);
+            return None;
+        }
+        self.account_nicknames.insert(key.to_owned(), name.clone());
+        Some(name)
+    }
+
     pub fn toggle_pinned_account(&mut self, key: &str) -> bool {
         if self.pinned_accounts.remove(key) {
             false
@@ -454,6 +483,10 @@ impl AppConfig {
             .map(|h| h.clamp(240.0, 720.0));
         self.hidden_accounts.retain(|k| !k.trim().is_empty());
         self.pinned_accounts.retain(|k| !k.trim().is_empty());
+        self.account_nicknames.retain(|key, value| {
+            *value = clean_nickname(value);
+            !key.trim().is_empty() && !value.is_empty()
+        });
         self.collapsed_providers.retain(|k| !k.trim().is_empty());
         self.hidden_profile_aliases.retain(|k, aliases| {
             aliases.retain(|a| !a.trim().is_empty());
@@ -461,13 +494,11 @@ impl AppConfig {
         });
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> bool {
         let Some(path) = Self::config_path() else {
-            return;
+            return false;
         };
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = write_atomic(&path, json.as_bytes());
-        }
+        serde_json::to_vec_pretty(self).is_ok_and(|bytes| write_atomic(&path, &bytes).is_ok())
     }
 
     /// Settings cycle: System, Dark, Light.
@@ -573,6 +604,34 @@ pub fn normalize_opacity(v: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nicknames_and_alert_sound_load_cleanly_and_round_trip() {
+        let mut cfg = AppConfig::from_json_str(
+            r#"{"account_nicknames":{"a":"\n My\tDesk  ","b":"\u0000 "," ":"bad"}}"#,
+        );
+        assert!(!cfg.alert_sound);
+        assert_eq!(cfg.account_nicknames.len(), 1);
+        assert_eq!(cfg.account_nicknames["a"], "MyDesk");
+        assert_eq!(cfg.set_account_nickname(" ", "test"), None);
+        let long = "🌙".repeat(44);
+        let capped = "🌙".repeat(40);
+        assert_eq!(cfg.set_account_nickname("a", &long), Some(capped.clone()));
+        cfg.alert_sound = true;
+        cfg.account_nicknames.insert("b".into(), long);
+        let mut restored = AppConfig::from_json_str(&serde_json::to_string(&cfg).unwrap());
+        assert!(restored.alert_sound);
+        assert_eq!(restored.account_nicknames["b"], capped);
+        assert_eq!(restored.account_nicknames["a"], capped);
+        assert_eq!(restored.set_account_nickname("a", " \n\t "), None);
+        assert!(!restored.account_nicknames.contains_key("a"));
+        assert_eq!(
+            restored.set_account_nickname("b", "  Hi\r! "),
+            Some("Hi!".into())
+        );
+        assert_eq!(restored.set_account_nickname("b", ""), None);
+        assert!(restored.account_nicknames.is_empty());
+    }
 
     #[test]
     fn provider_header_preferences_round_trip() {

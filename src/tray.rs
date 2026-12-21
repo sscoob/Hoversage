@@ -17,7 +17,7 @@ use crate::win_util::{
 };
 use chrono::Utc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     ClientToScreen, ScreenToClient, HDC, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -41,12 +42,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN,
+    VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NIIF_NOSOUND, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -57,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTBOTTOM,
     HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    IDC_SIZENS, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    IDC_SIZENS, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONEXCLAMATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON,
     SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
@@ -106,6 +107,8 @@ enum Place {
 
 const MENU_HOT: usize = 1017;
 const MENU_HISTORY: usize = 1018;
+const MENU_SNOOZE: usize = 1019;
+const MENU_UNSNOOZE: usize = 1020;
 const MENU_OPEN: usize = 1001;
 const MENU_REFRESH: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
@@ -194,7 +197,8 @@ impl RefreshState {
         config: &AppConfig,
     ) -> Option<Vec<String>> {
         match update {
-            RefreshUpdate::Progress(report) => {
+            RefreshUpdate::Progress(mut report) => {
+                report.apply_nicknames(&config.account_nicknames);
                 let prior = std::mem::replace(shown, report);
                 self.baseline.get_or_insert(prior);
                 None
@@ -203,8 +207,10 @@ impl RefreshState {
                 self.is_refreshing = false;
                 if let Some(old) = self.baseline.take() {
                     *shown = old;
+                    shown.apply_nicknames(&config.account_nicknames);
                 }
-                let report = result?;
+                let mut report = result?;
+                report.apply_nicknames(&config.account_nicknames);
                 let crossed = report_text::crossings(
                     config.alert_preset.thresholds(),
                     shown,
@@ -235,10 +241,85 @@ impl CachedCursors {
     }
 }
 
+// A Unicode Win32 window receives non-BMP characters as two WM_CHAR messages.
+fn input_char(high_surrogate: &mut Option<u16>, unit: u16) -> Option<char> {
+    if (0xd800..=0xdbff).contains(&unit) {
+        *high_surrogate = Some(unit);
+        return None;
+    }
+    match high_surrogate.take() {
+        Some(high) if (0xdc00..=0xdfff).contains(&unit) => {
+            char::decode_utf16([high, unit]).next().and_then(Result::ok)
+        }
+        _ => char::from_u32(unit.into()),
+    }
+    .filter(|c| !c.is_control())
+}
+
+struct RenameEdit {
+    key: String,
+    text: String,
+    selected: bool,
+    high_surrogate: Option<u16>,
+    previous_scroll: f32,
+}
+
+impl RenameEdit {
+    fn new(account: &ProviderSnapshot, previous_scroll: f32) -> Self {
+        Self {
+            key: account.key(),
+            text: account.display_name().to_owned(),
+            selected: true,
+            high_surrogate: None,
+            previous_scroll,
+        }
+    }
+
+    fn type_unit(&mut self, unit: u16) -> bool {
+        let Some(ch) = input_char(&mut self.high_surrogate, unit) else {
+            return false;
+        };
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        }
+        if self.text.chars().count() >= crate::config::NICKNAME_LIMIT {
+            return false;
+        }
+        self.text.push(ch);
+        true
+    }
+
+    fn backspace(&mut self, ctrl: bool) {
+        self.high_surrogate = None;
+        if std::mem::take(&mut self.selected) || ctrl {
+            self.text.clear();
+        } else {
+            self.text.pop();
+        }
+    }
+}
+
+const ALERT_SNOOZE: Duration = Duration::from_secs(3600);
+
+// Check on demand so a snooze needs no timer or background wakeups.
+fn snooze_minutes_left(until: &mut Option<Instant>, now: Instant) -> Option<u64> {
+    let remaining = (*until)?.saturating_duration_since(now);
+    if remaining.is_zero() {
+        *until = None;
+        return None;
+    }
+    Some(
+        remaining
+            .as_nanos()
+            .div_ceil(Duration::from_secs(60).as_nanos()) as u64,
+    )
+}
+
 struct AppState {
     hwnd: HWND,
     renderer: D2dRenderer,
     config: AppConfig,
+    alerts_snoozed_until: Option<Instant>,
     report: UsageReport,
     shared_result: RefreshMailbox,
     refresh: RefreshState,
@@ -258,6 +339,8 @@ struct AppState {
     filter_active: bool,
     suppress_next_filter_char: bool,
     filter_query: String,
+    filter_high_surrogate: Option<u16>,
+    rename: Option<RenameEdit>,
     hit_zones: Vec<HitZone>,
     card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     tracking_mouse: bool,
@@ -604,8 +687,12 @@ impl AppState {
         }
     }
 
-    fn alert(&self, lines: &[String]) {
-        if lines.is_empty() || !self.config.limit_alerts || !self.tray_added {
+    fn alert(&mut self, lines: &[String]) {
+        if snooze_minutes_left(&mut self.alerts_snoozed_until, Instant::now()).is_some()
+            || lines.is_empty()
+            || !self.config.limit_alerts
+            || !self.tray_added
+        {
             return;
         }
         let title = if lines.iter().any(|l| l.ends_with("used up")) {
@@ -622,7 +709,7 @@ impl AppState {
             hWnd: self.hwnd,
             uID: 1,
             uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_WARNING,
+            dwInfoFlags: NIIF_WARNING | NIIF_NOSOUND,
             ..Default::default()
         };
         for (dst, src) in [
@@ -632,7 +719,9 @@ impl AppState {
             crate::win_util::copy_wide(dst, src);
         }
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() && self.config.alert_sound {
+                let _ = MessageBeep(MB_ICONEXCLAMATION);
+            }
         }
     }
 
@@ -871,7 +960,7 @@ impl AppState {
                 &self.report,
                 &self.config,
                 self.view,
-                self.filter_active,
+                self.filter_active || self.rename.is_some(),
                 &self.filter_query,
                 self.hot_only,
             );
@@ -1013,6 +1102,7 @@ impl AppState {
         self.hover_point = None;
         self.pressed_action = None;
         self.focused_action = None;
+        self.rename = None;
         self.filter_active = false;
         self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
@@ -1180,6 +1270,12 @@ impl AppState {
                 MENU_ALERTS,
                 w!("Limit Alerts"),
             );
+            if let Some(left) = snooze_minutes_left(&mut self.alerts_snoozed_until, Instant::now()) {
+                let label = windows::core::HSTRING::from(format!("Unsnooze Alerts ({left}m left)"));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_UNSNOOZE, &label);
+            } else {
+                let _ = AppendMenuW(menu, MF_STRING, MENU_SNOOZE, w!("Snooze Alerts (1h)"));
+            }
             let _ = AppendMenuW(menu, check(self.hot_only), MENU_HOT, w!("Show Hot Only"));
             let hotkey_label = windows::core::HSTRING::from(format!(
                 "Global Hotkey: {}",
@@ -1257,6 +1353,7 @@ impl AppState {
     fn set_view(&mut self, view: ViewMode) {
         self.hit_zones.clear();
         self.card_bounds.clear();
+        self.rename = None;
         self.filter_active = false;
         self.suppress_next_filter_char = false;
         self.focused_action = None;
@@ -1273,6 +1370,36 @@ impl AppState {
             (x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom)
                 .then_some((idx, z.action))
         })
+    }
+
+    fn finish_rename(&mut self, save: bool) {
+        let Some(edit) = self.rename.take() else {
+            return;
+        };
+        if save {
+            let mut config = self.config.clone();
+            let nickname = config.set_account_nickname(&edit.key, &edit.text);
+            if !config.save() {
+                self.rename = Some(edit);
+                self.show_toast("Could not save nickname", true);
+                return;
+            }
+            self.config = config;
+            self.report.apply_nicknames(&self.config.account_nicknames);
+            self.add_or_update_tray(false);
+            let message = if nickname.is_some() {
+                "Nickname saved"
+            } else {
+                "Default name restored"
+            };
+            self.show_toast(message, false);
+        }
+        self.scroll_y = edit.previous_scroll;
+        self.renderer.snap_scroll(self.scroll_y);
+        self.hit_zones.clear();
+        self.card_bounds.clear();
+        self.position_and_resize(Place::Keep, false);
+        self.request_repaint();
     }
 
     fn handle_action(&mut self, action: UiAction) {
@@ -1471,6 +1598,14 @@ impl AppState {
                     self.request_repaint();
                 }
             }
+            UiAction::ToggleAlertSound => {
+                self.config.alert_sound = !self.config.alert_sound;
+                if !self.config.save() {
+                    self.config.alert_sound = !self.config.alert_sound;
+                    self.show_toast("Could not save alert sound", true);
+                }
+                self.request_repaint();
+            }
             UiAction::ToggleLimitAlerts => {
                 self.config.limit_alerts = !self.config.limit_alerts;
                 self.config.save();
@@ -1528,7 +1663,7 @@ impl AppState {
                     let key = snap.key();
                     let pid = snap.id;
                     let was_not_detected = snap.status == ProviderStatus::NotDetected;
-                    let name = snap.name.clone();
+                    let name = snap.display_name().to_owned();
                     let mut unhid = false;
                     if self.config.hidden_providers.contains(&pid) {
                         // Unhiding a specific account when the whole provider was hidden:
@@ -1573,7 +1708,30 @@ impl AppState {
             UiAction::CopyProvider(akey) => {
                 self.copy_provider(akey);
             }
+            UiAction::RenameAccount(key) => {
+                let Some(p) = self.report.providers.iter().find(|p| p.account_key() == key) else {
+                    return;
+                };
+                self.rename = Some(RenameEdit::new(p, self.scroll_y));
+                self.filter_active = false;
+                self.suppress_next_filter_char = false;
+                self.scroll_y = 0.0;
+                self.renderer.snap_scroll(0.0);
+                self.hit_zones.clear();
+                self.card_bounds.clear();
+                self.position_and_resize(Place::Keep, false);
+                self.request_repaint();
+            }
+            UiAction::FocusRename => {
+                if let Some(edit) = &mut self.rename {
+                    edit.selected = false;
+                    self.request_repaint();
+                }
+            }
+            UiAction::SaveRename => self.finish_rename(true),
+            UiAction::CancelRename => self.finish_rename(false),
             UiAction::FocusFilter => {
+                self.filter_high_surrogate = None;
                 self.filter_active = true;
                 self.suppress_next_filter_char = false;
                 self.request_repaint();
@@ -1622,6 +1780,7 @@ impl AppState {
                 hot_only: self.hot_only,
                 filter_active: self.filter_active,
                 filter_query: &self.filter_query,
+                rename: self.rename.as_ref().map(|edit| (edit.text.as_str(), edit.selected)),
                 open_t: self.shown_at.elapsed().as_secs_f32(),
                 intro_t: self.intro_at.elapsed().as_secs_f32(),
                 time: self.started.elapsed().as_secs_f32(),
@@ -1820,9 +1979,10 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         }
         let autostart_enabled = autostart::is_enabled();
         let shortcut_enabled = shortcut::is_installed();
-        let report =
+        let mut report =
             providers::cached_report(&config.hidden_providers, &config.hidden_accounts)
                 .unwrap_or_else(UsageReport::empty);
+        report.apply_nicknames(&config.account_nicknames);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let reduced_motion = query_reduced_motion(options.force_reduced_motion);
 
@@ -1844,6 +2004,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             renderer,
             config,
             report,
+            alerts_snoozed_until: None,
             shared_result: Arc::new(Mutex::new(None)),
             refresh: RefreshState::default(),
             view: ViewMode::Dashboard,
@@ -1862,6 +2023,8 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             filter_active: false,
             suppress_next_filter_char: false,
             filter_query: String::new(),
+            filter_high_surrogate: None,
+            rename: None,
             hit_zones: Vec::new(),
             card_bounds: Vec::new(),
             tracking_mouse: false,
@@ -1958,7 +2121,7 @@ fn card_at(
     })
 }
 
-type CardMenu = [(&'static str, Option<UiAction>); 6];
+type CardMenu = [(&'static str, Option<UiAction>); 7];
 
 fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
     let key = p.account_key();
@@ -1980,6 +2143,7 @@ fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
             p.id.usage_url().map(|_| UiAction::OpenUsagePage(key)),
         ),
         (collapse, Some(UiAction::ToggleCollapseCard(key))),
+        ("Rename Account...", Some(UiAction::RenameAccount(key))),
         ("Hide Account", Some(UiAction::ToggleAccountVisibility(key))),
         ("Refresh Now", Some(UiAction::Refresh)),
     ]
@@ -2000,7 +2164,7 @@ impl Drop for PopupMenu {
 unsafe fn build_card_menu(items: &CardMenu) -> windows::core::Result<PopupMenu> {
     let menu = PopupMenu(CreatePopupMenu()?);
     for (i, &(label, action)) in items.iter().enumerate() {
-        if i == 4 {
+        if i == 5 {
             AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
         }
         let flags = if action.is_some() {
@@ -2205,6 +2369,8 @@ unsafe extern "system" fn wnd_proc(
                 MENU_SHORTCUT => state.handle_action(UiAction::ToggleShortcut),
                 MENU_HOT => state.handle_action(UiAction::ToggleHotOnly),
                 MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
+                MENU_SNOOZE => state.alerts_snoozed_until = Some(Instant::now() + ALERT_SNOOZE),
+                MENU_UNSNOOZE => state.alerts_snoozed_until = None,
                 MENU_HOTKEY => state.cycle_hotkey_preset(),
                 MENU_EXPORT => state.export_snapshot(),
                 MENU_COPY => state.copy_summary(),
@@ -2296,16 +2462,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(1)
         }
         WM_CHAR => {
+            if let Some(edit) = &mut state.rename {
+                if edit.type_unit(wparam.0 as u16) {
+                    state.request_repaint();
+                }
+                return LRESULT(0);
+            }
             if state.filter_active && state.view == ViewMode::Dashboard {
-                let code = wparam.0 as u32;
-                if let Some(ch) = char::from_u32(code) {
-                    if state.suppress_next_filter_char {
-                        state.suppress_next_filter_char = false;
-                        if !ch.is_control() {
-                            return LRESULT(0);
-                        }
-                    }
-                    if !ch.is_control() && state.filter_query.chars().count() < 32 {
+                if std::mem::take(&mut state.suppress_next_filter_char) {
+                    return LRESULT(0);
+                }
+                if let Some(ch) = input_char(&mut state.filter_high_surrogate, wparam.0 as u16) {
+                    if state.filter_query.chars().count() < 32 {
                         state.filter_query.push(ch);
                         state.scroll_y = 0.0;
                         state.position_and_resize(Place::Keep, false);
@@ -2322,6 +2490,23 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let vk = wparam.0 as u16;
+
+            if vk == VK_ESCAPE.0 && !first {
+                return LRESULT(0);
+            }
+
+            if let Some(edit) = &mut state.rename {
+                match vk {
+                    k if k == VK_ESCAPE.0 => state.finish_rename(false),
+                    k if k == VK_RETURN.0 && first => state.finish_rename(true),
+                    k if k == VK_BACK.0 => edit.backspace(ctrl),
+                    k if k == VK_END.0 => edit.selected = false,
+                    k if ctrl && k == u16::from(b'A') => edit.selected = !edit.text.is_empty(),
+                    _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+                state.request_repaint();
+                return LRESULT(0);
+            }
 
             if ctrl && vk == u16::from(b'S') {
                 if first {
@@ -2381,6 +2566,7 @@ unsafe extern "system" fn wnd_proc(
                     && state.view == ViewMode::Dashboard
                     && first =>
                 {
+                    state.filter_high_surrogate = None;
                     state.filter_active = true;
                     state.suppress_next_filter_char = k == VK_OEM_2.0 && !ctrl;
                     state.position_and_resize(Place::Keep, false);
@@ -2400,7 +2586,7 @@ unsafe extern "system" fn wnd_proc(
                 k if (k == u16::from(b'R') || k == VK_F5.0) && first => {
                     state.handle_action(UiAction::Refresh);
                 }
-                k if k == u16::from(b'F')
+                k if (k == u16::from(b'F') || k == VK_F2.0)
                     && !ctrl
                     && !shift
                     && first
@@ -2411,7 +2597,11 @@ unsafe extern "system" fn wnd_proc(
                         .filter(|a| state.hit_zones.iter().any(|z| z.action == *a))
                         .and_then(UiAction::card_account)
                     {
-                        state.handle_action(UiAction::ToggleFavorite(key));
+                        state.handle_action(if k == VK_F2.0 {
+                            UiAction::RenameAccount(key)
+                        } else {
+                            UiAction::ToggleFavorite(key)
+                        });
                     }
                 }
                 k if k == u16::from(b'A') && !ctrl && first => {
@@ -2531,6 +2721,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(1)
         }
         WM_RBUTTONUP => {
+            if state.rename.is_some() {
+                return LRESULT(0);
+            }
             let Some(key) = card_at(state.view, &state.card_bounds, dip_point(hwnd, lparam)) else {
                 return LRESULT(0);
             };
@@ -2562,6 +2755,8 @@ unsafe extern "system" fn wnd_proc(
             state.pressed_action = hit;
             if hit.is_some() {
                 let _ = SetCapture(hwnd);
+            } else if state.rename.is_some() {
+                state.finish_rename(false);
             } else if state.filter_active {
                 state.filter_active = false;
                 if state.filter_query.is_empty() {
@@ -2579,6 +2774,11 @@ unsafe extern "system" fn wnd_proc(
                 let _ = ReleaseCapture();
             }
             if let Some(action) = clicked.filter(|action| pressed == Some(*action)) {
+                if state.rename.is_some()
+                    && !matches!(action, UiAction::FocusRename | UiAction::SaveRename | UiAction::CancelRename)
+                {
+                    state.finish_rename(false);
+                }
                 state.handle_action(action);
             } else if pressed.is_some() {
                 state.request_repaint();
@@ -2586,6 +2786,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            if state.rename.is_some() {
+                return LRESULT(0);
+            }
             let delta = ((wparam.0 >> 16) as i16) as f32;
             state.scroll_by(-(delta / 120.0) * 42.0);
             LRESULT(0)
@@ -2670,7 +2873,7 @@ unsafe extern "system" fn wnd_proc(
                     &state.report,
                     &state.config,
                     state.view,
-                    state.filter_active,
+                    state.filter_active || state.rename.is_some(),
                     &state.filter_query,
                     state.hot_only,
                 );
@@ -2831,6 +3034,7 @@ mod tests {
             id,
             account_id: None,
             account_label: None,
+            nickname: None,
             profile_aliases: None,
             name: id.display_name().into(),
             status: ProviderStatus::Connected,
@@ -2893,6 +3097,61 @@ mod tests {
     }
 
     #[test]
+    fn snooze_blocks_until_the_deadline_and_expires_without_a_timer() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let mut until = None;
+        assert_eq!(snooze_minutes_left(&mut until, now), None);
+        until = Some(now + ALERT_SNOOZE);
+        assert_eq!(snooze_minutes_left(&mut until, now), Some(60));
+        assert_eq!(
+            snooze_minutes_left(&mut until, now + Duration::from_secs(60)),
+            Some(59)
+        );
+        let deadline = now + Duration::from_secs(3600);
+        assert_eq!(
+            snooze_minutes_left(&mut until, deadline - Duration::from_nanos(1)),
+            Some(1)
+        );
+        assert_eq!(snooze_minutes_left(&mut until, deadline), None);
+        assert_eq!(until, None);
+        until = Some(now);
+        assert_eq!(snooze_minutes_left(&mut until, deadline), None);
+        assert_eq!(until, None);
+    }
+
+    #[test]
+    fn rename_prefills_replaces_and_backspaces_unicode_by_character() {
+        let mut p = snap_with_reset(ProviderId::Claude, None);
+        assert_eq!(RenameEdit::new(&p, 0.).text, "Claude Code");
+        p.account_id = Some("studio".into());
+        p.nickname = Some("Studio".into());
+        let mut edit = RenameEdit::new(&p, 120.);
+        assert_eq!(
+            (edit.key.as_str(), edit.text.as_str()),
+            ("claude:studio", "Studio")
+        );
+        assert!(!edit.type_unit(13));
+        assert!(edit.selected);
+        for unit in "Lab 🌙".encode_utf16() {
+            edit.type_unit(unit);
+        }
+        assert_eq!(edit.text, "Lab 🌙");
+        edit.backspace(false);
+        assert_eq!(edit.text, "Lab ");
+        edit.backspace(true);
+        assert!(edit.text.is_empty());
+        for unit in "é".repeat(50).encode_utf16() {
+            edit.type_unit(unit);
+        }
+        assert_eq!(edit.text, "é".repeat(40));
+        edit.selected = true;
+        edit.backspace(false);
+        assert!(edit.text.is_empty());
+        assert_eq!(p.display_name(), "Studio");
+    }
+
+    #[test]
     fn native_card_menu_commands_keep_account_and_ignore_disabled_or_cancelled_items() {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetMenuItemCount, GetMenuItemID, GetMenuState, IsMenu, MF_BYCOMMAND, MF_BYPOSITION,
@@ -2905,12 +3164,13 @@ mod tests {
         assert_eq!(items[0].0, "Pin to Top");
         assert_eq!(items[3].0, "Collapse Card");
         assert_eq!(card_command(&items, 0), None);
-        assert_eq!(card_command(&items, 7), None);
+        assert_eq!(card_command(&items, 8), None);
         for (i, action) in [
             UiAction::ToggleFavorite(key),
             UiAction::CopyProvider(key),
             UiAction::OpenUsagePage(key),
             UiAction::ToggleCollapseCard(key),
+            UiAction::RenameAccount(key),
             UiAction::ToggleAccountVisibility(key),
             UiAction::Refresh,
         ]
@@ -2935,10 +3195,10 @@ mod tests {
         unsafe {
             let menu = build_card_menu(&items).unwrap();
             let handle = menu.0;
-            assert_eq!(GetMenuItemCount(handle), 7);
+            assert_eq!(GetMenuItemCount(handle), 8);
             assert_ne!(GetMenuState(handle, 3, MF_BYCOMMAND) & MF_GRAYED.0, 0);
-            assert_ne!(GetMenuState(handle, 4, MF_BYPOSITION) & MF_SEPARATOR.0, 0);
-            assert_eq!(GetMenuItemID(handle, 5), 5);
+            assert_ne!(GetMenuState(handle, 5, MF_BYPOSITION) & MF_SEPARATOR.0, 0);
+            assert_eq!(GetMenuItemID(handle, 4), 5);
             drop(menu);
             assert!(!IsMenu(handle).as_bool());
         }
@@ -3003,7 +3263,8 @@ mod tests {
 
     #[test]
     fn progress_keeps_queue_and_alert_baseline_until_final_even_on_failure() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.set_account_nickname("claude", "Desk");
         let mut refresh = RefreshState {
             is_refreshing: true,
             refresh_queued: true,
@@ -3020,7 +3281,9 @@ mod tests {
                 .apply(RefreshUpdate::Progress(high.clone()), &mut shown, &cfg)
                 .is_none());
             assert!(refresh.is_refreshing && refresh.refresh_queued);
+            assert_eq!(shown.providers[0].display_name(), "Desk");
         }
+        cfg.set_account_nickname("claude", "Lab");
         let alerts = refresh
             .apply(
                 RefreshUpdate::Finished(Some(high.clone())),
@@ -3029,6 +3292,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0], "Lab 5h: used up");
         assert!(!refresh.is_refreshing && refresh.refresh_queued);
         refresh.is_refreshing = true;
         assert!(refresh
@@ -3038,10 +3302,12 @@ mod tests {
                 &cfg
             )
             .is_none());
+        cfg.set_account_nickname("claude", "");
         assert!(refresh
             .apply(RefreshUpdate::Finished(None), &mut shown, &cfg)
             .is_none());
         assert_eq!(shown.providers.len(), 1);
+        assert_eq!(shown.providers[0].display_name(), "Claude Code");
         refresh.is_refreshing = true;
         assert!(refresh
             .apply(RefreshUpdate::Finished(Some(high)), &mut shown, &cfg)

@@ -230,6 +230,7 @@ mod tests {
                 id: ProviderId::Claude,
                 account_id: Some(key.into()),
                 account_label: None,
+                nickname: None,
                 profile_aliases: None,
                 name: key.into(),
                 status: ProviderStatus::Connected,

@@ -239,6 +239,7 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                     id: s.id,
                     account_id: s.account_id.clone(),
                     account_label: s.account_label.clone(),
+                    nickname: None,
                     profile_aliases: s.profile_aliases.clone(),
                     name: s.name.clone(),
                     status: ProviderStatus::NotDetected,
