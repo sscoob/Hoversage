@@ -261,7 +261,11 @@ fn merge_last_bars(s: &mut ProviderSnapshot, result: Result<()>) -> (Result<()>,
         fill_from_last(s, entry, result.is_ok(), Utc::now());
         !bars_eq(&prev, entry)
     };
-    let final_res = if s.bars.is_empty() { result } else { Ok(()) };
+    let final_res = if s.bars.is_empty() || result == Err(EXPIRED) {
+        result
+    } else {
+        Ok(())
+    };
     (final_res, changed)
 }
 
@@ -297,7 +301,9 @@ pub(super) fn fetch_all(
 
     let multi = profiles.len() > 1;
     let mut any_bars_changed = false;
+    let netstat_cache: OnceLock<Option<String>> = OnceLock::new();
     let results: Vec<(ProviderSnapshot, bool, bool)> = std::thread::scope(|scope| {
+        let netstat_cache = &netstat_cache;
         let jobs: Vec<_> = profiles
             .into_iter()
             .enumerate()
@@ -316,7 +322,7 @@ pub(super) fn fetch_all(
                     if skipped {
                         return (s, false, false);
                     }
-                    let result = fetch_t3_profile(a, home, &profile, &mut s);
+                    let result = fetch_t3_profile(a, home, &profile, netstat_cache, &mut s);
                     let (final_res, changed) = merge_last_bars(&mut s, result);
                     let (shown, fresh) = finish_probe(s, final_res);
                     (shown, fresh, changed)
@@ -364,6 +370,7 @@ fn fetch_t3_profile(
     a: &Agent,
     home: &Path,
     profile: &t3::T3Profile,
+    netstat_cache: &OnceLock<Option<String>>,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
     let brain_roots = profile_brain_roots(home, profile);
@@ -377,6 +384,7 @@ fn fetch_t3_profile(
         a,
         &profile.dir.join("antigravity-acp/daemon"),
         expected.as_deref(),
+        netstat_cache,
         s,
     )
     .is_some()
@@ -385,7 +393,7 @@ fn fetch_t3_profile(
     }
     if profile.is_primary {
         if let Some(email) = expected.as_deref() {
-            if desktop_quota(a, home, Some(email), s).is_some() {
+            if desktop_quota(a, home, Some(email), netstat_cache, s).is_some() {
                 return Ok(());
             }
         }
@@ -411,7 +419,10 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     if tok.has_any() {
         s.local_tokens = Some(tok);
     }
-    if desktop_quota(a, home, None, s).is_some() || headless_standalone_quota(a, home, s).is_some() {
+    let netstat_cache: OnceLock<Option<String>> = OnceLock::new();
+    if desktop_quota(a, home, None, &netstat_cache, s).is_some()
+        || headless_standalone_quota(a, home, s).is_some()
+    {
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {
         access(a, config).and_then(|token| google(a, &token, s))
@@ -579,6 +590,7 @@ fn daemon_quota(
     a: &Agent,
     daemon_dir: &Path,
     expected_email: Option<&str>,
+    netstat_cache: &OnceLock<Option<String>>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
     let dir = fs::read_dir(daemon_dir).ok()?;
@@ -591,7 +603,7 @@ fn daemon_quota(
     }
     // Closed hubs/CLIs leave discovery files behind. Only send the credential
     // to the loopback listener still owned by that file's process.
-    let listeners = netstat()?;
+    let listeners = netstat_cache.get_or_init(netstat).as_deref()?;
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     for file in files {
         let Some(hub) = read(&file.path()).and_then(|v| serde_json::from_value::<Hub>(v).ok())
@@ -603,7 +615,7 @@ fn daemon_quota(
         }
         let addr = format!("127.0.0.1:{}", hub.http_port);
         let csrf = (!hub.csrf_token.is_empty()).then_some(hub.csrf_token.as_str());
-        if owns_listener(&listeners, &addr, hub.pid) && ls_quota(a, &addr, csrf, expected_email, s)
+        if owns_listener(listeners, &addr, hub.pid) && ls_quota(a, &addr, csrf, expected_email, s)
         {
             return Some(());
         }
@@ -615,9 +627,16 @@ fn desktop_quota(
     a: &Agent,
     home: &Path,
     expected_email: Option<&str>,
+    netstat_cache: &OnceLock<Option<String>>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
-    daemon_quota(a, &home.join(".gemini/antigravity/daemon"), expected_email, s)
+    daemon_quota(
+        a,
+        &home.join(".gemini/antigravity/daemon"),
+        expected_email,
+        netstat_cache,
+        s,
+    )
 }
 
 /// Newest Antigravity CLI (`agy`), as installed by T3 Code or on PATH.
@@ -799,6 +818,7 @@ fn spawn_agy_quota(
     let mut own_hub_file: Option<PathBuf> = None;
     let mut found = None;
     let start = std::time::Instant::now();
+    let mut last_netstat: Option<std::time::Instant> = None;
     while start.elapsed() < Duration::from_secs(25) {
         std::thread::sleep(Duration::from_millis(350));
         if matches!(h.child.try_wait(), Ok(Some(_))) {
@@ -816,15 +836,21 @@ fn spawn_agy_quota(
             continue;
         }
         // Fallback for older agy builds that expose an unauthenticated loopback listener without a discovery file.
-        if let Some(listeners) = netstat() {
-            for addr in listening(&listeners, pid) {
-                if ls_quota(a, &addr, None, expected_email, s) {
-                    found = Some(());
+        // Wait 2s for modern discovery files first and throttle netstat spawns to once every 2s.
+        if start.elapsed() >= Duration::from_secs(2)
+            && last_netstat.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            last_netstat = Some(std::time::Instant::now());
+            if let Some(listeners) = netstat() {
+                for addr in listening(&listeners, pid) {
+                    if ls_quota(a, &addr, None, expected_email, s) {
+                        found = Some(());
+                        break;
+                    }
+                }
+                if found.is_some() {
                     break;
                 }
-            }
-            if found.is_some() {
-                break;
             }
         }
     }
@@ -1516,5 +1542,26 @@ mod tests {
         assert!(find_pid_hub_file(&root, 2222).is_none());
         assert!(find_pid_hub_file(&root, 9999).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_last_bars_preserves_expired_error_even_with_cached_bars() {
+        let key = format!("ag-exp-test-{}", std::process::id());
+        let mut s = snapshot_account(ProviderId::Antigravity, key.clone(), "Test".into());
+        s.status = ProviderStatus::Connected;
+        s.bars.push(UsageBar {
+            label: "Gemini · 5h".into(),
+            used_percent: 40.0,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            window_seconds: None,
+            detail: None,
+        });
+        let (res1, _) = merge_last_bars(&mut s, Ok(()));
+        assert!(res1.is_ok());
+
+        let mut expired = snapshot_account(ProviderId::Antigravity, key, "Test".into());
+        let (res2, _) = merge_last_bars(&mut expired, Err(EXPIRED));
+        assert_eq!(res2, Err(EXPIRED));
+        assert_eq!(expired.bars.len(), 1);
     }
 }

@@ -54,13 +54,16 @@ pub(super) fn fetch_all(
     skip_accounts: &HashSet<String>,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<(ProviderSnapshot, bool)> {
-    let profiles = ["claudeAgent", "claude"].into_iter().flat_map(|dir| {
-        t3::discover_profiles(home, dir, &["claudeAgent", "claude"], "claudeAgent")
-    });
+    let (profiles, primary_name) = t3::discover_profiles_with_primary(
+        home,
+        &["claudeAgent", "claude"],
+        &["claudeAgent", "claude"],
+        "claudeAgent",
+    );
     let mut targets = t3::account_targets(
         ProviderId::Claude,
         home.join(".claude"),
-        profiles,
+        profiles.into_iter(),
         skip_accounts,
         aliases,
         claude_creds_dir,
@@ -72,9 +75,7 @@ pub(super) fn fetch_all(
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
             if default.account_id.is_none() && default.account_label.is_none() {
-                if let Some(label) =
-                    t3::primary_display_name(home, &["claudeAgent", "claude"], "claudeAgent")
-                {
+                if let Some(label) = primary_name {
                     default.name = label.clone();
                     default.account_label = Some(label);
                 }

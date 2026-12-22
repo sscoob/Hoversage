@@ -114,35 +114,55 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     }
     let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut active = HashSet::new();
+    let mut misses = Vec::new();
     let mut summary = TokenSummary::default();
-    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-    for (modified, len, path) in candidates {
-        let (day, tokens) = if let Some(hit) = cache
-            .get(&path)
-            .filter(|c| c.len == len && c.modified == modified)
-        {
-            (hit.day, hit.tokens)
-        } else if let Some((day, tokens)) = read(&path).and_then(|v| session_tokens(&v)) {
-            cache.insert(
-                path.clone(),
+    {
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (modified, len, path) in candidates {
+            if let Some(hit) = cache
+                .get(&path)
+                .filter(|c| c.len == len && c.modified == modified)
+            {
+                active.insert(path);
+                if hit.tokens > 0 && logs::add_date(&mut summary, today, hit.day, hit.tokens) {
+                    summary.today_sessions = summary.today_sessions.saturating_add(1);
+                }
+            } else {
+                misses.push((modified, len, path));
+            }
+        }
+    }
+    let mut parsed_misses = Vec::with_capacity(misses.len());
+    let mut failed_paths = Vec::new();
+    for (modified, len, path) in misses {
+        if let Some((day, tokens)) = read(&path).and_then(|v| session_tokens(&v)) {
+            active.insert(path.clone());
+            if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
+                summary.today_sessions = summary.today_sessions.saturating_add(1);
+            }
+            parsed_misses.push((
+                path,
                 CachedSession {
                     len,
                     modified,
                     day,
                     tokens,
                 },
-            );
-            (day, tokens)
+            ));
         } else {
-            cache.remove(&path);
-            continue;
-        };
-        active.insert(path);
-        if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
-            summary.today_sessions = summary.today_sessions.saturating_add(1);
+            failed_paths.push(path);
         }
     }
-    cache.retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for path in failed_paths {
+            cache.remove(&path);
+        }
+        for (path, entry) in parsed_misses {
+            cache.insert(path, entry);
+        }
+        cache.retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
+    }
     summary
 }
 

@@ -67,11 +67,12 @@ pub(super) fn fetch_all(
     skip_accounts: &HashSet<String>,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<(ProviderSnapshot, bool)> {
-    let profiles = t3::discover_profiles(home, "codex", &["codex"], "codex").into_iter();
+    let (profiles, primary_name) =
+        t3::discover_profiles_with_primary(home, &["codex"], &["codex"], "codex");
     let mut targets = t3::account_targets(
         ProviderId::Codex,
         home.join(".codex"),
-        profiles,
+        profiles.into_iter(),
         skip_accounts,
         aliases,
         codex_auth_dir,
@@ -83,7 +84,7 @@ pub(super) fn fetch_all(
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
             if default.account_id.is_none() && default.account_label.is_none() {
-                if let Some(label) = t3::primary_display_name(home, &["codex"], "codex") {
+                if let Some(label) = primary_name {
                     default.name = label.clone();
                     default.account_label = Some(label);
                 }
@@ -274,6 +275,9 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                         cached.local_tokens = s.local_tokens.take();
                         cached.note = Some("Last recorded session limits".into());
                         *s = cached;
+                        if error == "Account access denied" {
+                            return Err(EXPIRED);
+                        }
                         return Ok(());
                     }
                 }

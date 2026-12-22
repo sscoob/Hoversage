@@ -9,7 +9,7 @@ use crate::ui::anim::{
     ScalarKey,
 };
 use crate::ui::icons::{
-    draw_chevron_icon, draw_close_icon, draw_copy_icon, draw_gauge_logo, draw_minimize_icon,
+    draw_chevron_icon, draw_close_icon, draw_copy_icon, draw_minimize_icon,
     draw_pin_icon, draw_search_icon, draw_sliders_icon, IconGeometries,
 };
 use crate::ui::theme::Palette;
@@ -744,14 +744,18 @@ impl D2dRenderer {
         filter_query: &str,
         hot_only: bool,
     ) -> Vec<&'a ProviderSnapshot> {
-        let q = filter_query.trim().to_lowercase();
+        let trimmed = filter_query.trim();
+        let q = (!trimmed.is_empty()).then(|| trimmed.to_lowercase());
         let mut list: Vec<&'a ProviderSnapshot> = report
             .providers
             .iter()
             .filter(|p| !config.is_snapshot_hidden(p))
             .filter(|p| !hot_only || crate::report_text::is_attention_needed(p))
             .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
-            .filter(|p| q.is_empty() || crate::report_text::matches_provider(p, &q))
+            .filter(|p| {
+                q.as_deref()
+                    .is_none_or(|q| crate::report_text::matches_provider(p, q))
+            })
             .collect();
 
         crate::tray::sort_providers(&mut list, config);
@@ -1321,7 +1325,7 @@ impl D2dRenderer {
             );
         }
         let gauge_arc_brush = b.set_scratch(gauge_arc_color);
-        draw_gauge_logo(
+        self.icons.draw_gauge_logo(
             &self.d2d_factory,
             rt,
             logo_cx,
@@ -2172,6 +2176,7 @@ impl D2dRenderer {
             };
             // Viewport culling: skip off-screen cards so scrolling stays O(visible) even with 22+ providers.
             if card_rect.bottom < HEADER_H - 6.0 || card_rect.top > h - FOOTER_H + 6.0 {
+                self.anim.borrow_mut().hover(HoverKey::Card(akey), false, true);
                 y += ch;
                 continue;
             }
@@ -4497,8 +4502,17 @@ fn share_bar_segments(left: f32, width: f32, gap: f32, counts: &[u64]) -> Vec<(f
     } else {
         0.0
     };
-    let mut widths = vec![0.0f32; n];
-    let mut locked = vec![false; n];
+    let mut widths_stack = [0.0f32; 4];
+    let mut locked_stack = [false; 4];
+    let mut widths_heap;
+    let mut locked_heap;
+    let (widths, locked): (&mut [f32], &mut [bool]) = if n <= 4 {
+        (&mut widths_stack[..n], &mut locked_stack[..n])
+    } else {
+        widths_heap = vec![0.0f32; n];
+        locked_heap = vec![false; n];
+        (&mut widths_heap[..], &mut locked_heap[..])
+    };
     let mut remaining_avail = avail;
     let mut remaining_sum = total as f64;
     for _ in 0..n {
@@ -4531,7 +4545,7 @@ fn share_bar_segments(left: f32, width: f32, gap: f32, counts: &[u64]) -> Vec<(f
     let mut out = Vec::with_capacity(n);
     let mut x = left;
     let max_right = left + width;
-    for (i, w) in widths.into_iter().enumerate() {
+    for (i, &w) in widths.iter().enumerate() {
         let seg_l = x;
         let seg_r = if i + 1 == n {
             max_right

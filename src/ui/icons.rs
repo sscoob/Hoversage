@@ -1,5 +1,6 @@
 //! Crisp vector icons rendered via Direct2D with cached device-independent path geometries.
 use crate::types::ProviderId;
+use std::cell::RefCell;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -23,6 +24,7 @@ fn sanitize_range(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
 pub struct IconGeometries {
     refresh_ring: ID2D1PathGeometry,
     refresh_head: ID2D1PathGeometry,
+    gauge_arc: RefCell<Option<(u16, ID2D1PathGeometry)>>,
 }
 
 impl IconGeometries {
@@ -69,6 +71,7 @@ impl IconGeometries {
             Ok(Self {
                 refresh_ring,
                 refresh_head,
+                gauge_arc: RefCell::new(None),
             })
         }
     }
@@ -92,6 +95,110 @@ impl IconGeometries {
         rt.DrawGeometry(&self.refresh_ring, brush, 1.5, None);
         rt.FillGeometry(&self.refresh_head, brush, None);
         rt.SetTransform(&Matrix3x2::identity());
+    }
+
+    /// Live precision brand gauge mark with cached origin-centered arc geometry (eliminates
+    /// per-frame `CreatePathGeometry` COM allocations while spinning or hovering).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_gauge_logo(
+        &self,
+        factory: &ID2D1Factory,
+        rt: &ID2D1RenderTarget,
+        cx: f32,
+        cy: f32,
+        fill_frac: f32,
+        spin_deg: f32,
+        track_brush: &ID2D1SolidColorBrush,
+        arc_brush: &ID2D1SolidColorBrush,
+        dot_brush: &ID2D1SolidColorBrush,
+    ) {
+        if !cx.is_finite() || !cy.is_finite() {
+            return;
+        }
+        let r = 7.5f32;
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            track_brush,
+            2.1,
+            None,
+        );
+
+        let frac = sanitize_range(fill_frac, 0.08, 1.0, 0.72);
+        let spin_deg = if spin_deg.is_finite() { spin_deg } else { 0.0 };
+        if frac >= 0.995 {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                arc_brush,
+                2.1,
+                None,
+            );
+        } else {
+            let bucket = (frac * 1000.0).round() as u16;
+            let mut cached = self.gauge_arc.borrow_mut();
+            let needs_rebuild = !matches!(cached.as_ref(), Some((b, _)) if *b == bucket);
+            if needs_rebuild {
+                if let Ok(path) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = path.Open() {
+                        let start_angle = -std::f32::consts::FRAC_PI_2;
+                        let sweep = (bucket as f32 / 1000.0) * std::f32::consts::TAU;
+                        let end_angle = start_angle + sweep;
+                        let p0 = D2D_POINT_2F {
+                            x: r * start_angle.cos(),
+                            y: r * start_angle.sin(),
+                        };
+                        let p1 = D2D_POINT_2F {
+                            x: r * end_angle.cos(),
+                            y: r * end_angle.sin(),
+                        };
+                        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: p1,
+                            size: D2D_SIZE_F {
+                                width: r,
+                                height: r,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: if sweep > std::f32::consts::PI {
+                                D2D1_ARC_SIZE_LARGE
+                            } else {
+                                D2D1_ARC_SIZE_SMALL
+                            },
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            *cached = Some((bucket, path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, ref path)) = *cached {
+                let mut transform = Matrix3x2::translation(cx, cy);
+                if spin_deg != 0.0 {
+                    transform = Matrix3x2::rotation(spin_deg, 0.0, 0.0) * transform;
+                }
+                rt.SetTransform(&transform);
+                rt.DrawGeometry(path, arc_brush, 2.1, None);
+                rt.SetTransform(&Matrix3x2::identity());
+            }
+        }
+
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 2.3,
+                radiusY: 2.3,
+            },
+            dot_brush,
+        );
     }
 }
 
@@ -169,93 +276,6 @@ pub unsafe fn draw_pin_icon(
     if angle.abs() > 0.05 {
         rt.SetTransform(&Matrix3x2::identity());
     }
-}
-
-/// Live precision brand gauge mark: circular track + animated arc filled to `fill_frac`
-/// (with optional `spin_deg` rotation while syncing) + crisp center dot.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn draw_gauge_logo(
-    factory: &ID2D1Factory,
-    rt: &ID2D1RenderTarget,
-    cx: f32,
-    cy: f32,
-    fill_frac: f32,
-    spin_deg: f32,
-    track_brush: &ID2D1SolidColorBrush,
-    arc_brush: &ID2D1SolidColorBrush,
-    dot_brush: &ID2D1SolidColorBrush,
-) {
-    if !cx.is_finite() || !cy.is_finite() {
-        return;
-    }
-    let r = 7.5f32;
-    rt.DrawEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: r,
-            radiusY: r,
-        },
-        track_brush,
-        2.1,
-        None,
-    );
-
-    let frac = sanitize_range(fill_frac, 0.08, 1.0, 0.72);
-    let spin_deg = if spin_deg.is_finite() { spin_deg } else { 0.0 };
-    if frac >= 0.995 {
-        rt.DrawEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: r,
-                radiusY: r,
-            },
-            arc_brush,
-            2.1,
-            None,
-        );
-    } else if let Ok(path) = factory.CreatePathGeometry() {
-        if let Ok(sink) = path.Open() {
-            let start_angle = -std::f32::consts::FRAC_PI_2 + spin_deg.to_radians();
-            let sweep = frac * std::f32::consts::TAU;
-            let end_angle = start_angle + sweep;
-            let p0 = D2D_POINT_2F {
-                x: cx + r * start_angle.cos(),
-                y: cy + r * start_angle.sin(),
-            };
-            let p1 = D2D_POINT_2F {
-                x: cx + r * end_angle.cos(),
-                y: cy + r * end_angle.sin(),
-            };
-            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&D2D1_ARC_SEGMENT {
-                point: p1,
-                size: D2D_SIZE_F {
-                    width: r,
-                    height: r,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if sweep > std::f32::consts::PI {
-                    D2D1_ARC_SIZE_LARGE
-                } else {
-                    D2D1_ARC_SIZE_SMALL
-                },
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_ok() {
-                rt.DrawGeometry(&path, arc_brush, 2.1, None);
-            }
-        }
-    }
-
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 2.3,
-            radiusY: 2.3,
-        },
-        dot_brush,
-    );
 }
 
 pub unsafe fn draw_sliders_icon(

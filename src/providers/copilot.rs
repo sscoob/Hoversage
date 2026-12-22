@@ -74,26 +74,19 @@ fn find_gh_exe() -> Option<PathBuf> {
     Some(PathBuf::from("gh"))
 }
 
-fn token(home: &Path) -> Option<String> {
-    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(value) = env::var(key) {
-            if let Some(clean) = balance::clean_token(&value) {
-                return Some(clean.to_owned());
-            }
-        }
-    }
-    let dirs = [
-        env::var_os("APPDATA").map(|p| PathBuf::from(p).join("GitHub Copilot")),
-        env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("github-copilot")),
-        Some(home.join(".config/github-copilot")),
-    ];
-    for dir in dirs.into_iter().flatten() {
-        for file in ["apps.json", "hosts.json"] {
-            if let Some(value) = read(&dir.join(file)).as_ref().and_then(stored_token) {
-                return Some(value.into());
-            }
-        }
-    }
+enum GhTokenCache {
+    Token(String),
+    FailedAt(Instant),
+}
+
+const GH_FAIL_BACKOFF: Duration = Duration::from_secs(60);
+
+fn gh_cache() -> &'static Mutex<Option<GhTokenCache>> {
+    static CACHE: OnceLock<Mutex<Option<GhTokenCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_gh_token() -> Option<String> {
     let gh = find_gh_exe()?;
     let mut cmd = Command::new(gh);
     #[cfg(windows)]
@@ -144,18 +137,71 @@ fn token(home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn gh_token_cached(force_refresh: bool) -> Option<String> {
+    if !force_refresh {
+        let guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(GhTokenCache::Token(t)) => return Some(t.clone()),
+            Some(GhTokenCache::FailedAt(at)) if at.elapsed() < GH_FAIL_BACKOFF => return None,
+            _ => {}
+        }
+    }
+    let fetched = spawn_gh_token();
+    let mut guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(match &fetched {
+        Some(t) => GhTokenCache::Token(t.clone()),
+        None => GhTokenCache::FailedAt(Instant::now()),
+    });
+    fetched
+}
+
+fn token_with_source(home: &Path) -> Option<(String, bool)> {
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(value) = env::var(var) {
+            if let Some(clean) = balance::clean_token(&value) {
+                return Some((clean.to_owned(), false));
+            }
+        }
+    }
+    let dirs = [
+        env::var_os("APPDATA").map(|p| PathBuf::from(p).join("GitHub Copilot")),
+        env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("github-copilot")),
+        Some(home.join(".config/github-copilot")),
+    ];
+    for dir in dirs.into_iter().flatten() {
+        for file in ["apps.json", "hosts.json"] {
+            if let Some(value) = read(&dir.join(file)).as_ref().and_then(stored_token) {
+                return Some((value.into(), false));
+            }
+        }
+    }
+    gh_token_cached(false).map(|t| (t, true))
+}
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let Some(token) = token(home) else {
+    let Some((token, from_gh)) = token_with_source(home) else {
         return Ok(());
     };
-    let data = balance::bounded_response(
-        auth(
-            a.get("https://api.github.com/copilot_internal/user"),
-            &token,
-            concat!("Hoversage/", env!("CARGO_PKG_VERSION")),
+    let call = |tok: &str| {
+        balance::bounded_response(
+            auth(
+                a.get("https://api.github.com/copilot_internal/user"),
+                tok,
+                concat!("Hoversage/", env!("CARGO_PKG_VERSION")),
+            )
+            .call(),
         )
-        .call(),
-    )?;
+    };
+    let data = match call(&token) {
+        Err("Account access denied") if from_gh => {
+            if let Some(fresh) = gh_token_cached(true).filter(|t| t != &token) {
+                call(&fresh)?
+            } else {
+                return Err("Account access denied");
+            }
+        }
+        other => other?,
+    };
     parse(&data, s)
 }
 

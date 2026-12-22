@@ -308,36 +308,30 @@ fn load_instance_meta(home: &Path, driver_names: &[&str]) -> HashMap<String, Ins
     by_hash
 }
 
-/// Display name configured in T3 Code for the primary driver instance (e.g. `"Codex ME"`),
-/// when that instance uses the provider's default home directory instead of a hashed subdir.
-pub(super) fn primary_display_name(
+/// Discover all active T3 Code profile directories for a provider driver across one or more
+/// hashed provider directory names, plus the configured display name for `primary_key`.
+/// Parses `settings.json` once, deduplicates, and sorts `primary_key` first then alphabetically.
+pub(super) fn discover_profiles_with_primary(
     home: &Path,
+    dir_names: &[&str],
     driver_names: &[&str],
     primary_key: &str,
-) -> Option<String> {
-    load_instance_meta(home, driver_names)
-        .into_values()
-        .find(|m| m.enabled && m.key == primary_key)
-        .and_then(|m| m.display_name)
-        .filter(|name| !name.is_empty())
-}
-
-/// Discover all active T3 Code profile directories for a provider driver.
-/// Scans both isolated hashed directories (`~/.t3/userdata/providers/<dir>/<sha256>`) and
-/// `setupMode: "existing"` instances configured with `config.homePath` in `settings.json`.
-/// `primary_key` (e.g. `"antigravity"`) is sorted first; others follow alphabetically by name.
-pub(super) fn discover_profiles(
-    home: &Path,
-    dir_name: &str,
-    driver_names: &[&str],
-    primary_key: &str,
-) -> Vec<T3Profile> {
+) -> (Vec<T3Profile>, Option<String>) {
     let meta = load_instance_meta(home, driver_names);
+    let primary_name = meta
+        .values()
+        .find(|m| m.enabled && m.key == primary_key)
+        .and_then(|m| m.display_name.as_ref())
+        .filter(|name| !name.is_empty())
+        .cloned();
     let mut profiles = Vec::new();
     let mut found_keys = HashSet::new();
 
-    let root = home.join(".t3/userdata/providers").join(dir_name);
-    if let Ok(entries) = fs::read_dir(&root) {
+    for dir_name in dir_names {
+        let root = home.join(".t3/userdata/providers").join(dir_name);
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let is_dir = entry
                 .file_type()
@@ -403,7 +397,20 @@ pub(super) fn discover_profiles(
     });
     let mut seen_ids = HashSet::with_capacity(profiles.len());
     profiles.retain(|p| seen_ids.insert(p.id.clone()));
-    profiles
+    (profiles, primary_name)
+}
+
+/// Discover all active T3 Code profile directories for a provider driver.
+/// Scans both isolated hashed directories (`~/.t3/userdata/providers/<dir>/<sha256>`) and
+/// `setupMode: "existing"` instances configured with `config.homePath` in `settings.json`.
+/// `primary_key` (e.g. `"antigravity"`) is sorted first; others follow alphabetically by name.
+pub(super) fn discover_profiles(
+    home: &Path,
+    dir_name: &str,
+    driver_names: &[&str],
+    primary_key: &str,
+) -> Vec<T3Profile> {
+    discover_profiles_with_primary(home, &[dir_name], driver_names, primary_key).0
 }
 
 #[cfg(test)]
@@ -687,12 +694,9 @@ mod tests {
         });
         fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
 
-        assert_eq!(
-            primary_display_name(&root, &["codex"], "codex").as_deref(),
-            Some("Codex ME")
-        );
-
-        let found = discover_profiles(&root, "codex", &["codex"], "codex");
+        let (found, primary_name) =
+            discover_profiles_with_primary(&root, &["codex"], &["codex"], "codex");
+        assert_eq!(primary_name.as_deref(), Some("Codex ME"));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].id, "codex_3");
         assert_eq!(found[0].display_name.as_deref(), Some("Codex Alt"));
@@ -726,5 +730,42 @@ mod tests {
         ] {
             assert_eq!(resolve_home_path(&home, bad), None, "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn discover_profiles_with_primary_merges_and_sorts_across_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-t3-multidir-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let userdata = root.join(".t3/userdata");
+        let hash_a = sha256_hex(b"claude_alpha");
+        let hash_b = sha256_hex(b"claude_beta");
+        fs::create_dir_all(userdata.join("providers/claudeAgent").join(&hash_b)).unwrap();
+        fs::create_dir_all(userdata.join("providers/claude").join(&hash_a)).unwrap();
+        let settings = serde_json::json!({
+            "providerInstances": {
+                "claudeAgent": { "driver": "claudeAgent", "displayName": "Claude ME" },
+                "claude_beta": { "driver": "claudeAgent", "displayName": "Claude Beta", "enabled": true },
+                "claude_alpha": { "driver": "claude", "displayName": "Claude Alpha", "enabled": true }
+            }
+        });
+        fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+
+        let (found, primary) = discover_profiles_with_primary(
+            &root,
+            &["claudeAgent", "claude"],
+            &["claudeAgent", "claude"],
+            "claudeAgent",
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(primary.as_deref(), Some("Claude ME"));
+        let names: Vec<_> = found
+            .iter()
+            .filter_map(|p| p.display_name.as_deref())
+            .collect();
+        assert_eq!(names, ["Claude Alpha", "Claude Beta"]);
     }
 }
