@@ -21,8 +21,16 @@ fn record_peak(days: &mut DaysMap, today: NaiveDate, value: u64) -> bool {
     true
 }
 
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
+
 impl History {
     fn load(path: &Path) -> io::Result<Self> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_HISTORY_BYTES => return Ok(Self::default()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        }
         match fs::read(path) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| Self {
                 // v0.18 stored a flat map. Migrate lazily on the next changed write.
@@ -81,7 +89,9 @@ impl History {
         accounts: &[(String, u64)],
     ) -> io::Result<Self> {
         // Lock a stable sibling: the data file itself is replaced on each write.
-        fs::create_dir_all(path.parent().unwrap())?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
         let lock = fs::File::options()
             .read(true)
             .write(true)

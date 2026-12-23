@@ -371,6 +371,8 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                 if let Some(dm) = diem.filter(|v| *v > 0.0) {
                     extras.push(format!("{dm:.2} DIEM"));
                 }
+            }
+            if usd.is_some() || diem.is_some() {
                 if let Some(bc) = bundled.filter(|v| *v > 0.0) {
                     extras.push(format!("${bc:.2} bundled"));
                 }
@@ -431,8 +433,11 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                     label_str = format!("{base_label} #{}", s.bars.len() + 1);
                 }
                 let mut b = bar(&label_str, pct, epoch(&item["end_time"]));
-                b.window_seconds = b.resets_at.zip(epoch(&item["start_time"]))
-                    .map(|(end, start)| (end - start).num_seconds());
+                b.window_seconds = b
+                    .resets_at
+                    .zip(epoch(&item["start_time"]))
+                    .map(|(end, start)| (end - start).num_seconds())
+                    .filter(|&n| n > 0);
                 b.detail = Some(format!("{remaining:.0}/{total:.0} left"));
                 s.bars.push(b);
             }
@@ -835,5 +840,38 @@ mod tests {
             &json!({"credits": "not-a-number"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn venice_keeps_bundled_credits_when_usd_absent_and_minimax_ignores_non_positive_window() {
+        let mut venice = snapshot(ProviderId::Venice);
+        parse(
+            &mut venice,
+            &json!({
+                "data": {
+                    "balances": { "DIEM": 4.5, "BUNDLED_CREDITS": 12.0 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(venice.badge.as_deref(), Some("4.50 DIEM"));
+        assert_eq!(venice.note.as_deref(), Some("$12.00 bundled"));
+
+        let mut minimax = snapshot(ProviderId::MiniMax);
+        parse(
+            &mut minimax,
+            &json!({
+                "base_resp": { "status_code": 0 },
+                "model_remains": [{
+                    "model_name": "MiniMax-M1",
+                    "current_interval_total_count": 100,
+                    "current_interval_usage_count": 40,
+                    "start_time": 1_800_000_000,
+                    "end_time": 1_800_000_000
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(minimax.bars[0].window_seconds, None);
     }
 }

@@ -457,9 +457,13 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
+        if fs::metadata(&path).map_or(true, |m| m.len() > MAX_CONFIG_BYTES) {
+            return Self::default();
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };

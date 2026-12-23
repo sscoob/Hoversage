@@ -84,6 +84,7 @@ pub(super) unsafe fn track_card_menu(
         return None;
     }
     let menu = build_card_menu(items).ok()?;
+    let _ = SetForegroundWindow(hwnd);
     let command = TrackPopupMenu(
         menu.0,
         TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -93,5 +94,6 @@ pub(super) unsafe fn track_card_menu(
         hwnd,
         None,
     );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     card_command(items, command.0 as usize)
 }

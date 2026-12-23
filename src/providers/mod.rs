@@ -53,7 +53,8 @@ fn response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value
     if !(200..300).contains(&r.status()) {
         return Err("Usage service unavailable");
     }
-    serde_json::from_reader(r.into_reader().take(4 * 1024 * 1024)).map_err(|_| INVALID)
+    serde_json::from_reader(std::io::BufReader::new(r.into_reader().take(4 * 1024 * 1024)))
+        .map_err(|_| INVALID)
 }
 
 fn auth(req: ureq::Request, token: &str, user_agent: &str) -> ureq::Request {

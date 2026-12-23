@@ -298,6 +298,9 @@ impl Counts {
             delta = total.saturating_sub(*max);
             *max = (*max).max(total);
         }
+        if delta == 0 {
+            return;
+        }
         let day = logs::local_date(ts);
         let entry = self.file.daily_tokens.entry(day).or_default();
         *entry = entry.saturating_add(delta);
@@ -568,5 +571,28 @@ mod tests {
         );
         assert_eq!(valid_fresh_token(&creds, "tok-new", now), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_message_id_does_not_count_as_new_session_day() {
+        let mut counts = Counts::default();
+        counts.record(
+            &json!({
+                "timestamp": "2026-05-09T23:59:00Z",
+                "sessionId": "sess-1",
+                "message": { "id": "msg-1", "usage": { "input_tokens": 100, "output_tokens": 50 } }
+            }),
+            "a.jsonl",
+        );
+        counts.record(
+            &json!({
+                "timestamp": "2026-05-10T00:01:00Z",
+                "sessionId": "sess-1",
+                "message": { "id": "msg-1", "usage": { "input_tokens": 100, "output_tokens": 50 } }
+            }),
+            "a.jsonl",
+        );
+        assert_eq!(counts.file.daily_tokens.len(), 1);
+        assert_eq!(counts.file.daily_sessions.len(), 1);
     }
 }

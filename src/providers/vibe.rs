@@ -2,6 +2,7 @@ use super::*;
 use chrono::{Local, NaiveDate};
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::SystemTime,
 };
 use windows::{
@@ -16,7 +17,7 @@ const MAX_CACHED_SESSIONS: usize = 4096;
 struct CachedSession {
     len: u64,
     modified: SystemTime,
-    daily_tokens: Option<HashMap<NaiveDate, u64>>,
+    daily_tokens: Option<Arc<HashMap<NaiveDate, u64>>>,
 }
 
 static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
@@ -137,31 +138,46 @@ fn meta_timestamp(v: &Value) -> Option<DateTime<Utc>> {
         .or_else(|| epoch(&v["created_at"]))
 }
 
-fn parse_summary_or_meta(path: &Path) -> Option<HashMap<NaiveDate, u64>> {
-    let v = read(path)?;
+/// Returns `Err(())` on transient file I/O errors so callers do not poison the cache,
+/// `Ok(None)` when the file was read cleanly but contains no usable token stats,
+/// and `Ok(Some(map))` when token stats were extracted.
+fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<NaiveDate, u64>>, ()> {
+    let raw = std::fs::read_to_string(path).map_err(|_| ())?;
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
     let sess = &v["entry"]["session"];
     if sess.is_object() {
-        let ts = epoch(&sess["updatedAt"]).or_else(|| epoch(&sess["createdAt"]))?;
-        let tokens = sum_token_usage(&sess["tokenUsage"])?;
+        let Some(ts) = epoch(&sess["updatedAt"]).or_else(|| epoch(&sess["createdAt"])) else {
+            return Ok(None);
+        };
+        let Some(tokens) = sum_token_usage(&sess["tokenUsage"]) else {
+            return Ok(None);
+        };
         let mut daily = HashMap::new();
         if tokens > 0 {
             daily.insert(logs::local_date(ts), tokens);
         }
-        return Some(daily);
+        return Ok(Some(daily));
     }
-    let ts = meta_timestamp(&v)?;
+    let Some(ts) = meta_timestamp(&v) else {
+        return Ok(None);
+    };
     let tokens = if v["stats"].is_object() {
         sum_vibe_stats(&v["stats"])
     } else if v["tokenUsage"].is_object() {
         sum_token_usage(&v["tokenUsage"])
     } else {
         None
-    }?;
+    };
+    let Some(tokens) = tokens else {
+        return Ok(None);
+    };
     let mut daily = HashMap::new();
     if tokens > 0 {
         daily.insert(logs::local_date(ts), tokens);
     }
-    Some(daily)
+    Ok(Some(daily))
 }
 
 fn turn_tokens(row: &Value) -> u64 {
@@ -296,14 +312,14 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     let mut active = HashSet::new();
     let mut summary = TokenSummary::default();
 
-    let lookup = |path: &Path, modified: SystemTime, len: u64| -> Option<Option<HashMap<NaiveDate, u64>>> {
+    let lookup = |path: &Path, modified: SystemTime, len: u64| -> Option<Option<Arc<HashMap<NaiveDate, u64>>>> {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .get(path)
             .filter(|c| c.len == len && c.modified == modified)
             .map(|c| c.daily_tokens.clone())
     };
-    let store = |path: PathBuf, modified: SystemTime, len: u64, daily_tokens: Option<HashMap<NaiveDate, u64>>| {
+    let store = |path: PathBuf, modified: SystemTime, len: u64, daily_tokens: Option<Arc<HashMap<NaiveDate, u64>>>| {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(
             path,
@@ -333,11 +349,11 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         match cand {
             VibeCandidate::Summary(path) => {
                 if let Some(hit) = lookup(&path, modified, len) {
-                    record_daily(path, hit.as_ref());
-                } else {
-                    let parsed = parse_summary_or_meta(&path);
-                    store(path.clone(), modified, len, parsed.clone());
-                    record_daily(path, parsed.as_ref());
+                    record_daily(path, hit.as_deref());
+                } else if let Ok(parsed) = parse_summary_or_meta(&path) {
+                    let arc = parsed.map(Arc::new);
+                    store(path.clone(), modified, len, arc.clone());
+                    record_daily(path, arc.as_deref());
                 }
             }
             VibeCandidate::Legacy {
@@ -349,15 +365,15 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                 if let Some((meta_mod, meta_len)) = meta_stamp {
                     if let Some(hit) = lookup(&meta, meta_mod, meta_len) {
                         let has_stats = hit.is_some();
-                        record_daily(meta.clone(), hit.as_ref());
+                        record_daily(meta.clone(), hit.as_deref());
                         if has_stats {
                             continue;
                         }
-                    } else {
-                        let parsed = parse_summary_or_meta(&meta);
-                        store(meta.clone(), meta_mod, meta_len, parsed.clone());
-                        let has_stats = parsed.is_some();
-                        record_daily(meta.clone(), parsed.as_ref());
+                    } else if let Ok(parsed) = parse_summary_or_meta(&meta) {
+                        let arc = parsed.map(Arc::new);
+                        store(meta.clone(), meta_mod, meta_len, arc.clone());
+                        let has_stats = arc.is_some();
+                        record_daily(meta.clone(), arc.as_deref());
                         if has_stats {
                             continue;
                         }
@@ -367,13 +383,15 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                     continue;
                 };
                 if let Some(hit) = lookup(&messages, msg_mod, msg_len) {
-                    record_daily(messages, hit.as_ref());
+                    record_daily(messages, hit.as_deref());
                     continue;
                 }
                 let fallback_ts = read(&meta).as_ref().and_then(meta_timestamp);
-                let parsed = parse_messages_jsonl(&messages, fallback_ts, msg_mod);
-                store(messages.clone(), msg_mod, msg_len, parsed.clone());
-                record_daily(messages, parsed.as_ref());
+                if let Some(parsed) = parse_messages_jsonl(&messages, fallback_ts, msg_mod) {
+                    let arc = Arc::new(parsed);
+                    store(messages.clone(), msg_mod, msg_len, Some(arc.clone()));
+                    record_daily(messages, Some(arc.as_ref()));
+                }
             }
         }
     }

@@ -323,20 +323,35 @@ fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        return nb.len() <= hb.len()
+            && hb
+                .windows(nb.len())
+                .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 pub(crate) fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
-    p.id.as_str().to_lowercase().contains(query)
-        || p.id.display_name().to_lowercase().contains(query)
-        || p.id.short_name().to_lowercase().contains(query)
-        || p.name.to_lowercase().contains(query)
+    p.id.as_str().contains(query)
+        || contains_icase(p.id.display_name(), query)
+        || contains_icase(p.id.short_name(), query)
+        || contains_icase(&p.name, query)
         || p.nickname
             .as_deref()
-            .is_some_and(|s| s.to_lowercase().contains(query))
+            .is_some_and(|s| contains_icase(s, query))
         || p.account_id
             .as_deref()
-            .is_some_and(|s| s.to_lowercase().contains(query))
+            .is_some_and(|s| contains_icase(s, query))
         || p.account_label
             .as_deref()
-            .is_some_and(|lbl| lbl.to_lowercase().contains(query))
+            .is_some_and(|lbl| contains_icase(lbl, query))
 }
 
 /// Filter a usage report by case-insensitive substring match on provider id, display name, or account label.
@@ -411,13 +426,26 @@ fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String 
     out
 }
 
-pub fn save_csv_snapshot(report: &UsageReport) -> std::io::Result<String> {
-    let dir = dirs::download_dir()
-        .or_else(dirs::desktop_dir)
-        .ok_or_else(|| std::io::Error::other("Downloads and Desktop unavailable"))?;
-    write_csv_snapshot(report, &dir, Local::now())
+fn save_csv_to_user_dir(prefix: &str, csv: &str) -> std::io::Result<String> {
+    let now = Local::now();
+    let mut error = std::io::Error::other("Downloads and Desktop unavailable");
+    for dir in [dirs::download_dir(), dirs::desktop_dir()]
+        .into_iter()
+        .flatten()
+    {
+        match write_csv_file(&dir, prefix, now, csv) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => error = e,
+            result => return result,
+        }
+    }
+    Err(error)
 }
 
+pub fn save_csv_snapshot(report: &UsageReport) -> std::io::Result<String> {
+    save_csv_to_user_dir("hoversage", &format_csv_report(report))
+}
+
+#[cfg(test)]
 fn write_csv_snapshot(
     report: &UsageReport,
     dir: &std::path::Path,
@@ -427,19 +455,7 @@ fn write_csv_snapshot(
 }
 
 pub fn save_history_csv(report: &UsageReport) -> std::io::Result<String> {
-    let csv = format_history_csv(report);
-    let now = Local::now();
-    let mut error = std::io::Error::other("Downloads and Desktop unavailable");
-    for dir in [dirs::download_dir(), dirs::desktop_dir()]
-        .into_iter()
-        .flatten()
-    {
-        match write_csv_file(&dir, "hoversage-history", now, &csv) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => error = e,
-            result => return result,
-        }
-    }
-    Err(error)
+    save_csv_to_user_dir("hoversage-history", &format_history_csv(report))
 }
 
 fn format_history_csv(report: &UsageReport) -> String {

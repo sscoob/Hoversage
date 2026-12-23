@@ -284,7 +284,7 @@ impl D2dRenderer {
         let total_rows = provider_prefs.len();
         let has_hidden = !state.config.hidden_providers.is_empty()
             || !state.config.hidden_accounts.is_empty();
-        let providers_title = if has_hidden {
+        let providers_title = if shown_count < total_rows {
             format!("PROVIDERS  ·  {shown_count}/{total_rows} SHOWN")
         } else if live_count > 0 {
             format!("PROVIDERS  ·  {live_count} LIVE")

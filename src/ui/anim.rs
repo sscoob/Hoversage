@@ -174,6 +174,11 @@ impl AnimState {
         }
     }
 
+    /// Clear transient hover fades when switching views so unhovered controls don't ghost-flash.
+    pub fn clear_hover(&mut self) {
+        self.hover.clear();
+    }
+
     /// Smoothly follow target `scroll_y` with crisp exponential damping; settles cleanly.
     pub fn scroll(&mut self, target: f32, reduced_motion: bool) -> f32 {
         let target = if target.is_finite() { target } else { 0.0 };

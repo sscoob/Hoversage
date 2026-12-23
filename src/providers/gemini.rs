@@ -230,13 +230,22 @@ fn discover_client_roots(
 }
 
 /// Gemini CLI's own OAuth client, read from its installed code (needed to renew its login).
-/// Only caches a found client so installing Gemini CLI after Hoversage starts still works.
+/// Caches a found client indefinitely and backs off misses for 5 minutes so installing
+/// Gemini CLI after Hoversage starts still works without rescanning PATH every poll.
 fn client() -> Option<(String, String)> {
-    static CLIENT: Mutex<Option<(String, String)>> = Mutex::new(None);
+    const MISS_BACKOFF: Duration = Duration::from_secs(5 * 60);
+    enum ClientCache {
+        Empty,
+        Found(String, String),
+        Missing(Instant),
+    }
+    static CLIENT: Mutex<ClientCache> = Mutex::new(ClientCache::Empty);
     {
         let cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.as_ref() {
-            return Some(hit.clone());
+        match &*cache {
+            ClientCache::Found(id, secret) => return Some((id.clone(), secret.clone())),
+            ClientCache::Missing(at) if at.elapsed() < MISS_BACKOFF => return None,
+            _ => {}
         }
     }
     let data = dirs::data_dir();
@@ -271,9 +280,18 @@ fn client() -> Option<(String, String)> {
                 && std::fs::metadata(p)
                     .is_ok_and(|m| m.is_file() && m.len() <= MAX_CHAT_FILE_BYTES)
         })
-        .find_map(|p| client_from(&std::fs::read_to_string(p).ok()?))?;
-    *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-    Some(found)
+        .find_map(|p| client_from(&std::fs::read_to_string(p).ok()?));
+    let mut cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    match found {
+        Some((id, secret)) => {
+            *cache = ClientCache::Found(id.clone(), secret.clone());
+            Some((id, secret))
+        }
+        None => {
+            *cache = ClientCache::Missing(Instant::now());
+            None
+        }
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {

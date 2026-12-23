@@ -357,7 +357,8 @@ fn parse(
         };
         let seconds = w["limit_window_seconds"]
             .as_u64()
-            .or_else(|| w["window_minutes"].as_u64()?.checked_mul(60));
+            .or_else(|| w["window_minutes"].as_u64()?.checked_mul(60))
+            .filter(|&n| n > 0);
         let label = match seconds {
             Some(18000) => "5h Session".into(),
             Some(604800) => "7d Weekly".into(),
@@ -620,5 +621,20 @@ mod tests {
         );
         assert_eq!(refreshed_codex_creds(&auth, "tok-2"), None);
         let _ = std::fs::remove_dir_all(&root);
+
+        let mut zero_win = snapshot(ProviderId::Codex);
+        parse(
+            &json!({
+                "rate_limit": {
+                    "primary_window": { "used_percent": 15, "limit_window_seconds": 0 }
+                }
+            }),
+            false,
+            None,
+            &mut zero_win,
+        )
+        .unwrap();
+        assert_eq!(zero_win.bars[0].label, "5h Session");
+        assert_eq!(zero_win.bars[0].window_seconds, None);
     }
 }

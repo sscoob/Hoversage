@@ -7,9 +7,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 pub fn shortcut_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA").filter(|s| !s.is_empty())?;
     Some(
-        PathBuf::from(appdata)
+        dirs::config_dir()?
             .join("Microsoft")
             .join("Windows")
             .join("Start Menu")

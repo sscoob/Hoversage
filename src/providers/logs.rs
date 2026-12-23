@@ -132,7 +132,7 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() && levels > 0 {
+            if (kind.is_dir() || (kind.is_symlink() && path.is_dir())) && levels > 0 {
                 dirs.push((path, levels - 1));
             } else if kind.is_file()
                 && path

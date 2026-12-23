@@ -582,6 +582,10 @@ impl D2dRenderer {
         self.anim.get_mut().snap_scroll(y);
     }
 
+    pub fn clear_hover(&mut self) {
+        self.anim.get_mut().clear_hover();
+    }
+
     fn ensure_hwnd_target(
         &mut self,
         hwnd: HWND,
@@ -949,7 +953,10 @@ impl D2dRenderer {
         let visible = if state.view != ViewMode::Dashboard {
             Vec::new()
         } else if let Some(order) = &self.dashboard_order {
-            order.iter().map(|&i| &state.report.providers[i]).collect()
+            order
+                .iter()
+                .filter_map(|&i| state.report.providers.get(i))
+                .collect()
         } else {
             Self::visible_providers(
                 state.report,
@@ -1088,7 +1095,9 @@ impl D2dRenderer {
                             self.draw_settings(rt, brushes, &pal, w, body_clip.bottom,
                                 &counts, state, body_hover, &mut hit_zones)
                         }
-                        ViewMode::Shortcuts => self.draw_shortcuts(rt, brushes, &pal, w, state),
+                        ViewMode::Shortcuts => {
+                            self.draw_shortcuts(rt, brushes, &pal, w, body_clip.bottom, state)
+                        }
                     };
                     content_height = ch;
                     reveal_busy = busy;
@@ -1760,6 +1769,17 @@ impl D2dRenderer {
                 },
             );
             hit_zones.push(HitZone {
+                rect: D2D_RECT_F {
+                    right: button.left - 1.0,
+                    ..fr
+                },
+                action: if renaming {
+                    UiAction::FocusRename
+                } else {
+                    UiAction::FocusFilter
+                },
+            });
+            hit_zones.push(HitZone {
                 rect: button,
                 action: if renaming {
                     UiAction::SaveRename
@@ -1773,17 +1793,6 @@ impl D2dRenderer {
                 right: fr.right - 2.0,
                 bottom: fr.bottom - 2.0,
             };
-            hit_zones.push(HitZone {
-                rect: D2D_RECT_F {
-                    right: button.left - 1.0,
-                    ..fr
-                },
-                action: if renaming {
-                    UiAction::FocusRename
-                } else {
-                    UiAction::FocusFilter
-                },
-            });
             draw_close_icon(
                 rt,
                 (clear_r.left + clear_r.right) * 0.5,
@@ -2157,7 +2166,11 @@ impl D2dRenderer {
                     &b.text_muted,
                 );
                 let total_label = format_tokens(shown_total);
-                let total_w = self.measure_text_width(&total_label, &self.fmt_brand);
+                let total_w = if rolling {
+                    self.measure_text_width_uncached(&total_label, &self.fmt_brand)
+                } else {
+                    self.measure_text_width(&total_label, &self.fmt_brand)
+                };
                 let val_brush = if rolling {
                     b.set_scratch(mix(pal.text_primary, pal.accent_text, 0.55))
                 } else {
@@ -2417,6 +2430,7 @@ impl D2dRenderer {
                 rect: chev_r,
                 action: UiAction::ToggleCollapseCard(akey),
             });
+            let header_zones_from = hit_zones.len();
 
             // Small status dot
             let dot_brush = match provider.status {
@@ -2647,6 +2661,8 @@ impl D2dRenderer {
                     action: UiAction::OpenUsagePage(akey),
                 });
             }
+            // Header controls are laid out right-to-left (star, copy, name); reverse so Tab steps left-to-right.
+            hit_zones[header_zones_from..].reverse();
             self.draw_text(
                 rt,
                 provider.display_name(),
@@ -2744,6 +2760,7 @@ impl D2dRenderer {
                         (target_pct / 100.0) as f32,
                         state.reduced_motion,
                     );
+                    let bar_tweening = (fill_frac - (target_pct / 100.0) as f32).abs() > 1e-4;
                     let pct_val = fill_frac as f64 * 100.0;
                     let pct_str = if !bar.used_percent.is_finite() {
                         "—".to_owned()
@@ -2817,9 +2834,12 @@ impl D2dRenderer {
                             bottom: row_y + 15.0,
                         };
                         let pct_right = (chip_left - 5.0).max(inner_l + 48.0);
-                        let pct_w = self
-                            .measure_text_width(&pct_str, &self.fmt_mono_right)
-                            .ceil();
+                        let pct_w = if bar_tweening {
+                            self.measure_text_width_uncached(&pct_str, &self.fmt_mono_right)
+                        } else {
+                            self.measure_text_width(&pct_str, &self.fmt_mono_right)
+                        }
+                        .ceil();
                         let val_left = (pct_right - pct_w).max(inner_l + 88.0).min(pct_right);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
                         self.draw_text(
@@ -2870,7 +2890,12 @@ impl D2dRenderer {
                         };
 
                         let fmt = if eta.is_some() { &self.fmt_small } else { &self.fmt_mono_right };
-                        let meta_w = self.measure_text_width(&meta_str, fmt).ceil();
+                        let meta_w = if bar_tweening {
+                            self.measure_text_width_uncached(&meta_str, fmt)
+                        } else {
+                            self.measure_text_width(&meta_str, fmt)
+                        }
+                        .ceil();
                         let val_left = (inner_r - meta_w - 4.0).max(inner_l + 56.0);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
                         self.draw_text(
@@ -3163,7 +3188,7 @@ impl D2dRenderer {
                     }
                     let console_link = provider.id == ProviderId::MistralVibe
                         && provider.status == ProviderStatus::Connected
-                        && line == 0;
+                        && matches!(footer, FooterLine::Note(_));
                     let brush = if console_link {
                         let width = self.measure_text_width(&foot_text, &self.fmt_small);
                         if !folding {
@@ -3213,6 +3238,7 @@ impl D2dRenderer {
         b: &BrushSet,
         pal: &Palette,
         w: f32,
+        bottom: f32,
         state: &UiState<'_>,
     ) -> (f32, bool) {
         let start_y = HEADER_H - state.scroll_y;
@@ -3248,6 +3274,12 @@ impl D2dRenderer {
 
         for (i, (key, desc)) in SHORTCUT_ROWS.iter().enumerate() {
             let ry = box_y + i as f32 * 28.0;
+            if ry + 28.0 <= HEADER_H {
+                continue;
+            }
+            if ry >= bottom {
+                break;
+            }
             if i > 0 {
                 rt.DrawLine(
                     D2D_POINT_2F {
@@ -3311,6 +3343,7 @@ impl D2dRenderer {
     ) {
         let fy = h - FOOTER_H;
 
+        let footer_zones_from = hit_zones.len();
         // Right-side pill buttons with subtle press detent
         let mut right_x = w - PAD_X;
         let mut push_pill = |label: &str, action: UiAction, active: bool| {
@@ -3355,6 +3388,12 @@ impl D2dRenderer {
             right_x -= pw + 5.0;
         };
 
+        let flash_state = state.flash.and_then(|(text, elapsed)| {
+            let (alpha, slide_y) =
+                flash_envelope(elapsed, FLASH_DURATION_SECS, state.reduced_motion);
+            (alpha > 0.01).then_some((text, alpha, slide_y))
+        });
+
         match state.view {
             ViewMode::History => push_pill("Export 30d CSV", UiAction::ExportHistory, true),
             ViewMode::Settings => {
@@ -3363,7 +3402,7 @@ impl D2dRenderer {
             ViewMode::Shortcuts => {}
             // Give long confirmations the whole footer while they are visible.
             ViewMode::Dashboard
-                if state.flash.is_some_and(|(text, _)| {
+                if flash_state.is_some_and(|(text, _, _)| {
                     self.measure_text_width(text, &self.fmt_small) > w - 235.0
                 }) => {}
             ViewMode::Dashboard => {
@@ -3394,13 +3433,10 @@ impl D2dRenderer {
                 );
             }
         }
+        // Footer pills are laid out right-to-left; reverse so keyboard Tab steps left-to-right.
+        hit_zones[footer_zones_from..].reverse();
 
         let left_max_r = (right_x - 6.0).max(PAD_X + 40.0);
-        let flash_state = state.flash.and_then(|(text, elapsed)| {
-            let (alpha, slide_y) =
-                flash_envelope(elapsed, FLASH_DURATION_SECS, state.reduced_motion);
-            (alpha > 0.01).then_some((text, alpha, slide_y))
-        });
 
         let base_alpha = flash_state.map_or(1.0, |(_, a, _)| (1.0 - a).clamp(0.0, 1.0));
         if base_alpha > 0.02 {

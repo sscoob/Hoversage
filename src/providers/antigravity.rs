@@ -652,6 +652,7 @@ fn agy_exe(home: &Path) -> Option<std::path::PathBuf> {
     found.into_iter().next().or_else(|| {
         std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths)
+                .filter(|d| d.is_absolute())
                 .map(|d| d.join("agy.exe"))
                 .find(|p| p.is_file())
         })

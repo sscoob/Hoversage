@@ -2,7 +2,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
 };
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -11,25 +12,41 @@ const APPROVED_KEY: PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const VALUE_NAME: PCWSTR = w!("Hoversage");
 
-fn read_value(key: PCWSTR) -> Option<Vec<u8>> {
+const MAX_REG_VALUE_BYTES: u32 = 64 * 1024;
+
+fn read_value(key: PCWSTR, expected_type: REG_VALUE_TYPE) -> Option<Vec<u8>> {
     unsafe {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &mut hkey)
             .ok()
             .ok()?;
+        let mut kind = REG_VALUE_TYPE(0);
         let mut len: u32 = 0;
         let mut out = None;
-        if RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut len)).is_ok() && len > 0 {
+        if RegQueryValueExW(
+            hkey,
+            VALUE_NAME,
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut len),
+        )
+        .is_ok()
+            && kind == expected_type
+            && len > 0
+            && len <= MAX_REG_VALUE_BYTES
+        {
             let mut buf = vec![0u8; len as usize];
             if RegQueryValueExW(
                 hkey,
                 VALUE_NAME,
                 None,
-                None,
+                Some(&mut kind),
                 Some(buf.as_mut_ptr()),
                 Some(&mut len),
             )
             .is_ok()
+                && kind == expected_type
             {
                 buf.truncate(len as usize);
                 out = Some(buf);
@@ -52,7 +69,7 @@ fn decode_utf16_le_z(raw: &[u8]) -> Option<String> {
 }
 
 fn command() -> Option<String> {
-    let raw = read_value(RUN_KEY)?;
+    let raw = read_value(RUN_KEY, REG_SZ)?;
     decode_utf16_le_z(&raw)
 }
 
@@ -62,7 +79,7 @@ fn approved(data: Option<&[u8]>) -> bool {
 }
 
 pub fn is_enabled() -> bool {
-    command().is_some() && approved(read_value(APPROVED_KEY).as_deref())
+    command().is_some() && approved(read_value(APPROVED_KEY, REG_BINARY).as_deref())
 }
 
 /// Autostart launches quietly in the system tray (`--tray`) so Windows boot stays clean.

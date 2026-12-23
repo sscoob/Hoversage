@@ -133,14 +133,16 @@ impl D2dRenderer {
             });
             if active {
                 selected = Some(day);
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: slot,
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    &b.accent_bg,
-                );
+                if max > 0 {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: slot,
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &b.accent_bg,
+                    );
+                }
             }
             let fade = self.anim.borrow_mut().hover(
                 HoverKey::TrendBar(7 + i),
@@ -156,7 +158,11 @@ impl D2dRenderer {
                 (x + step - 1.5).round(),
                 baseline,
             );
-            let base = if i == 29 { pal.accent } else { pal.text_muted };
+            let base = if i + 1 == days.len() {
+                pal.accent
+            } else {
+                pal.text_muted
+            };
             let bar_r = (height * 0.4).min(2.0);
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {

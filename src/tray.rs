@@ -1227,12 +1227,10 @@ impl AppState {
         self.show_flash(label);
     }
 
-    fn show_context_menu(&mut self) {
+    fn build_context_menu(&mut self) -> Option<(PopupMenu, HWND)> {
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let _owner = PopupMenu(menu);
+            let menu = CreatePopupMenu().ok()?;
+            let owner = PopupMenu(menu);
             let check = |on: bool| {
                 if on {
                     MF_STRING | MF_CHECKED
@@ -1312,20 +1310,7 @@ impl AppState {
             let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATES, w!("Check for Updates"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
 
-            let hwnd = self.hwnd;
-            let mut pt = POINT { x: 0, y: 0 };
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            Some((owner, self.hwnd))
         }
     }
 
@@ -1349,6 +1334,7 @@ impl AppState {
         self.focused_action = None;
         self.scroll_y = 0.0;
         self.renderer.snap_scroll(0.0);
+        self.renderer.clear_hover();
         self.position_and_resize(Place::Keep, false);
         self.request_repaint();
     }
@@ -1395,6 +1381,7 @@ impl AppState {
         self.view = view;
         self.scroll_y = 0.0;
         self.renderer.snap_scroll(0.0);
+        self.renderer.clear_hover();
         self.intro_at = Instant::now();
         self.position_and_resize(Place::Keep, false);
         self.request_repaint();
@@ -1784,6 +1771,7 @@ impl AppState {
                 self.update_filter();
             }
             UiAction::ClearFilter | UiAction::EmptyClearSearch => {
+                self.filter_high_surrogate = None;
                 self.filter_active = false;
                 self.suppress_next_filter_char = false;
                 self.filter_query.clear();
@@ -2272,7 +2260,26 @@ unsafe extern "system" fn wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_LBUTTONUP => state.toggle_popup(true),
-                WM_RBUTTONUP => state.show_context_menu(),
+                WM_RBUTTONUP => {
+                    // Drop the `&mut AppState` borrow before entering the modal menu loop,
+                    // which re-enters `wnd_proc` for timers, paint, commands, and destroy.
+                    if let Some((menu, menu_hwnd)) = state.build_context_menu() {
+                        let _ = state;
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(menu_hwnd);
+                        let _ = TrackPopupMenu(
+                            menu.0,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                            pt.x,
+                            pt.y,
+                            0,
+                            menu_hwnd,
+                            None,
+                        );
+                        let _ = PostMessageW(menu_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
                 WM_MBUTTONUP => state.trigger_refresh(true),
                 WM_MOUSEMOVE
                     if state
@@ -2511,6 +2518,7 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     k if k == VK_BACK.0 => {
+                        state.filter_high_surrogate = None;
                         let changed = if ctrl {
                             let had = !state.filter_query.is_empty();
                             state.filter_query.clear();
@@ -2801,6 +2809,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOVING => {
+            // Moving across monitors can trigger DPI/work-area height clamping; only
+            // an actual resize edge drag should persist `custom_height_dip`.
+            state.sizing_start_h_dip = None;
             // WM_MOVING supplies a writable screen-space RECT for this call only.
             let proposed = lparam.0 as *mut RECT;
             if proposed.is_null() {
@@ -2835,6 +2846,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            state.sizing_start_h_dip = None;
             let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
             let suggested = lparam.0 as *const RECT;
             if new_dpi > 0.0 && !suggested.is_null() {

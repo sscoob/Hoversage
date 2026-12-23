@@ -12,11 +12,14 @@ fn data_dir(home: &Path, real_home: bool) -> std::path::PathBuf {
 }
 
 /// Local midnight today, 6 days before (7d), 29 days before (30d), and tomorrow, in Unix ms.
+/// Falls back to the first valid local hour on dates where DST springs forward at 00:00.
 fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64, i64)> {
     let midnight = |d: chrono::NaiveDate| {
-        Local
-            .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
-            .earliest()
+        (0..=3)
+            .find_map(|hour| {
+                let dt = d.and_hms_opt(hour, 0, 0)?;
+                Local.from_local_datetime(&dt).earliest()
+            })
             .map(|t| t.timestamp_millis())
     };
     let today = now.date_naive();
@@ -159,11 +162,14 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         if roo::fetch_extension("kilocode.kilo-code", "Kilo", &mut ext).is_ok()
             && ext.status == ProviderStatus::Connected
         {
-            let db_empty = s.local_tokens.as_ref().is_none_or(|t| !t.has_any());
+            let adopt_ext_summary = s.local_tokens.as_ref().is_none_or(|t| !t.has_any())
+                || (s.badge.is_none()
+                    && (ext.badge.is_some()
+                        || s.local_tokens.as_ref().is_none_or(|t| t.week_tokens == 0)));
             if let Some(ext_tokens) = ext.local_tokens.take() {
                 roo::merge_tokens(&mut s.local_tokens, ext_tokens);
             }
-            if db_empty {
+            if adopt_ext_summary {
                 s.badge = ext.badge;
                 s.note = ext.note;
             }
