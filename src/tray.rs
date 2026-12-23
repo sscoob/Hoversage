@@ -949,6 +949,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let Some(update) = update else { return };
+        self.renderer.invalidate_dashboard();
         if let Some(crossed) = self.refresh.apply(update, &mut self.report, &self.config) {
             self.last_sync_at = Some(Instant::now());
             self.alert(&crossed);
@@ -1343,6 +1344,15 @@ impl AppState {
         }
     }
 
+    fn update_filter(&mut self) {
+        self.renderer.invalidate_dashboard();
+        self.focused_action = None;
+        self.scroll_y = 0.0;
+        self.renderer.snap_scroll(0.0);
+        self.position_and_resize(Place::Keep, false);
+        self.request_repaint();
+    }
+
     fn focus_next(&mut self, reverse: bool) {
         let count = self.hit_zones.len();
         if count == 0 {
@@ -1410,6 +1420,7 @@ impl AppState {
                 return;
             }
             self.config = config;
+            self.renderer.invalidate_dashboard();
             self.report.apply_nicknames(&self.config.account_nicknames);
             self.add_or_update_tray(false);
             let message = if nickname.is_some() {
@@ -1428,6 +1439,8 @@ impl AppState {
     }
 
     fn handle_action(&mut self, action: UiAction) {
+        // All sort, visibility, pin and period changes go through this entry point.
+        self.renderer.invalidate_dashboard();
         match action {
             UiAction::OpenHistory => self.set_view(ViewMode::History),
             UiAction::ExportHistory => match report_text::save_history_csv(&self.report) {
@@ -1506,13 +1519,12 @@ impl AppState {
                 if self.config.token_period != period {
                     self.config.token_period = period;
                     self.config.save();
+                    self.position_and_resize(Place::Keep, false);
                     self.show_flash(format!("Tokens: {}", period.label()));
                 }
             }
             UiAction::CycleTokenPeriod => {
-                self.config.token_period = self.config.token_period.cycle();
-                self.config.save();
-                self.show_flash(format!("Tokens: {}", self.config.token_period.label()));
+                self.handle_action(UiAction::SetTokenPeriod(self.config.token_period.cycle()));
             }
             UiAction::ToggleProviderIcons => {
                 self.config.show_provider_icons = !self.config.show_provider_icons;
@@ -1616,11 +1628,7 @@ impl AppState {
                 self.hot_only = !self.hot_only;
                 if self.view == ViewMode::Dashboard {
                     self.filter_active = false;
-                    self.scroll_y = 0.0;
-                    self.renderer.snap_scroll(0.0);
-                    self.focused_action = None;
-                    self.position_and_resize(Place::Keep, false);
-                    self.request_repaint();
+                    self.update_filter();
                 }
             }
             UiAction::ToggleAlertSound => {
@@ -1755,19 +1763,18 @@ impl AppState {
             }
             UiAction::SaveRename => self.finish_rename(true),
             UiAction::CancelRename => self.finish_rename(false),
-            UiAction::FocusFilter => {
+            UiAction::OpenSearch | UiAction::FocusFilter => {
                 self.filter_high_surrogate = None;
                 self.filter_active = true;
                 self.suppress_next_filter_char = false;
-                self.request_repaint();
+                self.update_filter();
             }
             UiAction::ClearFilter => {
                 self.filter_active = false;
                 self.suppress_next_filter_char = false;
                 self.filter_query.clear();
                 self.hot_only = false;
-                self.position_and_resize(Place::Keep, false);
-                self.request_repaint();
+                self.update_filter();
             }
             UiAction::OpenUsagePage(akey) | UiAction::OpenConsoleLink(akey) => {
                 if let Some(url) = self
@@ -1817,6 +1824,7 @@ impl AppState {
                     .map(|(text, at)| (text.as_str(), at.elapsed().as_secs_f32())),
             };
 
+            self.renderer.prepare_dashboard(&ui_state);
             let render_res = if use_hwnd {
                 self.renderer
                     .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
@@ -1835,8 +1843,10 @@ impl AppState {
                 let visible = self.is_visible_unminimized();
                 let ms = if !visible {
                     0
-                } else if outcome.animating || outcome.ambient {
+                } else if outcome.animating {
                     10
+                } else if outcome.ambient {
+                    40
                 } else if outcome.caret_blink {
                     500
                 } else {
@@ -2134,95 +2144,20 @@ pub fn run(options: RunOptions) -> Result<(), String> {
     }
 }
 
-fn card_at(
-    view: ViewMode,
-    bounds: &[(D2D_RECT_F, AccountKey)],
-    (x, y): (f32, f32),
-) -> Option<AccountKey> {
-    if view != ViewMode::Dashboard {
-        return None;
-    }
-    bounds.iter().rev().find_map(|(r, key)| {
-        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(*key)
-    })
-}
-
-type CardMenu = [(&'static str, Option<UiAction>); 7];
-
-fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
-    let key = p.account_key();
-    let pin = if config.pinned_accounts.contains(&p.key()) {
-        "Unpin from Top"
-    } else {
-        "Pin to Top"
-    };
-    let collapse = if config.is_snapshot_collapsed(p) {
-        "Expand Card"
-    } else {
-        "Collapse Card"
-    };
-    [
-        (pin, Some(UiAction::ToggleFavorite(key))),
-        ("Copy Summary", Some(UiAction::CopyProvider(key))),
-        (
-            "Open Usage Dashboard",
-            p.id.usage_url().map(|_| UiAction::OpenUsagePage(key)),
-        ),
-        (collapse, Some(UiAction::ToggleCollapseCard(key))),
-        ("Rename Account...", Some(UiAction::RenameAccount(key))),
-        ("Hide Account", Some(UiAction::ToggleAccountVisibility(key))),
-        ("Refresh Now", Some(UiAction::Refresh)),
-    ]
-}
-
-fn card_command(items: &CardMenu, command: usize) -> Option<UiAction> {
-    items.get(command.checked_sub(1)?)?.1
-}
-
-struct PopupMenu(HMENU);
-
-impl Drop for PopupMenu {
-    fn drop(&mut self) {
-        unsafe { let _ = DestroyMenu(self.0); }
-    }
-}
-
-unsafe fn build_card_menu(items: &CardMenu) -> windows::core::Result<PopupMenu> {
-    let menu = PopupMenu(CreatePopupMenu()?);
-    for (i, &(label, action)) in items.iter().enumerate() {
-        if i == 5 {
-            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+fn search_focus(zones: &[HitZone], reverse: bool) -> Option<UiAction> {
+    let mut actions = zones.iter().map(|z| z.action);
+    if !reverse {
+        if let Some(card) = actions.clone().find(|a| a.card_account().is_some()) {
+            return Some(card);
         }
-        let flags = if action.is_some() {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
-        };
-        AppendMenuW(menu.0, flags, i + 1, &windows::core::HSTRING::from(label))?;
     }
-    Ok(menu)
+    actions.find(|a| *a == UiAction::OpenSearch)
 }
 
-unsafe fn track_card_menu(hwnd: HWND, lparam: LPARAM, items: &CardMenu) -> Option<UiAction> {
-    let mut pt = POINT {
-        x: lparam.0 as i16 as i32,
-        y: (lparam.0 >> 16) as i16 as i32,
-    };
-    if !ClientToScreen(hwnd, &mut pt).as_bool() {
-        return None;
-    }
-    let menu = build_card_menu(items).ok()?;
-    let command = TrackPopupMenu(
-        menu.0,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        None,
-    );
-    card_command(items, command.0 as usize)
-}
+mod card_menu;
+use card_menu::{card_at, card_menu, track_card_menu, PopupMenu};
+#[cfg(test)]
+use card_menu::{build_card_menu, card_command};
 
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -2501,9 +2436,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(ch) = input_char(&mut state.filter_high_surrogate, wparam.0 as u16) {
                     if state.filter_query.chars().count() < 32 {
                         state.filter_query.push(ch);
-                        state.scroll_y = 0.0;
-                        state.position_and_resize(Place::Keep, false);
-                        state.request_repaint();
+                        state.update_filter();
                     }
                 }
                 return LRESULT(0);
@@ -2552,8 +2485,11 @@ unsafe extern "system" fn wnd_proc(
                         state.handle_action(UiAction::ClearFilter);
                         return LRESULT(0);
                     }
-                    k if k == VK_RETURN.0 => {
+                    k if k == VK_RETURN.0 || k == VK_TAB.0 => {
                         state.filter_active = false;
+                        if k == VK_TAB.0 {
+                            state.focused_action = search_focus(&state.hit_zones, shift);
+                        }
                         if state.filter_query.is_empty() {
                             state.position_and_resize(Place::Keep, false);
                         }
@@ -2569,9 +2505,7 @@ unsafe extern "system" fn wnd_proc(
                             state.filter_query.pop().is_some()
                         };
                         if changed {
-                            state.scroll_y = 0.0;
-                            state.position_and_resize(Place::Keep, false);
-                            state.request_repaint();
+                            state.update_filter();
                         }
                         return LRESULT(0);
                     }
@@ -2580,7 +2514,7 @@ unsafe extern "system" fn wnd_proc(
             }
 
             match vk {
-                k if k == VK_ESCAPE.0 && state.view == ViewMode::Dashboard && !state.filter_query.is_empty() => {
+                k if k == VK_ESCAPE.0 && state.view == ViewMode::Dashboard && (state.hot_only || !state.filter_query.is_empty()) => {
                     state.handle_action(UiAction::ClearFilter);
                 }
                 k if k == VK_ESCAPE.0 && state.view != ViewMode::Dashboard => {
@@ -2592,11 +2526,8 @@ unsafe extern "system" fn wnd_proc(
                     && state.view == ViewMode::Dashboard
                     && first =>
                 {
-                    state.filter_high_surrogate = None;
-                    state.filter_active = true;
+                    state.handle_action(UiAction::FocusFilter);
                     state.suppress_next_filter_char = k == VK_OEM_2.0 && !ctrl;
-                    state.position_and_resize(Place::Keep, false);
-                    state.request_repaint();
                 }
                 k if k == VK_OEM_2.0 && shift && !ctrl && first => {
                     state.handle_action(UiAction::ToggleShortcuts);
@@ -2677,7 +2608,7 @@ unsafe extern "system" fn wnd_proc(
                             state.hit_zones.iter().any(|zone| zone.action == *action)
                         }) {
                             state.handle_action(action);
-                            if k == VK_SPACE.0 && action == UiAction::FocusFilter {
+                            if k == VK_SPACE.0 && matches!(action, UiAction::OpenSearch | UiAction::FocusFilter) {
                                 state.suppress_next_filter_char = true;
                             }
                         }
@@ -2988,15 +2919,23 @@ pub(crate) fn tokens_for_period(p: &ProviderSnapshot, period: TokenPeriod) -> u6
 /// Sort visible provider/account snapshots according to `config.sort_order`,
 /// preserving incoming order on ties.
 pub(crate) fn sort_providers(list: &mut [&ProviderSnapshot], config: &AppConfig) {
+    sort_by_provider(list, config, |p| *p);
+}
+
+pub(crate) fn sort_by_provider<'a, T>(
+    list: &mut [T],
+    config: &AppConfig,
+    provider: impl Fn(&T) -> &'a ProviderSnapshot,
+) {
     match config.sort_order {
         SortOrder::Default => {}
         SortOrder::Tightest => {
             list.sort_by(|a, b| {
-                let pa = report_text::tightest(a)
+                let pa = report_text::tightest(provider(a))
                     .map(|bar| bar.used_percent)
                     .filter(|v| v.is_finite())
                     .unwrap_or(-1.0);
-                let pb = report_text::tightest(b)
+                let pb = report_text::tightest(provider(b))
                     .map(|bar| bar.used_percent)
                     .filter(|v| v.is_finite())
                     .unwrap_or(-1.0);
@@ -3005,7 +2944,7 @@ pub(crate) fn sort_providers(list: &mut [&ProviderSnapshot], config: &AppConfig)
         }
         SortOrder::SoonestReset => {
             list.sort_by_key(|p| {
-                p.bars
+                provider(p).bars
                     .iter()
                     .filter_map(|b| b.resets_at)
                     .min()
@@ -3013,22 +2952,15 @@ pub(crate) fn sort_providers(list: &mut [&ProviderSnapshot], config: &AppConfig)
             });
         }
         SortOrder::MostTokens => {
-            list.sort_by(|a, b| {
-                let ka = (
-                    a.local_tokens.is_some(),
-                    tokens_for_period(a, config.token_period),
-                );
-                let kb = (
-                    b.local_tokens.is_some(),
-                    tokens_for_period(b, config.token_period),
-                );
-                kb.cmp(&ka)
+            list.sort_by_key(|row| {
+                let p = provider(row);
+                std::cmp::Reverse((p.local_tokens.is_some(), tokens_for_period(p, config.token_period)))
             });
         }
     }
     if !config.pinned_accounts.is_empty() {
         // Stable partition preserves the selected order and its tie breakers.
-        list.sort_by_cached_key(|p| !config.pinned_accounts.contains(&p.key()));
+        list.sort_by_cached_key(|p| !provider(p).in_keys(&config.pinned_accounts));
     }
 }
 
@@ -3082,6 +3014,21 @@ mod tests {
             note: None,
             fetched_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn tab_from_search_prefers_the_first_visible_card() {
+        let first = UiAction::ToggleCollapseCard(AccountKey(1));
+        let zones = [
+            UiAction::OpenSearch,
+            UiAction::ToggleHotOnly,
+            first,
+            UiAction::ToggleFavorite(AccountKey(2)),
+        ].map(|action| HitZone { action, rect: D2D_RECT_F::default() });
+        assert_eq!(search_focus(&zones, false), Some(first));
+        assert_eq!(search_focus(&zones, true), Some(UiAction::OpenSearch));
+        assert_eq!(search_focus(&zones[..2], false), Some(UiAction::OpenSearch));
+        assert_eq!(search_focus(&[], false), None);
     }
 
     #[test]

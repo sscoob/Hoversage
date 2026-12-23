@@ -12,7 +12,7 @@ Stop opening five different agentic AI apps just to check your quota limits. Hov
 - **Incredibly lightweight** — Pure native Rust (`Win32` + `Direct2D` + `DirectWrite`). **No Electron. No WebView2. No Chromium.**
 - **Single standalone executable, about 2 MiB** — Uses Windows system libraries and an embedded multi-size icon. Hiding or minimizing the window releases its Direct2D target.
 - **Zero-config multi-account auto-detection** — Reads existing local credentials from your installed AI tools automatically, including multiple accounts of the same provider configured in T3 Code (such as multiple Google Antigravity, Claude Code, or Codex profiles), each shown as its own card with its T3 Code display name.
-- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, **Native right-click card menus**, **Custom account nicknames & inline rename** (`F2` or right-click), **Streaming incremental refresh** (fast providers appear live while slow probes finish), toggleable **Provider Brand Glyphs** across all 25 providers, **Favorite / Pinned accounts** (`F` or card star) that float to the top, **"Hot Only" focus mode** (`H` or filter pill), **Quota time-pace ticks & burn-rate ETA predictions** on `5h`/`7d`/`30d` bars, **Configurable Alert Levels, optional chime & 1h Alert Snooze**, Total Tokens summary (`Today` / `7d` / `30d` with proportional share bar, top contributors, **interactive 7-day sparklines** on both the summary card and individual provider cards, and a full **30-day Token History sheet** via `T`), **Magnetic edge snapping & `Ctrl+1–4` corner docking**, Sort by Tightest / Soonest reset / Most Tokens, Live filter (`/` or `Ctrl+F`), Translucent float opacity (`[`/`]`, unfades on hover), Customizable global hotkey (`Ctrl+Alt+H`, `Ctrl+Shift+H`, `Alt+Shift+H`, `Ctrl+Alt+U`, or `Off`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, one-click CSV snapshot export (`Ctrl+S` or tray menu), rich CLI (`--summary`, `--tokens`, `--resets`, `--history --days 30`, `--csv`, `--hot`, `--watch`, `--out`, `--provider`, `--json`), and a built-in keyboard shortcut sheet (`?`).
+- **Built for comfort** — Always-on-Top pin, Compact mode, Collapsible provider cards, **Native right-click card menus**, **Custom account nicknames & inline rename** (`F2` or right-click), **Streaming incremental refresh** (fast providers appear live while slow probes finish), toggleable **Provider Brand Glyphs** across all 25 providers, **Favorite / Pinned accounts** (`F` or card star) that float to the top, **"Hot Only" focus mode** (`H` or filter pill), **Quota time-pace ticks & burn-rate ETA predictions** on `5h`/`7d`/`30d` bars, **Configurable Alert Levels, optional chime & 1h Alert Snooze**, Total Tokens summary (`Today` / `7d` / `30d` with proportional share bar, top contributors, **interactive 7-day sparklines** on both the summary card and individual provider cards, and a full **30-day Token History sheet** via `T`), **Magnetic edge snapping & `Ctrl+1–4` corner docking**, Sort by Tightest / Soonest reset / Most Tokens, live account search with a match count and shortcut hints, Translucent float opacity (`[`/`]`, unfades on hover), Customizable global hotkey (`Ctrl+Alt+H`, `Ctrl+Shift+H`, `Alt+Shift+H`, `Ctrl+Alt+U`, or `Off`), 6 high-contrast monochrome + 1 accent palettes, per-provider quick copy, one-click CSV snapshot export (`Ctrl+S` or tray menu), rich CLI (`--summary`, `--tokens`, `--resets`, `--history --days 30`, `--csv`, `--hot`, `--watch`, `--out`, `--provider`, `--json`), and a built-in keyboard shortcut sheet (`?`).
 - **Smooth native animations** — Cards slide in, bars and numbers tween smoothly, live providers pulse, and the tray icon spins while syncing and glows on hover. Animation timers stop the moment nothing is moving.
 - **Limit alerts** — A Windows notification when any limit passes 80%, 95%, or runs out (toggle in Settings or tray menu).
 - **Always current** — Shows your last numbers the instant it starts, refreshes after waking from sleep and right after a limit resets, caches unchanged local JSONL logs in memory, and never fetches hidden providers.
@@ -89,18 +89,26 @@ cargo test
 | `A` | Pin / unpin Always on Top |
 | `M` | Toggle Compact mode |
 | `O` | Cycle sort order (Default / Tightest / Soonest reset / Tokens) |
-| `T` | Switch Dark / Light theme |
+| `F` / `F2` | Favorite or rename the focused account |
+| `H` | Toggle Hot Only for usage at 70% or above, rate limits, expired sign-ins, or errors |
+| `T` | Open 30-day Token History |
+| `Shift+T` | Switch Dark / Light theme |
 | `P` | Switch `% Used` / `% Remaining` |
 | `K` | Switch token window (`Today` / `7d` / `30d`) |
 | `[` / `]` | Decrease / increase window opacity |
-| `/` or `Ctrl+F` | Filter providers by name |
+| `/` or `Ctrl+F` | Search providers, accounts, and nicknames. The header magnifier opens the same field. |
+| `Tab` / `Shift+Tab` in search | Focus the first visible result or return to the magnifier |
+| `Ctrl+Backspace` in search | Clear the text and keep Hot Only |
+| `Enter` in search | Finish typing and keep the filter |
+| `Ctrl+S` | Export a CSV snapshot |
 | `Ctrl+C` | Copy full usage summary |
-| `Ctrl+1` / `2` / `3` | Snap window to Bottom-Right / Top-Right / Center |
+| `Ctrl+1` / `2` / `3` / `4` | Dock bottom right, top right, top left, or bottom left |
+| `Ctrl+0` | Reset the window position and fit its height |
 | `S` | Open or close Settings |
 | `?` | Open or close Keyboard Shortcuts cheat sheet |
 | `Tab`, `Enter` / `Space` | Move between and activate controls |
 | Arrows, `Page Up/Down`, `Home/End` | Scroll |
-| `Esc` | Clear filter -> leave view -> hide to tray |
+| `Esc` | Cancel rename, leave a sheet, clear search and Hot Only, or hide to tray |
 | `Ctrl+Q` | Quit Hoversage completely |
 
 ### Optional CLI Flags

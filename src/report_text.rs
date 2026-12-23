@@ -12,7 +12,7 @@ fn is_visible_account(
     hidden: &HashSet<ProviderId>,
     hidden_accounts: &HashSet<String>,
 ) -> bool {
-    !hidden.contains(&p.id) && !hidden_accounts.contains(&p.key())
+    !hidden.contains(&p.id) && !p.in_keys(hidden_accounts)
 }
 
 fn shown(

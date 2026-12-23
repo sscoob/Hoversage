@@ -216,22 +216,31 @@ impl AnimState {
 
     pub fn hover(&mut self, key: HoverKey, on: bool, reduced_motion: bool) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
-        let v = self.hover.entry(key).or_insert(0.0);
+        // Most controls are idle. Only retain keys while hovered or fading out.
+        let v = if on {
+            self.hover.entry(key).or_insert(0.0)
+        } else if let Some(v) = self.hover.get_mut(&key) {
+            v
+        } else {
+            return 0.0;
+        };
         if !v.is_finite() {
             *v = 0.0;
         }
-        if reduced_motion {
-            *v = target;
-            return target;
-        }
-        let step = (self.dt.max(0.0)) / HOVER_ANIM_SECS;
+        let step = if reduced_motion {
+            1.0
+        } else {
+            self.dt.max(0.0) / HOVER_ANIM_SECS
+        };
         *v = if *v < target {
             (*v + step).min(target)
         } else {
             (*v - step).max(target)
         };
         let v = *v;
-        if v != target {
+        if !on && v == 0.0 {
+            self.hover.remove(&key);
+        } else if v != target {
             self.busy = true;
         }
         v
@@ -333,6 +342,18 @@ mod tests {
         // Retarget starts from the current value, not from zero
         a.begin(t0 + std::time::Duration::from_millis(1100));
         assert_eq!(a.bar(key, "5h Session", 0.2, false), 0.60005);
+    }
+
+    #[test]
+    fn idle_hover_keys_are_not_retained() {
+        let mut anim = AnimState::default();
+        let key = HoverKey::TrendBar(0);
+        assert_eq!(anim.hover(key, false, false), 0.0);
+        assert!(anim.hover.is_empty());
+        assert_eq!(anim.hover(key, true, true), 1.0);
+        assert_eq!(anim.hover(key, false, true), 0.0);
+        assert!(anim.hover.is_empty());
+        assert!(!anim.busy);
     }
 
     #[test]

@@ -10,7 +10,7 @@ macro_rules! providers {
         }
 
         impl ProviderId {
-            pub fn all() -> &'static [Self] { &[$(Self::$id),+] }
+            pub const fn all() -> &'static [Self] { &[$(Self::$id),+] }
             pub fn as_str(self) -> &'static str { match self { $(Self::$id => $key),+ } }
             pub fn display_name(self) -> &'static str { match self { $(Self::$id => $name),+ } }
             pub fn short_name(self) -> &'static str { match self { $(Self::$id => $short),+ } }
@@ -175,7 +175,11 @@ pub struct AccountKey(pub u64);
 
 impl AccountKey {
     pub fn from_key(key: &str) -> Self {
-        let mut h: u64 = 0xcbf29ce484222325;
+        Self(0xcbf29ce484222325).append(key)
+    }
+
+    fn append(self, key: &str) -> Self {
+        let mut h = self.0;
         for b in key.as_bytes() {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x100000001b3);
@@ -228,7 +232,21 @@ impl ProviderSnapshot {
     }
 
     pub fn account_key(&self) -> AccountKey {
-        AccountKey::from_key(&self.key())
+        let base = AccountKey::from_key(self.id.as_str());
+        match self.account_id.as_deref() {
+            Some(id) if !id.is_empty() => base.append(":").append(id),
+            _ => base,
+        }
+    }
+
+    pub fn in_keys(&self, keys: &std::collections::HashSet<String>) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        match self.account_id.as_deref() {
+            Some(id) if !id.is_empty() => keys.contains(&self.key()),
+            _ => keys.contains(self.id.as_str()),
+        }
     }
 
     pub fn display_name(&self) -> &str {
@@ -309,7 +327,7 @@ impl UsageReport {
             .iter()
             .filter(|p| {
                 !hidden.contains(&p.id)
-                    && !hidden_accounts.contains(&p.key())
+                    && !p.in_keys(hidden_accounts)
                     && matches!(
                         p.status,
                         ProviderStatus::Connected | ProviderStatus::RateLimited

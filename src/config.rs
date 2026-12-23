@@ -611,11 +611,11 @@ impl AppConfig {
         next
     }
     pub fn is_snapshot_hidden(&self, p: &crate::types::ProviderSnapshot) -> bool {
-        self.hidden_providers.contains(&p.id) || self.hidden_accounts.contains(&p.key())
+        self.hidden_providers.contains(&p.id) || p.in_keys(&self.hidden_accounts)
     }
 
     pub fn is_snapshot_collapsed(&self, p: &crate::types::ProviderSnapshot) -> bool {
-        self.collapsed_providers.contains(&p.key())
+        p.in_keys(&self.collapsed_providers)
     }
 }
 

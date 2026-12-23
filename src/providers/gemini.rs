@@ -1,20 +1,19 @@
 use super::*;
 use chrono::{Local, NaiveDate};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const MAX_CHAT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Clone)]
 struct CachedChat {
     len: u64,
     modified: SystemTime,
     session_id: String,
     daily_tokens: HashMap<NaiveDate, u64>,
-    active_days: HashSet<NaiveDate>,
 }
 
-static CHAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedChat>>> = OnceLock::new();
+static CHAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedChat>>>> = OnceLock::new();
 
 fn gemini_dir(home: &Path, real_home: bool) -> PathBuf {
     if real_home {
@@ -37,7 +36,6 @@ fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<Cached
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     let fallback_ts = epoch(&v["lastUpdated"]).or_else(|| epoch(&v["startTime"]));
     let mut daily_tokens: HashMap<NaiveDate, u64> = HashMap::new();
-    let mut active_days = HashSet::new();
     for msg in v["messages"].as_array().into_iter().flatten() {
         let Some(ts) = epoch(&msg["timestamp"]).or(fallback_ts) else {
             continue;
@@ -58,7 +56,6 @@ fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<Cached
             let day = logs::local_date(ts);
             let entry = daily_tokens.entry(day).or_default();
             *entry = entry.saturating_add(total);
-            active_days.insert(day);
         }
     }
     Some(CachedChat {
@@ -66,7 +63,6 @@ fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<Cached
         modified,
         session_id,
         daily_tokens,
-        active_days,
     })
 }
 
@@ -124,7 +120,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
                 .get(&path)
                 .filter(|c| c.len == len && c.modified == modified)
             {
-                hits.push(hit.clone());
+                hits.push(Arc::clone(hit));
             } else {
                 to_parse.push((path, len, modified));
             }
@@ -134,7 +130,8 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     let mut newly_parsed = Vec::with_capacity(to_parse.len());
     for (path, len, modified) in to_parse {
         if let Some(chat) = parse_chat_file(&path, len, modified) {
-            hits.push(chat.clone());
+            let chat = Arc::new(chat);
+            hits.push(Arc::clone(&chat));
             newly_parsed.push((path, chat));
         }
     }
@@ -148,13 +145,13 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     }
 
     let mut summary = TokenSummary::default();
-    let mut today_sessions: HashSet<String> = HashSet::new();
-    for chat in hits {
+    let mut today_sessions = HashSet::new();
+    for chat in &hits {
         for (&day, &tokens) in &chat.daily_tokens {
             logs::add_date(&mut summary, today, day, tokens);
         }
-        if chat.active_days.contains(&today) {
-            today_sessions.insert(chat.session_id);
+        if chat.daily_tokens.contains_key(&today) {
+            today_sessions.insert(chat.session_id.as_str());
         }
     }
     summary.today_sessions = today_sessions.len() as u32;
@@ -534,6 +531,12 @@ const OAUTH_CLIENT_SECRET = "s-2";"#;
         let summary = scan_gemini_chats(&root, today);
         assert_eq!(summary.today_tokens, 185);
         assert_eq!(summary.today_sessions, 1);
+        let cached = scan_gemini_chats(&root, today);
+        assert_eq!((cached.today_tokens, cached.today_sessions), (185, 1));
+        let tomorrow = scan_gemini_chats(&root, today.succ_opt().unwrap());
+        assert_eq!((tomorrow.today_tokens, tomorrow.today_sessions), (0, 0));
+        std::fs::write(chats.join("b.json"), "{}").unwrap();
+        assert_eq!(scan_gemini_chats(&root, today).today_tokens, 170);
         let _ = std::fs::remove_dir_all(&root);
     }
 

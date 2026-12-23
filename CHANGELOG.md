@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-23
+
+### Added
+
+- **Dashboard search and keyboard navigation** — Click the magnifier or press `/` or `Ctrl+F` to find an account. Search shows the match count. Press `Tab` to focus the first visible card or `Shift+Tab` to return to the magnifier.
+- **Contextual hints** — Hover or focus controls to see their actions and shortcuts in the footer. The 7-day trend now links visibly to 30-day Token History.
+
+### Changed
+
+- **Dashboard and sheets** — Increased text contrast, made quota labels explicit, and added clearer empty states, Settings headings, and History chart guides with a highlighted day on hover.
+- **Rendering** — Reused the dashboard order across animation frames, skipped offscreen Settings rows and card text, and limited ambient repaints to 25 fps. Settings now groups accounts in one buffer.
+- **Gemini CLI** — Reused parsed chat data across refreshes without copying each session’s token history.
+
+### Fixed
+
+- Search opens at the top even on long dashboards. `Esc` also clears Hot Only when the search text is empty.
+- Switching token periods refits the dashboard when the summary changes height. Collapsed cached quotas retain their status.
+
+### Tests
+
+- Expanded coverage for search focus, cached dashboard paints, Settings clipping, idle animations, and Gemini chat cache updates. The suite now includes 205 unit tests and 2 CLI integration tests.
+
 ## [0.22.1] - 2026-12-21
 
 ### Fixed

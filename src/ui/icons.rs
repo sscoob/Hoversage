@@ -473,8 +473,8 @@ pub unsafe fn draw_search_icon(
                 x: cx - 1.2,
                 y: cy - 1.2,
             },
-            radiusX: 3.6,
-            radiusY: 3.6,
+            radiusX: 4.2,
+            radiusY: 4.2,
         },
         brush,
         1.3,
@@ -482,12 +482,12 @@ pub unsafe fn draw_search_icon(
     );
     rt.DrawLine(
         D2D_POINT_2F {
-            x: cx + 1.5,
-            y: cy + 1.5,
+            x: cx + 1.8,
+            y: cy + 1.8,
         },
         D2D_POINT_2F {
-            x: cx + 4.4,
-            y: cy + 4.4,
+            x: cx + 5.4,
+            y: cy + 5.4,
         },
         brush,
         1.4,

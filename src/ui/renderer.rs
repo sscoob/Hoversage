@@ -14,6 +14,7 @@ use crate::ui::icons::{
 };
 use crate::ui::theme::Palette;
 use chrono::Utc;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -62,10 +63,6 @@ const CONTRIBUTOR_H: f32 = 42.0;
 const TOTAL_TOKENS_CARD_H: f32 = 54.0;
 const TOTAL_TOKENS_INSIGHT_CARD_H: f32 = 82.0;
 const SHARE_BAR_GAP_DIP: f32 = 1.5;
-const SETTINGS_ROW_H: f32 = 34.0;
-const WINDOW_PREFS_COUNT: usize = 7;
-const DISPLAY_PREFS_COUNT: usize = 10;
-const ALERT_PREFS_COUNT: usize = 3;
 const FLASH_DURATION_SECS: f32 = 2.2;
 
 fn sanitize_dpi(dpi: f32) -> f32 {
@@ -137,6 +134,7 @@ pub enum UiAction {
     FocusRename,
     SaveRename,
     CancelRename,
+    OpenSearch,
     FocusFilter,
     ClearFilter,
 }
@@ -275,6 +273,7 @@ pub struct D2dRenderer {
     brushes: Option<BrushSet>,
     surface: Option<OffscreenSurface>,
     anim: RefCell<AnimState>,
+    dashboard_order: Option<Vec<usize>>,
     width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
     utf16_buf: RefCell<Vec<u16>>,
     // Text formats
@@ -359,72 +358,10 @@ impl Drop for OffscreenSurface {
     }
 }
 
-struct ProviderSettingRow {
-    label: String,
-    shown: bool,
-    live: bool,
-    action: UiAction,
-}
-
-/// Build Settings -> PROVIDERS rows: one row per account when a provider has multiple accounts
-/// (e.g. Antigravity Personal, Antigravity Work), else one row for the provider itself.
-fn provider_setting_rows(report: &UsageReport, config: &AppConfig) -> Vec<ProviderSettingRow> {
-    let mut rows = Vec::with_capacity(ProviderId::all().len() + 4);
-    for &pid in ProviderId::all() {
-        let matches: Vec<&ProviderSnapshot> =
-            report.providers.iter().filter(|p| p.id == pid).collect();
-        if matches.len() > 1
-            || matches
-                .first()
-                .is_some_and(|s| config.hidden_accounts.contains(&s.key()))
-        {
-            let provider_hidden = config.hidden_providers.contains(&pid);
-            for snap in matches {
-                let key = snap.key();
-                let shown = !provider_hidden && !config.hidden_accounts.contains(&key);
-                let live = matches!(
-                    snap.status,
-                    ProviderStatus::Connected | ProviderStatus::RateLimited
-                );
-                rows.push(ProviderSettingRow {
-                    label: snap.display_name().to_owned(),
-                    shown,
-                    live,
-                    action: UiAction::ToggleAccountVisibility(snap.account_key()),
-                });
-            }
-        } else {
-            let shown = !config.hidden_providers.contains(&pid);
-            let live = matches.first().is_some_and(|p| {
-                matches!(
-                    p.status,
-                    ProviderStatus::Connected | ProviderStatus::RateLimited
-                )
-            });
-            rows.push(ProviderSettingRow {
-                label: matches
-                    .first()
-                    .and_then(|p| p.nickname.clone())
-                    .or_else(|| config.account_nicknames.get(pid.as_str()).cloned())
-                    .unwrap_or_else(|| pid.display_name().to_string()),
-                shown,
-                live,
-                action: UiAction::ToggleProviderVisibility(pid),
-            });
-        }
-    }
-    rows
-}
-
-fn settings_body_height_dip(report: &UsageReport) -> f32 {
-    let providers_count: usize = ProviderId::all().iter()
-        .map(|id| report.providers.iter().filter(|s| s.id == *id).count().max(1))
-        .sum();
-    12.0 + (22.0 + WINDOW_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
-        + (22.0 + DISPLAY_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
-        + (22.0 + ALERT_PREFS_COUNT as f32 * SETTINGS_ROW_H + 14.0)
-        + (22.0 + providers_count as f32 * SETTINGS_ROW_H + 16.0)
-}
+mod settings;
+use settings::{settings_body_height_dip, ProviderCounts};
+#[cfg(test)]
+use settings::provider_setting_rows;
 
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("Ctrl + Alt + H", "Show or hide Hoversage globally"),
@@ -439,8 +376,11 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("P", "Switch % Used / % Remaining"),
     ("K", "Switch token window (Today / 7d / 30d)"),
     ("[  /  ]", "Adjust window opacity"),
-    ("H", "Show hot providers only"),
-    ("/  or  Ctrl + F", "Filter providers"),
+    ("H", "Show 70%+ usage or account issues"),
+    ("Tab / Shift + Tab", "Move between controls"),
+    ("Enter / Space", "Use the focused control"),
+    ("/  or  Ctrl + F", "Find a provider or account"),
+    ("Ctrl + Backspace", "Clear search text while typing"),
     ("Ctrl + S", "Export CSV snapshot"),
     ("Ctrl + C", "Copy full usage summary"),
     ("Ctrl + 1 / 2", "Dock bottom-right / top-right"),
@@ -515,7 +455,7 @@ impl D2dRenderer {
                 &dwrite_factory,
                 ui_font,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                13.5,
+                14.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
@@ -531,7 +471,7 @@ impl D2dRenderer {
                 &dwrite_factory,
                 mono_font,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                11.8,
+                12.0,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
@@ -555,7 +495,7 @@ impl D2dRenderer {
                 &dwrite_factory,
                 ui_font,
                 DWRITE_FONT_WEIGHT_REGULAR,
-                11.0,
+                11.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
@@ -599,6 +539,7 @@ impl D2dRenderer {
                 brushes: None,
                 surface: None,
                 anim: RefCell::new(AnimState::default()),
+                dashboard_order: None,
                 width_cache: RefCell::new(HashMap::with_capacity(12)),
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_brand,
@@ -738,26 +679,54 @@ impl D2dRenderer {
         Ok(())
     }
 
+    /// The tray opts into reuse across paints and invalidates on report, action
+    /// and filter changes. Standalone renders always read their supplied state.
+    pub(crate) fn prepare_dashboard(&mut self, state: &UiState<'_>) {
+        if state.view == ViewMode::Dashboard && self.dashboard_order.is_none() {
+            let mut order: Vec<_> = Self::filtered(
+                state.report,
+                state.config,
+                state.filter_query,
+                state.hot_only,
+            )
+            .map(|(i, _)| i)
+            .collect();
+            crate::tray::sort_by_provider(&mut order, state.config, |&i| &state.report.providers[i]);
+            self.dashboard_order = Some(order);
+        }
+    }
+
+    pub(crate) fn invalidate_dashboard(&mut self) {
+        self.dashboard_order = None;
+    }
+
+    fn filtered<'a, 'cfg>(
+        report: &'a UsageReport,
+        config: &'cfg AppConfig,
+        filter_query: &str,
+        hot_only: bool,
+    ) -> impl Iterator<Item = (usize, &'a ProviderSnapshot)> + 'cfg
+    where
+        'a: 'cfg,
+    {
+        let q = filter_query.trim().to_lowercase();
+        report.providers.iter().enumerate().filter(move |(_, p)| {
+            !config.is_snapshot_hidden(p)
+                && (!hot_only || report_text::is_attention_needed(p))
+                && (config.show_disconnected || p.status != ProviderStatus::NotDetected)
+                && (q.is_empty() || report_text::matches_provider(p, &q))
+        })
+    }
+
     pub fn visible_providers<'a>(
         report: &'a UsageReport,
         config: &AppConfig,
         filter_query: &str,
         hot_only: bool,
     ) -> Vec<&'a ProviderSnapshot> {
-        let trimmed = filter_query.trim();
-        let q = (!trimmed.is_empty()).then(|| trimmed.to_lowercase());
-        let mut list: Vec<&'a ProviderSnapshot> = report
-            .providers
-            .iter()
-            .filter(|p| !config.is_snapshot_hidden(p))
-            .filter(|p| !hot_only || crate::report_text::is_attention_needed(p))
-            .filter(|p| config.show_disconnected || p.status != ProviderStatus::NotDetected)
-            .filter(|p| {
-                q.as_deref()
-                    .is_none_or(|q| crate::report_text::matches_provider(p, q))
-            })
+        let mut list: Vec<_> = Self::filtered(report, config, filter_query, hot_only)
+            .map(|(_, p)| p)
             .collect();
-
         crate::tray::sort_providers(&mut list, config);
         list
     }
@@ -828,10 +797,13 @@ impl D2dRenderer {
         }
         let body_h = match view {
             ViewMode::History => history_body_height(report, config),
-            ViewMode::Settings => settings_body_height_dip(report),
+            ViewMode::Settings => settings_body_height_dip(&ProviderCounts::new(report)),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => {
-                let visible = Self::visible_providers(report, config, filter_query, hot_only);
+                // The total height is independent of account order.
+                let visible: Vec<_> = Self::filtered(report, config, filter_query, hot_only)
+                    .map(|(_, p)| p)
+                    .collect();
                 Self::dashboard_height_dip(
                     &report.daily_tokens,
                     &visible,
@@ -965,21 +937,28 @@ impl D2dRenderer {
         let w = (phys_w.max(1) as f32) * 96.0 / dpi;
         let h = (phys_h.max(1) as f32) * 96.0 / dpi;
 
-        let visible = if state.view == ViewMode::Dashboard {
+        let visible = if state.view != ViewMode::Dashboard {
+            Vec::new()
+        } else if let Some(order) = &self.dashboard_order {
+            order.iter().map(|&i| &state.report.providers[i]).collect()
+        } else {
             Self::visible_providers(
                 state.report,
                 state.config,
                 state.filter_query,
                 state.hot_only,
             )
-        } else {
-            Vec::new()
         };
         let input_active = state.filter_active || state.rename.is_some();
         let show_filter = state.hot_only || input_active || !state.filter_query.is_empty();
+        let counts = if state.view == ViewMode::Settings {
+            ProviderCounts::new(state.report)
+        } else {
+            ProviderCounts::default()
+        };
         let expected_height = match state.view {
             ViewMode::History => history_body_height(state.report, state.config),
-            ViewMode::Settings => settings_body_height_dip(state.report),
+            ViewMode::Settings => settings_body_height_dip(&counts),
             ViewMode::Shortcuts => shortcuts_body_height_dip(),
             ViewMode::Dashboard => Self::dashboard_height_dip(
                 &state.report.daily_tokens,
@@ -994,11 +973,16 @@ impl D2dRenderer {
         } else {
             0.0
         };
-        let clamped_scroll = scroll_target.clamp(0.0, (expected_height - viewport_height).max(0.0));
+        let max_scroll = (expected_height - viewport_height).max(0.0);
+        let clamped_scroll = scroll_target.clamp(0.0, max_scroll);
         let visual_scroll = self
             .anim
             .borrow_mut()
-            .scroll(clamped_scroll, state.reduced_motion);
+            .scroll(clamped_scroll, state.reduced_motion)
+            .min(max_scroll);
+        if visual_scroll == max_scroll {
+            self.anim.borrow_mut().snap_scroll(visual_scroll);
+        }
         let scroll_moving = (visual_scroll - clamped_scroll).abs() > 0.25;
         let state = &UiState {
             scroll_y: visual_scroll,
@@ -1016,8 +1000,8 @@ impl D2dRenderer {
             ..*state
         };
 
-        let mut hit_zones: Vec<HitZone> = Vec::with_capacity(32);
-        let mut card_bounds = Vec::new();
+        let mut hit_zones: Vec<HitZone> = Vec::with_capacity(48);
+        let mut card_bounds = Vec::with_capacity(visible.len().min(12));
         let content_height: f32;
         let reveal_busy: bool;
 
@@ -1084,7 +1068,8 @@ impl D2dRenderer {
                             &mut card_bounds,
                         ),
                         ViewMode::Settings => {
-                            self.draw_settings(rt, brushes, &pal, w, state, body_hover, &mut hit_zones)
+                            self.draw_settings(rt, brushes, &pal, w, body_clip.bottom,
+                                &counts, state, body_hover, &mut hit_zones)
                         }
                         ViewMode::Shortcuts => self.draw_shortcuts(rt, brushes, &pal, w, state),
                     };
@@ -1352,12 +1337,12 @@ impl D2dRenderer {
         let connected = state
             .report
             .live_count(&state.config.hidden_providers, &state.config.hidden_accounts);
-        let pill_text = if state.is_refreshing {
-            "Syncing".to_string()
+        let pill_text: Cow<str> = if state.is_refreshing {
+            "Syncing".into()
         } else if connected > 0 {
-            format!("{connected} live")
+            format!("{connected} live").into()
         } else {
-            "0 live".to_string()
+            "No live data".into()
         };
         let dot_pad = if state.is_refreshing { 9.0 } else { 0.0 };
         let pill_w = (self.measure_text_width(&pill_text, &self.fmt_pill) + 16.0 + dot_pad)
@@ -1463,25 +1448,49 @@ impl D2dRenderer {
                 },
                 &b.text_pri,
             );
-        } else {
+        } else if state.view == ViewMode::Dashboard {
             self.draw_brand(rt, b, pal, state);
+        } else {
+            let title = if state.view == ViewMode::Settings {
+                "Settings"
+            } else {
+                "Keyboard shortcuts"
+            };
+            self.draw_text(
+                rt,
+                title,
+                &self.fmt_brand,
+                D2D_RECT_F {
+                    left: PAD_X,
+                    top: 0.0,
+                    right: w - 174.0,
+                    bottom: HEADER_H,
+                },
+                &b.text_pri,
+            );
         }
 
         // Desktop app header controls: Pin (Always on Top), Refresh, Settings, Minimize, Close to Tray
-        let btn_size = 26.0;
-        let btn_gap = 4.0;
+        let btn_size = 28.0;
+        let btn_gap = 3.0;
         let buttons = [
+            UiAction::OpenSearch,
             UiAction::ToggleAlwaysOnTop,
             UiAction::Refresh,
             UiAction::ToggleSettings,
             UiAction::MinimizeWindow,
             UiAction::ClosePopup,
         ];
+        let buttons = if state.view == ViewMode::Dashboard && state.rename.is_none() {
+            &buttons[..]
+        } else {
+            &buttons[1..]
+        };
         let total_w = (buttons.len() as f32) * btn_size + ((buttons.len() - 1) as f32) * btn_gap;
         let mut bx = w - PAD_X - total_w;
         let by = cy - btn_size * 0.5;
 
-        for action in buttons {
+        for &action in buttons {
             let hit_r = D2D_RECT_F {
                 left: bx,
                 top: by,
@@ -1497,7 +1506,9 @@ impl D2dRenderer {
                 right: hit_r.right - inset,
                 bottom: hit_r.bottom - inset + nudge_y,
             };
-            let active = (action == UiAction::ToggleSettings && state.view == ViewMode::Settings)
+            let active = (action == UiAction::OpenSearch
+                && (state.filter_active || state.hot_only || !state.filter_query.is_empty()))
+                || (action == UiAction::ToggleSettings && state.view == ViewMode::Settings)
                 || (action == UiAction::ToggleAlwaysOnTop && state.config.always_on_top);
             let rr = D2D1_ROUNDED_RECT {
                 rect: r,
@@ -1539,6 +1550,7 @@ impl D2dRenderer {
                     };
                     self.icons.draw_refresh(rt, icx, icy, angle, icon_brush);
                 }
+                UiAction::OpenSearch => draw_search_icon(rt, icx, icy, icon_brush),
                 UiAction::ToggleSettings => draw_sliders_icon(rt, icx, icy, icon_brush),
                 UiAction::MinimizeWindow => draw_minimize_icon(rt, icx, icy, icon_brush),
                 UiAction::ClosePopup => draw_close_icon(rt, icx, icy, icon_brush),
@@ -1600,6 +1612,16 @@ impl D2dRenderer {
                 right: fr.right - 74.0,
                 bottom: fr.bottom,
             };
+            if !renaming {
+                let count = format!("{} found", visible.len());
+                let width = self.measure_text_width(&count, &self.fmt_small).ceil() + 4.0;
+                let counter = D2D_RECT_F {
+                    left: field.right - width - 3.0,
+                    ..field
+                };
+                field.right = counter.left - 8.0;
+                self.draw_text(rt, &count, &self.fmt_small, counter, &b.text_sec);
+            }
             let (display, brush) = if let Some((draft, selected)) = state.rename {
                 self.draw_text(
                     rt,
@@ -1636,14 +1658,7 @@ impl D2dRenderer {
                     }
                 }
             } else if state.filter_query.is_empty() {
-                (
-                    if state.filter_active {
-                        format!("Filter providers...{caret}")
-                    } else {
-                        "Filter providers...".to_string()
-                    },
-                    &b.text_muted,
-                )
+                (format!("{caret}Find provider or account"), &b.text_muted)
             } else {
                 let limit = field.right - field.left - 6.0;
                 let tail = self.fit_text_tail(state.filter_query, &self.fmt_label, limit);
@@ -1796,23 +1811,16 @@ impl D2dRenderer {
         }
 
         if visible.is_empty() {
-            let (title, msg) = if state.hot_only && state.filter_query.is_empty() {
-                let hint = if state.filter_active {
-                    "Press Esc to show all providers"
+            let (title, msg) = if !state.filter_query.trim().is_empty() {
+                if state.hot_only {
+                    ("No matches in Hot", "Turn off Hot to search all visible accounts.")
                 } else {
-                    "Press H to show all providers"
-                };
-                ("All limits are cool", hint)
-            } else if !state.filter_query.is_empty() {
-                (
-                    "No matching tools",
-                    "Press Esc to clear the filter or check Settings.",
-                )
+                    ("No matching accounts", "Try a shorter name or press Esc to clear search.")
+                }
+            } else if state.hot_only {
+                ("Nothing needs attention", "Hot shows 70% usage or higher and account issues.\nPress Esc to show all accounts.")
             } else {
-                (
-                    "Nothing connected",
-                    "No AI tools detected yet.\nSign into one (Claude Code, Codex, Copilot, Kiro...) or turn on Show Offline in Settings.",
-                )
+                ("No accounts to show", "Sign in to an AI tool, then refresh.\nOpen Settings to check which providers are visible.")
             };
             self.draw_text(
                 rt,
@@ -1852,7 +1860,11 @@ impl D2dRenderer {
         if state.config.show_total_tokens {
             let active_period = state.config.token_period;
             let bars = sparkline(&state.report.daily_tokens);
-            if let Some(breakdown) = total_tokens_breakdown(visible, active_period, bars.is_some())
+            if y + TOTAL_TOKENS_INSIGHT_CARD_H + TREND_ROW_H <= HEADER_H {
+                if let Some(height) = total_tokens_card_height(visible, active_period, bars.is_some()) {
+                    y += height + gap;
+                }
+            } else if let Some(breakdown) = total_tokens_breakdown(visible, active_period, bars.is_some())
             {
                 let card_h = if breakdown.active_total > 0 {
                     TOTAL_TOKENS_INSIGHT_CARD_H
@@ -2008,8 +2020,8 @@ impl D2dRenderer {
                     },
                     &b.text_muted,
                 );
-                let total_label = format!("{} tok", format_tokens(shown_total));
-                let total_w = self.measure_text_width(&total_label, &self.fmt_card_title);
+                let total_label = format_tokens(shown_total);
+                let total_w = self.measure_text_width(&total_label, &self.fmt_brand);
                 let val_brush = if rolling {
                     b.set_scratch(mix(pal.text_primary, pal.accent_text, 0.55))
                 } else {
@@ -2018,7 +2030,7 @@ impl D2dRenderer {
                 self.draw_text(
                     rt,
                     &total_label,
-                    &self.fmt_card_title,
+                    &self.fmt_brand,
                     D2D_RECT_F {
                         left: card_rect.left + 13.0,
                         top: card_rect.top + 24.0,
@@ -2032,7 +2044,7 @@ impl D2dRenderer {
                     let sub = format!(
                         "· {} {}",
                         breakdown.count,
-                        if breakdown.count == 1 { "tool" } else { "tools" }
+                        if breakdown.count == 1 { "account" } else { "accounts" }
                     );
                     self.draw_text(
                         rt,
@@ -2138,11 +2150,23 @@ impl D2dRenderer {
                         &self.fmt_small,
                         D2D_RECT_F {
                             left: start + 69.0,
-                            right: card_rect.right - 13.0,
+                            right: card_rect.right - 122.0,
                             top: bottom - 16.0,
                             bottom,
                         },
                         &b.text_muted,
+                    );
+                    self.draw_text(
+                        rt,
+                        "30-day history  ›",
+                        &self.fmt_pill,
+                        D2D_RECT_F {
+                            left: card_rect.right - 106.0,
+                            right: card_rect.right - 5.0,
+                            top: bottom - 16.0,
+                            bottom,
+                        },
+                        &b.accent_text,
                     );
                 }
                 y += card_h + gap;
@@ -2161,7 +2185,7 @@ impl D2dRenderer {
                 20.0,
                 state.reduced_motion,
             );
-            let expanded_h = expanded_card_height(provider, compact, state.config.token_period);
+            let expanded_h = expanded_card_height(provider, compact);
             let ch = expanded_h + (38.0 - expanded_h) * collapse_t;
             let shown = reveal(state.intro_t, idx, state.reduced_motion);
             if shown < 1.0 {
@@ -2338,7 +2362,7 @@ impl D2dRenderer {
                 top: hdr_top,
                 bottom: hdr_bot,
             };
-            let pinned = state.config.pinned_accounts.contains(&provider.key());
+            let pinned = provider.in_keys(&state.config.pinned_accounts);
             let focused = state.focused_action.and_then(UiAction::card_account) == Some(akey);
             if is_hovered(body_hover, star_rect) {
                 rt.FillRoundedRectangle(
@@ -2527,11 +2551,18 @@ impl D2dRenderer {
                 let mut row_y = hdr_bot + if compact { 5.0 } else { 9.0 };
 
                 for (bar_idx, bar) in provider.bars.iter().enumerate() {
-                    let label_text = match &bar.detail {
+                    if row_y >= h - FOOTER_H {
+                        break;
+                    }
+                    if row_y + row_step <= HEADER_H {
+                        row_y += row_step;
+                        continue;
+                    }
+                    let label_text: Cow<str> = match &bar.detail {
                         Some(detail) if bar.resets_at.is_some() => {
-                            format!("{} · {}", bar.label, detail)
+                            format!("{} · {}", bar.label, detail).into()
                         }
-                        _ => bar.label.clone(),
+                        _ => bar.label.as_str().into(),
                     };
 
                     let raw_target_pct = match state.config.percent_display {
@@ -2550,8 +2581,10 @@ impl D2dRenderer {
                         state.reduced_motion,
                     );
                     let pct_val = fill_frac as f64 * 100.0;
-                    let pct_str = if state.config.percent_display == PercentDisplay::Used {
-                        format!("{}%", format_percent(settle(pct_val, target_pct)))
+                    let pct_str = if !bar.used_percent.is_finite() {
+                        "—".to_owned()
+                    } else if state.config.percent_display == PercentDisplay::Used {
+                        format!("{}% used", format_percent(settle(pct_val, target_pct)))
                     } else {
                         format!("{}% left", format_percent(settle(pct_val, target_pct)))
                     };
@@ -2625,23 +2658,6 @@ impl D2dRenderer {
                             .ceil();
                         let val_left = (pct_right - pct_w).max(inner_l + 88.0).min(pct_right);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
-                        let label_brush = if row_hv > 0.01 {
-                            b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
-                        } else {
-                            &b.text_sec
-                        };
-                        self.draw_text(
-                            rt,
-                            &label_text,
-                            &self.fmt_label,
-                            D2D_RECT_F {
-                                left: inner_l,
-                                top: row_y,
-                                right: label_r,
-                                bottom: row_y + 15.0,
-                            },
-                            label_brush,
-                        );
                         self.draw_text(
                             rt,
                             &pct_str,
@@ -2693,23 +2709,6 @@ impl D2dRenderer {
                         let meta_w = self.measure_text_width(&meta_str, fmt).ceil();
                         let val_left = (inner_r - meta_w - 4.0).max(inner_l + 56.0);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
-                        let label_brush = if row_hv > 0.01 {
-                            b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
-                        } else {
-                            &b.text_sec
-                        };
-                        self.draw_text(
-                            rt,
-                            &label_text,
-                            &self.fmt_label,
-                            D2D_RECT_F {
-                                left: inner_l,
-                                top: row_y,
-                                right: label_r,
-                                bottom: row_y + 15.0,
-                            },
-                            label_brush,
-                        );
                         self.draw_text(
                             rt,
                             &meta_str,
@@ -2724,7 +2723,23 @@ impl D2dRenderer {
                         );
                         label_r
                     };
-                    let _ = label_right;
+                    let label_brush = if row_hv > 0.01 {
+                        b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
+                    } else {
+                        &b.text_sec
+                    };
+                    self.draw_text(
+                        rt,
+                        &label_text,
+                        &self.fmt_label,
+                        D2D_RECT_F {
+                            left: inner_l,
+                            top: row_y,
+                            right: label_right,
+                            bottom: row_y + 15.0,
+                        },
+                        label_brush,
+                    );
 
                     let bar_h = base_bar_h + row_hv * 1.1;
                     let bar_top = row_y + bar_offset - row_hv * 0.55;
@@ -2934,18 +2949,20 @@ impl D2dRenderer {
                     row_y += row_step;
                 }
 
-                for (
-                    line,
-                    FooterLine {
-                        text: mut foot_text,
-                        trend,
-                    },
-                ) in card_footer_lines(provider, compact, state.config.token_period)
+                for (line, footer) in card_footer_lines(provider, compact)
                     .into_iter()
                     .flatten()
                     .enumerate()
                 {
                     let ftop = row_y + 1.0 + line as f32 * 16.0;
+                    if ftop + 16.0 <= HEADER_H || ftop >= h - FOOTER_H {
+                        continue;
+                    }
+                    let mut foot_text = footer.text(state.config.token_period);
+                    let trend = match footer {
+                        FooterLine::Tokens(_) => sparkline(&provider.daily_tokens),
+                        FooterLine::Note(_) => None,
+                    };
                     let mut foot_r = D2D_RECT_F {
                         left: inner_l,
                         top: ftop,
@@ -2976,7 +2993,7 @@ impl D2dRenderer {
                                 );
                             }
                             if let Some(i) = hovered {
-                                foot_text = trend_label(&week(&provider.daily_tokens)[i], i == 6);
+                                foot_text = trend_label(&week(&provider.daily_tokens)[i], i == 6).into();
                             }
                         }
                     }
@@ -3026,482 +3043,6 @@ impl D2dRenderer {
         ((y - start_y) + 12.0, reveal_busy)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_settings(
-        &self,
-        rt: &ID2D1RenderTarget,
-        b: &BrushSet,
-        pal: &Palette,
-        w: f32,
-        state: &UiState<'_>,
-        body_hover: Option<(f32, f32)>,
-        hit_zones: &mut Vec<HitZone>,
-    ) -> (f32, bool) {
-        let start_y = HEADER_H - state.scroll_y;
-        let mut y = start_y + 12.0;
-
-        let window_prefs: [(&str, PrefControl, UiAction); WINDOW_PREFS_COUNT] = [
-            (
-                "Always on Top",
-                PrefControl::Toggle(state.config.always_on_top),
-                UiAction::SettingsAlwaysOnTop,
-            ),
-            (
-                "Auto-hide on Click Away",
-                PrefControl::Toggle(state.config.auto_hide_on_blur),
-                UiAction::ToggleAutoHide,
-            ),
-            (
-                "Compact Mode",
-                PrefControl::Toggle(state.config.compact_mode),
-                UiAction::ToggleCompactMode,
-            ),
-            (
-                "Window Opacity",
-                PrefControl::Pill {
-                    text: state.config.opacity_label(),
-                    accent: state.config.window_opacity < 100,
-                    swatch: false,
-                },
-                UiAction::CycleOpacity,
-            ),
-            (
-                "Global Hotkey",
-                PrefControl::Pill {
-                    text: state.config.effective_hotkey_preset().label().to_string(),
-                    accent: state.config.effective_hotkey_preset()
-                        != crate::config::HotkeyPreset::Off,
-                    swatch: false,
-                },
-                UiAction::ToggleGlobalHotkey,
-            ),
-            (
-                "Start with Windows",
-                PrefControl::Toggle(state.autostart_enabled),
-                UiAction::ToggleAutostart,
-            ),
-            (
-                "Windows Search Shortcut",
-                PrefControl::Toggle(state.shortcut_enabled),
-                UiAction::ToggleShortcut,
-            ),
-        ];
-
-        let display_prefs: [(&str, PrefControl, UiAction); DISPLAY_PREFS_COUNT] = [
-            (
-                "Appearance",
-                PrefControl::Pill {
-                    text: state.config.theme_label().to_string(),
-                    accent: false,
-                    swatch: false,
-                },
-                UiAction::CycleTheme,
-            ),
-            (
-                "Accent Color",
-                PrefControl::Pill {
-                    text: state.config.accent.label().to_string(),
-                    accent: true,
-                    swatch: true,
-                },
-                UiAction::CycleAccent,
-            ),
-            (
-                "Bar Display",
-                PrefControl::Pill {
-                    text: match state.config.percent_display {
-                        PercentDisplay::Used => "% Used".to_string(),
-                        PercentDisplay::Remaining => "% Remaining".to_string(),
-                    },
-                    accent: false,
-                    swatch: false,
-                },
-                UiAction::TogglePercentDisplay,
-            ),
-            (
-                "Provider Icons",
-                PrefControl::Toggle(state.config.show_provider_icons),
-                UiAction::ToggleProviderIcons,
-            ),
-            (
-                "Total Tokens Summary",
-                PrefControl::Toggle(state.config.show_total_tokens),
-                UiAction::ToggleShowTotalTokens,
-            ),
-            (
-                "Token Window",
-                PrefControl::Pill {
-                    text: state.config.token_period.label().to_string(),
-                    accent: state.config.token_period != TokenPeriod::Today,
-                    swatch: false,
-                },
-                UiAction::CycleTokenPeriod,
-            ),
-            (
-                "Card Order",
-                PrefControl::Pill {
-                    text: state.config.sort_order.label().to_string(),
-                    accent: state.config.sort_order != SortOrder::Default,
-                    swatch: false,
-                },
-                UiAction::CycleSortOrder,
-            ),
-            (
-                "Auto-Refresh",
-                PrefControl::Pill {
-                    text: format!("Every {}", state.config.refresh_label()),
-                    accent: false,
-                    swatch: false,
-                },
-                UiAction::CycleRefreshInterval,
-            ),
-            (
-                "Show Offline Providers",
-                PrefControl::Toggle(state.config.show_disconnected),
-                UiAction::ToggleShowDisconnected,
-            ),
-            (
-                "Ambient Motion",
-                PrefControl::Toggle(state.config.ambient_motion),
-                UiAction::ToggleAmbientMotion,
-            ),
-        ];
-
-        let alert_prefs: [(&str, PrefControl, UiAction); ALERT_PREFS_COUNT] = [
-            (
-                "Limit Alerts",
-                PrefControl::Toggle(state.config.limit_alerts),
-                UiAction::ToggleLimitAlerts,
-            ),
-            (
-                "Alert Sound",
-                PrefControl::Toggle(state.config.alert_sound),
-                UiAction::ToggleAlertSound,
-            ),
-            (
-                "Alert Levels",
-                PrefControl::Pill {
-                    text: state.config.alert_preset.label().to_string(),
-                    accent: state.config.alert_preset != crate::config::AlertPreset::Standard,
-                    swatch: false,
-                },
-                UiAction::CycleAlertPreset,
-            ),
-        ];
-
-        let mut busy = false;
-        y = self.draw_pref_section(
-            rt,
-            b,
-            pal,
-            w,
-            y,
-            0,
-            "WINDOW & APP",
-            &window_prefs,
-            state,
-            body_hover,
-            hit_zones,
-            &mut busy,
-        ) + 14.0;
-
-        y = self.draw_pref_section(
-            rt,
-            b,
-            pal,
-            w,
-            y,
-            1,
-            "DISPLAY & SYNC",
-            &display_prefs,
-            state,
-            body_hover,
-            hit_zones,
-            &mut busy,
-        ) + 14.0;
-
-        y = self.draw_pref_section(
-            rt,
-            b,
-            pal,
-            w,
-            y,
-            2,
-            "ALERTS",
-            &alert_prefs,
-            state,
-            body_hover,
-            hit_zones,
-            &mut busy,
-        ) + 14.0;
-
-        let provider_rows = provider_setting_rows(state.report, state.config);
-        let provider_prefs: Vec<(&str, PrefControl, UiAction)> = provider_rows
-            .iter()
-            .map(|r| {
-                (
-                    r.label.as_str(),
-                    PrefControl::ProviderToggle {
-                        shown: r.shown,
-                        live: r.live,
-                    },
-                    r.action,
-                )
-            })
-            .collect();
-        y = self.draw_pref_section(
-            rt,
-            b,
-            pal,
-            w,
-            y,
-            3,
-            "PROVIDERS",
-            &provider_prefs,
-            state,
-            body_hover,
-            hit_zones,
-            &mut busy,
-        ) + 16.0;
-        (y - start_y, busy)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_pref_section(
-        &self,
-        rt: &ID2D1RenderTarget,
-        b: &BrushSet,
-        pal: &Palette,
-        w: f32,
-        y: f32,
-        section_idx: usize,
-        title: &str,
-        prefs: &[(&str, PrefControl, UiAction)],
-        state: &UiState<'_>,
-        body_hover: Option<(f32, f32)>,
-        hit_zones: &mut Vec<HitZone>,
-        busy: &mut bool,
-    ) -> f32 {
-        let shown = reveal(state.intro_t, section_idx, state.reduced_motion);
-        if shown < 1.0 {
-            *busy = true;
-        }
-        let off = (1.0 - shown) * 12.0;
-        let sec_y = y + off;
-
-        self.draw_text(
-            rt,
-            title,
-            &self.fmt_section,
-            D2D_RECT_F {
-                left: PAD_X + 2.0,
-                top: sec_y,
-                right: w - PAD_X,
-                bottom: sec_y + 16.0,
-            },
-            &b.text_muted,
-        );
-        let box_y = sec_y + 22.0;
-        let box_h = prefs.len() as f32 * SETTINGS_ROW_H;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: PAD_X,
-                top: box_y,
-                right: w - PAD_X,
-                bottom: box_y + box_h,
-            },
-            radiusX: 11.0,
-            radiusY: 11.0,
-        };
-        rt.FillRoundedRectangle(&rr, &b.card);
-        rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
-
-        for (i, (label, control, action)) in prefs.iter().enumerate() {
-            let ry = box_y + i as f32 * SETTINGS_ROW_H;
-            if i > 0 {
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: PAD_X + 12.0,
-                        y: ry,
-                    },
-                    D2D_POINT_2F {
-                        x: w - PAD_X - 12.0,
-                        y: ry,
-                    },
-                    &b.border,
-                    1.0,
-                    None,
-                );
-            }
-            let row_rect = D2D_RECT_F {
-                left: PAD_X + 1.0,
-                top: ry + 1.0,
-                right: w - PAD_X - 1.0,
-                bottom: ry + SETTINGS_ROW_H - 1.0,
-            };
-            let (hv, pv) = self.animate_press_hover(*action, row_rect, body_hover, state);
-            if hv > 0.0 {
-                let hbg = b.set_scratch(with_alpha(pal.btn_hover, hv * (1.0 - 0.2 * pv)));
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: row_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    },
-                    hbg,
-                );
-            }
-            match control {
-                PrefControl::Toggle(is_on) => {
-                    self.draw_text(
-                        rt,
-                        label,
-                        &self.fmt_label,
-                        D2D_RECT_F {
-                            left: PAD_X + 13.0,
-                            top: ry,
-                            right: w - PAD_X - 52.0,
-                            bottom: ry + SETTINGS_ROW_H,
-                        },
-                        &b.text_pri,
-                    );
-                    let on_t = self.anim.borrow_mut().scalar(
-                        ScalarKey::Toggle(*action),
-                        if *is_on { 1.0 } else { 0.0 },
-                        22.0,
-                        state.reduced_motion,
-                    );
-                    draw_animated_toggle(
-                        rt,
-                        b,
-                        pal,
-                        w - PAD_X - 12.0,
-                        ry + SETTINGS_ROW_H * 0.5,
-                        on_t,
-                    );
-                }
-                PrefControl::ProviderToggle { shown, live } => {
-                    let on_t = self.anim.borrow_mut().scalar(
-                        ScalarKey::Toggle(*action),
-                        if *shown { 1.0 } else { 0.0 },
-                        22.0,
-                        state.reduced_motion,
-                    );
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: PAD_X + 16.0,
-                                y: ry + SETTINGS_ROW_H * 0.5,
-                            },
-                            radiusX: 2.8,
-                            radiusY: 2.8,
-                        },
-                        if !*shown {
-                            &b.track
-                        } else if *live {
-                            &b.accent
-                        } else {
-                            &b.text_muted
-                        },
-                    );
-                    self.draw_text(
-                        rt,
-                        label,
-                        &self.fmt_label,
-                        D2D_RECT_F {
-                            left: PAD_X + 27.0,
-                            top: ry,
-                            right: w - PAD_X - 52.0,
-                            bottom: ry + SETTINGS_ROW_H,
-                        },
-                        if *shown {
-                            &b.text_pri
-                        } else {
-                            &b.text_muted
-                        },
-                    );
-                    draw_animated_toggle(
-                        rt,
-                        b,
-                        pal,
-                        w - PAD_X - 12.0,
-                        ry + SETTINGS_ROW_H * 0.5,
-                        on_t,
-                    );
-                }
-                PrefControl::Pill {
-                    text,
-                    accent,
-                    swatch,
-                } => {
-                    let swatch_pad = if *swatch { 11.0 } else { 0.0 };
-                    let pw = (self.measure_text_width(text, &self.fmt_pill) + 18.0 + swatch_pad)
-                        .clamp(48.0, 124.0);
-                    self.draw_text(
-                        rt,
-                        label,
-                        &self.fmt_label,
-                        D2D_RECT_F {
-                            left: PAD_X + 13.0,
-                            top: ry,
-                            right: w - PAD_X - 20.0 - pw,
-                            bottom: ry + SETTINGS_ROW_H,
-                        },
-                        &b.text_pri,
-                    );
-                    let pr = D2D_RECT_F {
-                        left: w - PAD_X - 12.0 - pw,
-                        top: ry + 6.5,
-                        right: w - PAD_X - 12.0,
-                        bottom: ry + SETTINGS_ROW_H - 6.5,
-                    };
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
-                        if *accent { &b.accent_bg } else { &b.pill_bg },
-                    );
-                    if *swatch {
-                        rt.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F {
-                                    x: pr.left + 10.5,
-                                    y: ry + SETTINGS_ROW_H * 0.5,
-                                },
-                                radiusX: 3.2,
-                                radiusY: 3.2,
-                            },
-                            &b.accent,
-                        );
-                    }
-                    self.draw_text(
-                        rt,
-                        text,
-                        &self.fmt_pill,
-                        D2D_RECT_F {
-                            left: pr.left + swatch_pad,
-                            ..pr
-                        },
-                        if *accent {
-                            &b.accent_text
-                        } else {
-                            &b.text_sec
-                        },
-                    );
-                }
-            }
-            hit_zones.push(HitZone {
-                rect: row_rect,
-                action: *action,
-            });
-        }
-
-        veil_section(rt, b, pal, w, sec_y, box_y + box_h, shown);
-        y + 22.0 + box_h
-    }
-
     unsafe fn draw_history(
         &self,
         rt: &ID2D1RenderTarget,
@@ -3540,6 +3081,17 @@ impl D2dRenderer {
         card(top, HISTORY_CHART_H);
         let baseline = top + 142.0;
         let step = (right - left) / 30.0;
+        if max == 0 {
+            self.draw_text(
+                rt, "No tokens recorded in the last 30 days", &self.fmt_center_muted,
+                rect(left, top + 80.0, right, top + 110.0), &b.text_muted,
+            );
+        } else {
+            for offset in [34.0, 68.0] {
+                let y = baseline - offset;
+                rt.FillRectangle(&rect(left, y, right, y + 1.0), &b.border);
+            }
+        }
         let mut selected = days.last();
         for (i, day) in days.iter().enumerate() {
             let x = left + i as f32 * step;
@@ -3549,6 +3101,7 @@ impl D2dRenderer {
             });
             if active {
                 selected = Some(day);
+                rt.FillRectangle(&slot, &b.accent_bg);
             }
             let fade = self.anim.borrow_mut().hover(
                 HoverKey::TrendBar(7 + i),
@@ -3634,7 +3187,7 @@ impl D2dRenderer {
         let y = top + HISTORY_CHART_H;
         self.draw_text(
             rt,
-            "TOP CONTRIBUTORS (30d)",
+            "TOP ACCOUNTS  ·  30 DAYS",
             &self.fmt_section,
             rect(PAD_X + 2.0, y + 7.0, right, y + 35.0),
             &b.text_muted,
@@ -3646,7 +3199,7 @@ impl D2dRenderer {
         if rows.is_empty() {
             self.draw_text(
                 rt,
-                "No account history yet",
+                "Accounts appear here after local activity syncs.",
                 &self.fmt_center_muted,
                 rect(left, y + 16.0, right, y + height),
                 &b.text_muted,
@@ -3794,42 +3347,6 @@ impl D2dRenderer {
     ) {
         let fy = h - FOOTER_H;
 
-        let base_left_text = match state.view {
-            ViewMode::History => "Last 30 local days".to_string(),
-            ViewMode::Settings => {
-                format!("Hoversage v{} · Local only", env!("CARGO_PKG_VERSION"))
-            }
-            ViewMode::Shortcuts => "Double-click header to reset spot".to_string(),
-            ViewMode::Dashboard => {
-                if state.is_refreshing {
-                    "Refreshing usage...".to_string()
-                } else {
-                    let ago = (Utc::now() - state.report.updated_at).num_seconds().max(0);
-                    let ago_str = if ago < 15 {
-                        "just now".to_string()
-                    } else if ago < 60 {
-                        format!("{ago}s ago")
-                    } else if ago < 3600 {
-                        format!("{}m ago", ago / 60)
-                    } else {
-                        format!("{}h ago", ago / 3600)
-                    };
-                    let total_today: u64 = state
-                        .report
-                        .providers
-                        .iter()
-                        .filter(|p| !state.config.is_snapshot_hidden(p))
-                        .filter_map(|p| p.local_tokens.as_ref().map(|t| t.today_tokens))
-                        .fold(0, u64::saturating_add);
-                    if total_today > 0 {
-                        format!("Synced {ago_str} · {} tok", format_tokens(total_today))
-                    } else {
-                        format!("Synced {ago_str} · Every {}", state.config.refresh_label())
-                    }
-                }
-            }
-        };
-
         // Right-side pill buttons with subtle press detent
         let mut right_x = w - PAD_X;
         let mut push_pill = |label: &str, action: UiAction, active: bool| {
@@ -3926,10 +3443,13 @@ impl D2dRenderer {
 
         let base_alpha = flash_state.map_or(1.0, |(_, a, _)| (1.0 - a).clamp(0.0, 1.0));
         if base_alpha > 0.02 {
-            let base_b = b.set_scratch(with_alpha(pal.text_muted, base_alpha));
+            let hint = footer_hint(state, hit_zones);
+            let text = hint.map(Cow::Borrowed).unwrap_or_else(|| footer_status(state));
+            let color = if hint.is_some() { pal.text_primary } else { pal.text_secondary };
+            let base_b = b.set_scratch(with_alpha(color, base_alpha));
             self.draw_text(
                 rt,
-                &base_left_text,
+                &text,
                 &self.fmt_small,
                 D2D_RECT_F {
                     left: PAD_X,
@@ -4045,18 +3565,19 @@ impl D2dRenderer {
         if self.measure_text_width_uncached(text, fmt) <= limit {
             return text;
         }
-        let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        // Inputs are short. Binary-search by character without allocating an offset table.
+        let tail = |n| text.char_indices().nth(n).map_or("", |(i, _)| &text[i..]);
         let mut lo = 0usize;
-        let mut hi = offsets.len();
+        let mut hi = text.chars().count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.measure_text_width_uncached(&text[offsets[mid]..], fmt) <= limit {
+            if self.measure_text_width_uncached(tail(mid), fmt) <= limit {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
-        offsets.get(lo).map_or("", |&idx| &text[idx..])
+        tail(lo)
     }
 
     unsafe fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
@@ -4085,19 +3606,6 @@ impl D2dRenderer {
             .insert(text.to_owned(), width);
         width
     }
-}
-
-enum PrefControl {
-    Toggle(bool),
-    ProviderToggle {
-        shown: bool,
-        live: bool,
-    },
-    Pill {
-        text: String,
-        accent: bool,
-        swatch: bool,
-    },
 }
 
 unsafe fn draw_card_shell(
@@ -4156,50 +3664,6 @@ unsafe fn draw_card_shell(
     }
 }
 
-unsafe fn draw_animated_toggle(
-    rt: &ID2D1RenderTarget,
-    b: &BrushSet,
-    pal: &Palette,
-    right: f32,
-    cy: f32,
-    on_t: f32,
-) {
-    let t = on_t.clamp(0.0, 1.0);
-    let track_col = mix(pal.pill_bg, pal.accent, t);
-    let border_col = mix(pal.border, pal.accent, t);
-    let thumb_col = mix(pal.text_muted, pal.bg, t);
-    // Use scratch sequentially or create no new COM objects by drawing with pre-known brushes?
-    // Wait: draw_toggle_switch takes 3 brush refs, so reuse b.accent/b.border? Better: draw directly using b.set_scratch!
-    let w = 30.0f32;
-    let h = 16.0f32;
-    let left = right - w;
-    let top = cy - h * 0.5;
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left,
-            top,
-            right,
-            bottom: top + h,
-        },
-        radiusX: h * 0.5,
-        radiusY: h * 0.5,
-    };
-    let tb = b.set_scratch(track_col);
-    rt.FillRoundedRectangle(&rr, tb);
-    let bb = b.set_scratch(border_col);
-    rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
-    let thumb_cx = left + h * 0.5 + (w - h) * t;
-    let kb = b.set_scratch(thumb_col);
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: thumb_cx, y: cy },
-            radiusX: 5.4,
-            radiusY: 5.4,
-        },
-        kb,
-    );
-}
-
 fn collapsed_pill<'a>(
     p: &ProviderSnapshot,
     display: PercentDisplay,
@@ -4211,7 +3675,7 @@ fn collapsed_pill<'a>(
         ProviderStatus::Error => Some(("Error".into(), &b.danger_bg, &b.danger_text)),
         ProviderStatus::RateLimited => Some(("Limit hit".into(), &b.danger_bg, &b.danger_text)),
         _ => {
-            if let Some(bar) = report_text::tightest(p) {
+            if let Some(bar) = report_text::tightest(p).filter(|bar| bar.used_percent.is_finite()) {
                 let text = match display {
                     PercentDisplay::Used => {
                         format!("{}% used", format_percent(bar.used_percent))
@@ -4219,6 +3683,11 @@ fn collapsed_pill<'a>(
                     PercentDisplay::Remaining => {
                         format!("{}% left", format_percent(bar.remaining_percent()))
                     }
+                };
+                let text = if p.status == ProviderStatus::Stale {
+                    format!("Cached · {text}")
+                } else {
+                    text
                 };
                 let (bg, fg) = if bar.used_percent >= 95.0 {
                     (&b.danger_bg, &b.danger_text)
@@ -4228,6 +3697,8 @@ fn collapsed_pill<'a>(
                     (&b.accent_bg, &b.accent_text)
                 };
                 Some((text, bg, fg))
+            } else if p.status == ProviderStatus::Stale {
+                Some(("Cached".into(), &b.warn_bg, &b.warn_text))
             } else if let Some(badge) = &p.badge {
                 Some((badge.clone(), &b.accent_bg, &b.accent_text))
             } else if let Some(tok) = &p.local_tokens {
@@ -4599,26 +4070,17 @@ fn format_share_legend(breakdown: &TotalTokensBreakdown, fits: impl Fn(&str) -> 
     legend(lo)
 }
 
-struct FooterLine {
-    text: String,
-    trend: Option<[f32; 7]>,
+enum FooterLine<'a> {
+    Note(&'a str),
+    Tokens(Option<&'a TokenSummary>),
 }
 
-fn card_footer_lines(
-    p: &ProviderSnapshot,
-    compact: bool,
-    period: TokenPeriod,
-) -> [Option<FooterLine>; 2] {
-    let trend = sparkline(&p.daily_tokens);
-    let has_trend = trend.is_some();
-    if compact && !has_trend && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
-        return [None, None];
-    }
-    let tokens = p
-        .local_tokens
-        .as_ref()
-        .and_then(|tok| {
-            tok.has_any().then(|| match period {
+impl<'a> FooterLine<'a> {
+    fn text(&self, period: TokenPeriod) -> Cow<'a, str> {
+        match self {
+            Self::Note(note) => (*note).into(),
+            Self::Tokens(None) => "7d trend".into(),
+            Self::Tokens(Some(tok)) => match period {
                 TokenPeriod::Today => format!(
                     "Today {} tok · 7d {} · 30d {}",
                     format_tokens(tok.today_tokens),
@@ -4637,11 +4099,21 @@ fn card_footer_lines(
                     format_tokens(tok.week_tokens),
                     format_tokens(tok.today_tokens),
                 ),
-            })
-        })
-        .or_else(|| has_trend.then(|| "7d trend".to_owned()))
-        .map(|text| FooterLine { text, trend });
-    let note = p.note.clone().map(|text| FooterLine { text, trend: None });
+            }.into(),
+        }
+    }
+}
+
+// Sizing and painting share the same row decisions. Only visible rows format text.
+fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<FooterLine<'_>>; 2] {
+    let days = week(&p.daily_tokens);
+    let has_trend = days.len() == 7 && days.iter().any(|(_, n)| *n > 0);
+    if compact && !has_trend && !p.bars.is_empty() && p.status == ProviderStatus::Connected {
+        return [None, None];
+    }
+    let summary = p.local_tokens.as_ref().filter(|t| t.has_any());
+    let tokens = (summary.is_some() || has_trend).then_some(FooterLine::Tokens(summary));
+    let note = p.note.as_deref().map(FooterLine::Note);
     match p.status {
         ProviderStatus::Error if !has_trend => [note, None],
         ProviderStatus::Error | ProviderStatus::Expired | ProviderStatus::Stale => [note, tokens],
@@ -4650,11 +4122,11 @@ fn card_footer_lines(
     }
 }
 
-fn expanded_card_height(p: &ProviderSnapshot, compact: bool, period: TokenPeriod) -> f32 {
+fn expanded_card_height(p: &ProviderSnapshot, compact: bool) -> f32 {
     let header_h = if compact { 28.0 } else { 34.0 };
     let bar_row_h = if compact { 27.0 } else { 35.0 };
     let bars_h = (p.bars.len() as f32) * bar_row_h;
-    let foot_h = match card_footer_lines(p, compact, period)
+    let foot_h = match card_footer_lines(p, compact)
         .iter()
         .flatten()
         .count()
@@ -4677,7 +4149,59 @@ fn card_height(p: &ProviderSnapshot, config: &AppConfig) -> f32 {
     if config.is_snapshot_collapsed(p) {
         return 38.0;
     }
-    expanded_card_height(p, config.compact_mode, config.token_period)
+    expanded_card_height(p, config.compact_mode)
+}
+
+fn footer_status(state: &UiState<'_>) -> Cow<'static, str> {
+    match state.view {
+        ViewMode::History => return "30 days · Hover a bar for details".into(),
+        ViewMode::Settings => return concat!("Hoversage v", env!("CARGO_PKG_VERSION")).into(),
+        ViewMode::Shortcuts => return "Double-click header to reset position".into(),
+        ViewMode::Dashboard if state.is_refreshing => return "Refreshing usage…".into(),
+        ViewMode::Dashboard => {}
+    }
+    let ago = (Utc::now() - state.report.updated_at).num_seconds().max(0);
+    let ago_str: Cow<str> = match ago {
+        0..=14 => "just now".into(),
+        15..=59 => format!("{ago}s ago").into(),
+        60..=3599 => format!("{}m ago", ago / 60).into(),
+        _ => format!("{}h ago", ago / 3600).into(),
+    };
+    let today = state.report.providers.iter()
+        .filter(|p| !state.config.is_snapshot_hidden(p))
+        .filter_map(|p| p.local_tokens.as_ref().map(|t| t.today_tokens))
+        .fold(0, u64::saturating_add);
+    if today > 0 {
+        format!("Synced {ago_str} · {} today", format_tokens(today)).into()
+    } else {
+        format!("Synced {ago_str} · Every {}", state.config.refresh_label()).into()
+    }
+}
+
+fn footer_hint(state: &UiState<'_>, zones: &[HitZone]) -> Option<&'static str> {
+    let action = zones.iter().find(|z| is_hovered(state.hover_point, z.rect))
+        .or_else(|| zones.iter().find(|z| Some(z.action) == state.focused_action))
+        .map(|z| z.action);
+    match action {
+        Some(UiAction::OpenSearch) => Some("Search accounts · Ctrl+F"),
+        Some(UiAction::Refresh) => Some("Refresh usage · F5"),
+        Some(UiAction::ToggleSettings) => Some("Settings · S"),
+        Some(UiAction::ToggleAlwaysOnTop) => Some("Always on top · A"),
+        Some(UiAction::ClosePopup) => Some("Hide to tray · Esc"),
+        Some(UiAction::MinimizeWindow) => Some("Minimize"),
+        Some(UiAction::ToggleHotOnly) => Some("70%+ usage or account issues"),
+        Some(UiAction::ClearFilter) => Some("Clear all filters · Esc"),
+        Some(UiAction::OpenHistory) => Some("30-day token history · T"),
+        Some(UiAction::ToggleFavorite(_)) => Some("Toggle favorite · F"),
+        Some(UiAction::CopyProvider(_)) => Some("Copy account summary"),
+        Some(UiAction::ToggleCollapseCard(_)) => Some("Expand or collapse"),
+        Some(UiAction::CycleSortOrder) => Some("Change order · O"),
+        Some(UiAction::TogglePercentDisplay) => Some("Switch used / left · P"),
+        Some(UiAction::ToggleCompactMode) => Some("Toggle compact mode · M"),
+        _ if state.rename.is_some() => Some("Enter to save · Esc to cancel"),
+        _ if state.filter_active => Some("Enter to finish · Esc to clear"),
+        _ => None,
+    }
 }
 
 fn is_hovered(pt: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
@@ -4710,7 +4234,7 @@ mod tests {
         assert_eq!(reveal(0.70, 7, false), 1.0);
         let empty = UsageReport::empty();
         let cfg = AppConfig::default();
-        let expected_h = (HEADER_H + settings_body_height_dip(&empty) + FOOTER_H)
+        let expected_h = (HEADER_H + settings_body_height_dip(&ProviderCounts::new(&empty)) + FOOTER_H)
             .min(MAX_POPUP_HEIGHT_DIP);
         assert_eq!(
             D2dRenderer::desired_height_dip(&empty, &cfg, ViewMode::Settings, false, "", false),
@@ -4757,10 +4281,32 @@ mod tests {
             ambient_motion: false,
             ..Default::default()
         };
+        for id in [None, Some(""), Some("work:☀")] {
+            let mut p = report.providers[0].clone();
+            p.account_id = id.map(str::to_owned);
+            assert_eq!(p.account_key(), AccountKey::from_key(&p.key()));
+            assert!(p.in_keys(&[p.key()].into_iter().collect()));
+            assert!(!p.in_keys(&config.hidden_accounts));
+        }
         assert_eq!(report.live_count(&config.hidden_providers, &config.hidden_accounts), 2);
         // Settings expands by 1 extra row for the 2nd account, and all hit_zones stay unique.
-        let rows = provider_setting_rows(&report, &config);
+        let rows = provider_setting_rows(&report, &config, &ProviderCounts::new(&report));
         assert_eq!(rows.len(), ProviderId::all().len() + 1);
+        let mut mixed = report.clone();
+        let mut single = report.providers[0].clone();
+        single.id = ProviderId::Claude;
+        single.nickname = Some("Studio".into());
+        mixed.providers.insert(1, single.clone());
+        let mut hidden = config.clone();
+        hidden.hidden_accounts.insert(single.key());
+        let rows = provider_setting_rows(&mixed, &hidden, &ProviderCounts::new(&mixed));
+        assert_eq!(rows[0].0, "Studio");
+        assert_eq!(rows[0].2, UiAction::ToggleAccountVisibility(single.account_key()));
+        assert!(matches!(rows[0].1, settings::PrefControl::ProviderToggle { shown: false, live: true }));
+        assert_eq!(rows[1].2, UiAction::ToggleProviderVisibility(ProviderId::Codex));
+        for (i, p) in report.providers.iter().enumerate() {
+            assert_eq!(rows[i + 2].2, UiAction::ToggleAccountVisibility(p.account_key()));
+        }
 
         for view in [ViewMode::Dashboard, ViewMode::Settings] {
             let state = UiState {
@@ -4794,7 +4340,7 @@ mod tests {
             if view == ViewMode::Settings {
                 assert!(outcome.card_bounds.is_empty());
                 assert!(
-                    (outcome.content_height - settings_body_height_dip(&report)).abs()
+                    (outcome.content_height - settings_body_height_dip(&ProviderCounts::new(&report))).abs()
                         < 0.01
                 );
             } else {
@@ -4856,7 +4402,7 @@ mod tests {
             fetched_at: report.updated_at,
         });
         report.apply_nicknames(&cfg.account_nicknames);
-        assert_eq!(provider_setting_rows(&report, &cfg)[0].label, "Studio");
+        assert_eq!(provider_setting_rows(&report, &cfg, &ProviderCounts::new(&report))[0].0, "Studio");
         assert_eq!(contributors(&report, &cfg)[0].0.display_name(), "Studio");
         let visible = D2dRenderer::visible_providers(&report, &cfg, "STUDIO", true);
         let breakdown = total_tokens_breakdown(&visible, TokenPeriod::Today, false).unwrap();
@@ -4967,7 +4513,7 @@ mod tests {
             .render(surface.mem_dc, 416, 600, 96.0, &state)
             .unwrap();
         assert!(
-            (outcome.content_height - settings_body_height_dip(&report)).abs() < 0.01
+            (outcome.content_height - settings_body_height_dip(&ProviderCounts::new(&report))).abs() < 0.01
         );
         let last = UiAction::ToggleProviderVisibility(*ProviderId::all().last().unwrap());
         assert!(outcome.hit_zones.iter().all(|z| z.action != last));
@@ -4980,6 +4526,13 @@ mod tests {
         assert!(seen.contains(&UiAction::CycleAlertPreset));
         assert!(seen.contains(&UiAction::ToggleAlertSound));
         assert!(seen.contains(&UiAction::ToggleProviderIcons) && seen.contains(&UiAction::ToggleGlobalHotkey));
+        let light = AppConfig { theme: ThemeMode::Light, ..config.clone() };
+        let partial = UiState { scroll_y: 38.0, config: &light, ..state };
+        let frame = renderer.render(surface.mem_dc, 416, 600, 96., &partial).unwrap();
+        let first = frame.hit_zones.iter().find(|z| z.action == UiAction::SettingsAlwaysOnTop).unwrap();
+        assert_eq!(first.rect.top, HEADER_H + 1.0);
+        assert!(first.rect.bottom > first.rect.top);
+        capture_frame(&surface, "settings-light-partial");
         let bottom = UiState { scroll_y: f32::MAX, ..state };
         let outcome = renderer.render(surface.mem_dc, 416, 600, 144., &bottom).unwrap();
         let zone = outcome.hit_zones.iter().find(|z| z.action == last).unwrap();
@@ -5345,6 +4898,17 @@ mod tests {
             .unwrap();
         assert!(!idle.animating && !idle.ambient && !idle.caret_blink);
 
+        let search = idle.hit_zones.iter().find(|z| z.action == UiAction::OpenSearch).unwrap();
+        assert!(search.rect.bottom < HEADER_H);
+        assert!(idle.hit_zones.iter().all(|z| z.action != UiAction::FocusFilter));
+        let hovered = UiState {
+            hover_point: Some((search.rect.left + 4., search.rect.top + 4.)),
+            ..settled_state
+        };
+        assert_eq!(footer_hint(&hovered, &idle.hit_zones), Some("Search accounts · Ctrl+F"));
+        let focused = UiState { focused_action: Some(UiAction::Refresh), ..settled_state };
+        assert_eq!(footer_hint(&focused, &idle.hit_zones), Some("Refresh usage · F5"));
+
         // Active filter uses slow caret_blink (not 25fps ambient) and exposes clickable FocusFilter + ClearFilter.
         let filtering = renderer
             .render(
@@ -5373,6 +4937,26 @@ mod tests {
             .hit_zones
             .iter()
             .any(|z| z.action == UiAction::ClearFilter));
+
+        capture_frame(&surface, "filter-match");
+        renderer.snap_scroll(800.);
+        for (query, expected) in [("work", 0), (" CLA ", 1), ("", 1)] {
+            let search = UiState { filter_query: query, filter_active: true, reduced_motion: false, ..settled_state };
+            renderer.invalidate_dashboard();
+            renderer.prepare_dashboard(&search);
+            assert_eq!(renderer.dashboard_order.as_ref().unwrap().len(), expected);
+            for _ in 0..2 {
+                renderer.prepare_dashboard(&search);
+                let frame = renderer.render(surface.mem_dc, 416, 460, 96., &search).unwrap();
+                assert_eq!(frame.card_bounds.len(), expected);
+                assert!(frame.hit_zones.iter().any(|z| z.action == UiAction::FocusFilter && z.rect.top >= HEADER_H));
+            }
+            if expected == 0 {
+                capture_frame(&surface, "filter-empty");
+            }
+        }
+        renderer.invalidate_dashboard();
+        assert!(renderer.dashboard_order.is_none());
 
         let hot = renderer
             .render(
@@ -5421,6 +5005,21 @@ mod tests {
             )
             .unwrap();
         assert!(!settled_again.animating && !settled_again.ambient && !settled_again.caret_blink);
+
+        // Local opt-in audit uses the installed settings and read-only startup cache.
+        if std::env::var_os("HOVERSAGE_AUDIT_LOCAL").is_some() {
+            let mut renderer = D2dRenderer::new().unwrap();
+            let config = AppConfig::load();
+            let mut cached = crate::providers::cached_report(&config.hidden_providers, &config.hidden_accounts)
+                .unwrap_or_else(UsageReport::empty);
+            cached.apply_nicknames(&config.account_nicknames);
+            let local = UiState { report: &cached, config: &config, ..settled_state };
+            renderer.prepare_dashboard(&local);
+            let frame = renderer.render(surface.mem_dc, 416, 460, 96., &local).unwrap();
+            assert!(frame.hit_zones.iter().any(|z| z.action == UiAction::OpenSearch));
+            assert_eq!(renderer.dashboard_order.as_ref().unwrap().len(),
+                       D2dRenderer::visible_providers(&cached, &config, "", false).len());
+        }
     }
 
     #[test]
