@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-23
+
+### Added
+
+- **One-click empty-state recovery** — Empty dashboard, Hot Only, and search-no-match views now include clickable recovery pills (`Show all accounts`, `Turn off Hot`, `Clear search`, `Open Settings`, and `Refresh`) with dedicated keyboard-focusable actions.
+- **Settings provider count & one-click restore** — The Settings `PROVIDERS` header now displays live/shown counts and reveals a `Show all` pill whenever any provider or account is hidden.
+- **30-day History daily average benchmark & row hover** — Added a dashed daily-average guideline linked to a matching `-- Daily Avg` legend swatch, rounded 30-day bar caps, vertical stat dividers, and hover highlights on Top Accounts rows (compact totals at rest, exact grouped counts on hover).
+
+### Changed
+
+- **Unified sub-view navigation** — Added the top-left `‹ Back` header button to Settings and Shortcuts (matching Token History) and removed the redundant footer `Done` button.
+- **Elevated card depth, status cues & typography** — Added subtle top specular hairlines in Dark mode, soft grounded elevation in Light mode, left-edge status accent strips on urgent/problem cards (`Limit hit`, `Expired`, `Error`, `Cached`), crisp warm-amber urgent reset chips, clean `Segoe UI SemiBold` quota readouts, and soft top/bottom scroll edge fade masks.
+- **Modular refactor & hot-path cleanup** — Extracted 30-day Token History rendering and formatting into `src/ui/renderer/history.rs` with offscreen contributor culling, and unified `draw_brand`'s live-count and peak-usage scan into a single pass.
+
+### Tests
+
+- Added renderer coverage for empty-state recovery hit zones, unified `‹ Back` sub-view headers, and Settings `Show all` restoration (`206` unit tests + `2` CLI integration tests = `208` total).
+
 ## [0.23.0] - 2026-12-23
 
 ### Added

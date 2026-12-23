@@ -264,7 +264,7 @@ impl D2dRenderer {
         ];
         for (index, (title, prefs)) in sections.into_iter().enumerate() {
             y = self.draw_pref_section(
-                rt, b, pal, w, bottom, y, index, title, prefs, state, body_hover, hit_zones,
+                rt, b, pal, w, bottom, y, index, title, None, prefs, state, body_hover, hit_zones,
                 &mut busy,
             ) + 14.0;
         }
@@ -273,6 +273,25 @@ impl D2dRenderer {
             return (settings_body_height_dip(counts), busy);
         }
         let provider_prefs = provider_setting_rows(state.report, state.config, counts);
+        let live_count = provider_prefs
+            .iter()
+            .filter(|(_, c, _)| matches!(c, PrefControl::ProviderToggle { shown: true, live: true }))
+            .count();
+        let shown_count = provider_prefs
+            .iter()
+            .filter(|(_, c, _)| matches!(c, PrefControl::ProviderToggle { shown: true, .. }))
+            .count();
+        let total_rows = provider_prefs.len();
+        let has_hidden = !state.config.hidden_providers.is_empty()
+            || !state.config.hidden_accounts.is_empty();
+        let providers_title = if has_hidden {
+            format!("PROVIDERS  ·  {shown_count}/{total_rows} SHOWN")
+        } else if live_count > 0 {
+            format!("PROVIDERS  ·  {live_count} LIVE")
+        } else {
+            "PROVIDERS  ·  VISIBLE ON DASHBOARD".to_string()
+        };
+        let header_action = has_hidden.then_some(("Show all", UiAction::ShowAllProviders));
         y = self.draw_pref_section(
             rt,
             b,
@@ -281,7 +300,8 @@ impl D2dRenderer {
             bottom,
             y,
             3,
-            "PROVIDERS  ·  VISIBLE ON DASHBOARD",
+            &providers_title,
+            header_action,
             &provider_prefs,
             state,
             body_hover,
@@ -302,6 +322,7 @@ impl D2dRenderer {
         y: f32,
         section_idx: usize,
         title: &str,
+        header_action: Option<(&str, UiAction)>,
         prefs: &[PrefRow<'_>],
         state: &UiState<'_>,
         body_hover: Option<(f32, f32)>,
@@ -320,6 +341,35 @@ impl D2dRenderer {
         let off = (1.0 - shown) * 12.0;
         let sec_y = y + off;
 
+        let mut title_right = w - PAD_X;
+        if let Some((btn_label, btn_action)) = header_action {
+            let bw = (self.measure_text_width(btn_label, &self.fmt_pill) + 12.0).clamp(52.0, 96.0);
+            let btn_rect = D2D_RECT_F {
+                left: w - PAD_X - bw,
+                top: sec_y - 2.0,
+                right: w - PAD_X,
+                bottom: sec_y + 18.0,
+            };
+            if btn_rect.bottom > HEADER_H && btn_rect.top < bottom {
+                let (hv, pv) = self.animate_press_hover(btn_action, btn_rect, body_hover, state);
+                let fill = b.set_scratch(mix(pal.accent_bg, pal.btn_hover, hv * 0.5 + pv * 0.2));
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: btn_rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    fill,
+                );
+                self.draw_text(rt, btn_label, &self.fmt_pill, btn_rect, &b.accent_text);
+                hit_zones.push(HitZone {
+                    rect: btn_rect,
+                    action: btn_action,
+                });
+            }
+            title_right = btn_rect.left - 8.0;
+        }
+
         self.draw_text(
             rt,
             title,
@@ -327,7 +377,7 @@ impl D2dRenderer {
             D2D_RECT_F {
                 left: PAD_X + 2.0,
                 top: sec_y,
-                right: w - PAD_X,
+                right: title_right,
                 bottom: sec_y + 16.0,
             },
             &b.text_sec,

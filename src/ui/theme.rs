@@ -170,7 +170,7 @@ impl Palette {
         ]
     }
 
-    /// Subtle amber/accent tint for a hot (`>= 80%`) usage bar resetting within 30 minutes.
+    /// Crisp warm amber tint for a hot (`>= 80%`) usage bar resetting within 30 minutes.
     /// `breath` in `[0.0, 1.0]` gently modulates fill/border alpha when ambient motion is on.
     pub fn reset_chip_colors(&self, breath: f32) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
         let b = if breath.is_finite() {
@@ -178,17 +178,15 @@ impl Palette {
         } else {
             0.0
         };
-        let tint = lerp_rgba(self.warn, self.accent, 0.35);
         let bg = D2D1_COLOR_F {
             a: 0.14 + 0.08 * b,
-            ..tint
+            ..self.warn
         };
         let border = D2D1_COLOR_F {
-            a: 0.28 + 0.18 * b,
-            ..tint
+            a: 0.30 + 0.18 * b,
+            ..self.warn
         };
-        let text = lerp_rgba(self.warn_text, self.accent_text, 0.35);
-        (bg, border, text)
+        (bg, border, self.warn_text)
     }
 }
 

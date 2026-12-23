@@ -318,6 +318,7 @@ impl UsageReport {
         }
     }
 
+    #[cfg(test)]
     pub fn live_count(
         &self,
         hidden: &std::collections::HashSet<ProviderId>,

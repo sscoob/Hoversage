@@ -1447,7 +1447,7 @@ impl AppState {
                 Ok(name) => self.show_toast(format!("Saved {name}"), false),
                 Err(err) => self.show_toast(format!("CSV export failed: {err}"), true),
             },
-            UiAction::Refresh => {
+            UiAction::Refresh | UiAction::EmptyRefresh => {
                 self.trigger_refresh(true);
             }
             UiAction::ToggleAlwaysOnTop | UiAction::SettingsAlwaysOnTop => {
@@ -1482,7 +1482,7 @@ impl AppState {
                 self.add_or_update_tray(false);
                 self.show_flash(format!("Accent: {}", self.config.accent.label()));
             }
-            UiAction::ToggleSettings => {
+            UiAction::ToggleSettings | UiAction::EmptyOpenSettings => {
                 let next = match self.view {
                     ViewMode::Settings => ViewMode::Dashboard,
                     _ => ViewMode::Settings,
@@ -1624,7 +1624,7 @@ impl AppState {
                 self.config.save();
                 self.request_repaint();
             }
-            UiAction::ToggleHotOnly => {
+            UiAction::ToggleHotOnly | UiAction::EmptyShowAll => {
                 self.hot_only = !self.hot_only;
                 if self.view == ViewMode::Dashboard {
                     self.filter_active = false;
@@ -1690,6 +1690,20 @@ impl AppState {
                 self.add_or_update_tray(false);
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
+            }
+            UiAction::ShowAllProviders => {
+                let had_hidden = !self.config.hidden_providers.is_empty()
+                    || !self.config.hidden_accounts.is_empty();
+                if had_hidden {
+                    self.config.hidden_providers.clear();
+                    self.config.hidden_accounts.clear();
+                    self.config.hidden_profile_aliases.clear();
+                    self.config.save();
+                    self.trigger_refresh(false);
+                    self.add_or_update_tray(false);
+                    self.position_and_resize(Place::Keep, false);
+                    self.show_flash("All providers visible");
+                }
             }
             UiAction::ToggleAccountVisibility(akey) => {
                 if let Some(snap) = self.report.providers.iter().find(|p| p.account_key() == akey) {
@@ -1769,7 +1783,7 @@ impl AppState {
                 self.suppress_next_filter_char = false;
                 self.update_filter();
             }
-            UiAction::ClearFilter => {
+            UiAction::ClearFilter | UiAction::EmptyClearSearch => {
                 self.filter_active = false;
                 self.suppress_next_filter_char = false;
                 self.filter_query.clear();
