@@ -20,6 +20,47 @@ pub struct IconFrame {
     pub accent: AccentColor,
 }
 
+/// Quantized visual identity of a tray icon frame to avoid redundant GDI/IPC redraws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconFrameKey {
+    fill_step: u8,
+    tone: u8,
+    spin_step: Option<u8>,
+    glow_step: u8,
+    accent: AccentColor,
+}
+
+impl IconFrame {
+    pub fn key(self) -> IconFrameKey {
+        let fill = if self.fill.is_finite() {
+            self.fill.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let glow = if self.glow.is_finite() {
+            self.glow.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tone = match self.peak {
+            Some(p) if p >= 95.0 => 2,
+            Some(p) if p >= 80.0 => 1,
+            _ => 0,
+        };
+        let spin_step = self
+            .spin
+            .filter(|s| s.is_finite())
+            .map(|s| (s.rem_euclid(1.0) * 16.0).floor() as u8);
+        IconFrameKey {
+            fill_step: (fill * 40.0).round() as u8,
+            tone,
+            spin_step,
+            glow_step: (glow * 16.0).round() as u8,
+            accent: self.accent,
+        }
+    }
+}
+
 /// Gauge fill for a peak used percent (kept visible even when usage is tiny).
 pub fn fill_for(peak_used_percent: Option<f64>) -> f32 {
     peak_used_percent

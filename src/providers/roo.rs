@@ -386,10 +386,14 @@ fn scan_roots_locked(
     }
     let mut parsed_misses = Vec::with_capacity(misses.len());
     for (modified, size, path) in misses {
-        let Some(task) = File::open(&path)
-            .ok()
-            .and_then(|file| parse(std::io::BufReader::new(file)).ok())
-        else {
+        use std::io::Read as _;
+        let Some(task) = File::open(&path).ok().and_then(|file| {
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_TASK_FILE_BYTES {
+                return None;
+            }
+            parse(std::io::BufReader::new(file.take(MAX_TASK_FILE_BYTES + 1))).ok()
+        }) else {
             unreadable = unreadable.saturating_add(1);
             continue;
         };

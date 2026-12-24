@@ -179,6 +179,17 @@ impl AnimState {
         self.hover.clear();
     }
 
+    /// Drop hover states tied to a viewport-culled account card so it cannot ghost-flash on scroll-in.
+    pub fn clear_account_hover(&mut self, akey: AccountKey) {
+        self.hover.retain(|k, _| {
+            !matches!(
+                k,
+                HoverKey::Card(a) | HoverKey::BarRow(a, _) | HoverKey::AccountTrend(a, _)
+                    if *a == akey
+            )
+        });
+    }
+
     /// Smoothly follow target `scroll_y` with crisp exponential damping; settles cleanly.
     pub fn scroll(&mut self, target: f32, reduced_motion: bool) -> f32 {
         let target = if target.is_finite() { target } else { 0.0 };

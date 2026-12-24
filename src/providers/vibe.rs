@@ -142,8 +142,24 @@ fn meta_timestamp(v: &Value) -> Option<DateTime<Utc>> {
 /// `Ok(None)` when the file was read cleanly but contains no usable token stats,
 /// and `Ok(Some(map))` when token stats were extracted.
 fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<NaiveDate, u64>>, ()> {
-    let raw = std::fs::read_to_string(path).map_err(|_| ())?;
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > MAX_SESSION_BYTES {
+        return Ok(None);
+    }
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_SESSION_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return Err(());
+    }
+    if raw.len() as u64 > MAX_SESSION_BYTES {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
     let sess = &v["entry"]["session"];
@@ -196,7 +212,7 @@ fn parse_messages_jsonl(
 ) -> Option<HashMap<NaiveDate, u64>> {
     let default_day = logs::local_date(fallback_ts.unwrap_or_else(|| DateTime::<Utc>::from(modified)));
     let mut daily: HashMap<NaiveDate, u64> = HashMap::new();
-    let ok = logs::scan(path, "tokens", |row| {
+    let ok = logs::scan(path, "okens", |row| {
         let tokens = turn_tokens(&row);
         if tokens == 0 {
             return;
@@ -312,94 +328,160 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     let mut active = HashSet::new();
     let mut summary = TokenSummary::default();
 
-    let lookup = |path: &Path, modified: SystemTime, len: u64| -> Option<Option<Arc<HashMap<NaiveDate, u64>>>> {
+    enum WorkItem {
+        Summary(PathBuf, SystemTime, u64),
+        Legacy {
+            meta: PathBuf,
+            meta_stamp: Option<(SystemTime, u64)>,
+            meta_cached: Option<Option<Arc<HashMap<NaiveDate, u64>>>>,
+            messages: PathBuf,
+            messages_stamp: Option<(SystemTime, u64)>,
+            messages_cached: Option<Option<Arc<HashMap<NaiveDate, u64>>>>,
+        },
+    }
+
+    let mut work = Vec::with_capacity(candidates.len());
+    let mut record_daily = |path: PathBuf, daily: Option<&HashMap<NaiveDate, u64>>| {
+        active.insert(path);
+        let Some(daily) = daily else { return };
+        let mut active_today = false;
+        for (&day, &tokens) in daily {
+            if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
+                active_today = true;
+            }
+        }
+        if active_today {
+            summary.today_sessions = summary.today_sessions.saturating_add(1);
+        }
+    };
+
+    // Batch all cache hits under a single lock before doing disk I/O.
+    {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .get(path)
-            .filter(|c| c.len == len && c.modified == modified)
-            .map(|c| c.daily_tokens.clone())
-    };
-    let store = |path: PathBuf, modified: SystemTime, len: u64, daily_tokens: Option<Arc<HashMap<NaiveDate, u64>>>| {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(
-            path,
-            CachedSession {
-                len,
-                modified,
-                daily_tokens,
-            },
-        );
-    };
-
-    for (modified, len, cand) in candidates {
-        let mut record_daily = |path: PathBuf, daily: Option<&HashMap<NaiveDate, u64>>| {
-            active.insert(path);
-            let Some(daily) = daily else { return };
-            let mut active_today = false;
-            for (&day, &tokens) in daily {
-                if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
-                    active_today = true;
-                }
-            }
-            if active_today {
-                summary.today_sessions = summary.today_sessions.saturating_add(1);
-            }
+        let get_cached = |path: &Path, modified: SystemTime, len: u64| {
+            cache
+                .get(path)
+                .filter(|c| c.len == len && c.modified == modified)
+                .map(|c| c.daily_tokens.clone())
         };
-
-        match cand {
-            VibeCandidate::Summary(path) => {
-                if let Some(hit) = lookup(&path, modified, len) {
-                    record_daily(path, hit.as_deref());
-                } else if let Ok(parsed) = parse_summary_or_meta(&path) {
-                    let arc = parsed.map(Arc::new);
-                    store(path.clone(), modified, len, arc.clone());
-                    record_daily(path, arc.as_deref());
+        for (modified, len, cand) in candidates {
+            match cand {
+                VibeCandidate::Summary(path) => {
+                    if let Some(hit) = get_cached(&path, modified, len) {
+                        record_daily(path, hit.as_deref());
+                    } else {
+                        work.push(WorkItem::Summary(path, modified, len));
+                    }
                 }
-            }
-            VibeCandidate::Legacy {
-                meta,
-                meta_stamp,
-                messages,
-                messages_stamp,
-            } => {
-                if let Some((meta_mod, meta_len)) = meta_stamp {
-                    if let Some(hit) = lookup(&meta, meta_mod, meta_len) {
-                        let has_stats = hit.is_some();
-                        record_daily(meta.clone(), hit.as_deref());
-                        if has_stats {
+                VibeCandidate::Legacy {
+                    meta,
+                    meta_stamp,
+                    messages,
+                    messages_stamp,
+                } => {
+                    let meta_cached = meta_stamp.and_then(|(m, l)| get_cached(&meta, m, l));
+                    if let Some(Some(hit)) = &meta_cached {
+                        record_daily(meta, Some(hit.as_ref()));
+                        continue;
+                    }
+                    let messages_cached =
+                        messages_stamp.and_then(|(m, l)| get_cached(&messages, m, l));
+                    if meta_cached.is_some() {
+                        record_daily(meta.clone(), None);
+                        if let Some(hit) = messages_cached {
+                            record_daily(messages, hit.as_deref());
                             continue;
                         }
-                    } else if let Ok(parsed) = parse_summary_or_meta(&meta) {
-                        let arc = parsed.map(Arc::new);
-                        store(meta.clone(), meta_mod, meta_len, arc.clone());
-                        let has_stats = arc.is_some();
-                        record_daily(meta.clone(), arc.as_deref());
-                        if has_stats {
-                            continue;
+                    }
+                    work.push(WorkItem::Legacy {
+                        meta,
+                        meta_stamp,
+                        meta_cached,
+                        messages,
+                        messages_stamp,
+                        messages_cached,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut to_store: Vec<(PathBuf, CachedSession)> = Vec::new();
+    for item in work {
+        match item {
+            WorkItem::Summary(path, modified, len) => {
+                if let Ok(parsed) = parse_summary_or_meta(&path) {
+                    let arc = parsed.map(Arc::new);
+                    record_daily(path.clone(), arc.as_deref());
+                    to_store.push((
+                        path,
+                        CachedSession {
+                            len,
+                            modified,
+                            daily_tokens: arc,
+                        },
+                    ));
+                }
+            }
+            WorkItem::Legacy {
+                meta,
+                meta_stamp,
+                meta_cached,
+                messages,
+                messages_stamp,
+                messages_cached,
+            } => {
+                if meta_cached.is_none() {
+                    if let Some((meta_mod, meta_len)) = meta_stamp {
+                        if let Ok(parsed) = parse_summary_or_meta(&meta) {
+                            let arc = parsed.map(Arc::new);
+                            let has_stats = arc.is_some();
+                            record_daily(meta.clone(), arc.as_deref());
+                            to_store.push((
+                                meta.clone(),
+                                CachedSession {
+                                    len: meta_len,
+                                    modified: meta_mod,
+                                    daily_tokens: arc,
+                                },
+                            ));
+                            if has_stats {
+                                continue;
+                            }
                         }
                     }
                 }
                 let Some((msg_mod, msg_len)) = messages_stamp else {
                     continue;
                 };
-                if let Some(hit) = lookup(&messages, msg_mod, msg_len) {
+                if let Some(hit) = messages_cached {
                     record_daily(messages, hit.as_deref());
                     continue;
                 }
                 let fallback_ts = read(&meta).as_ref().and_then(meta_timestamp);
                 if let Some(parsed) = parse_messages_jsonl(&messages, fallback_ts, msg_mod) {
                     let arc = Arc::new(parsed);
-                    store(messages.clone(), msg_mod, msg_len, Some(arc.clone()));
-                    record_daily(messages, Some(arc.as_ref()));
+                    record_daily(messages.clone(), Some(arc.as_ref()));
+                    to_store.push((
+                        messages,
+                        CachedSession {
+                            len: msg_len,
+                            modified: msg_mod,
+                            daily_tokens: Some(arc),
+                        },
+                    ));
                 }
             }
         }
     }
 
-    cache_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
+    {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, entry) in to_store {
+            cache.insert(path, entry);
+        }
+        cache.retain(|p, _| !p.starts_with(&sessions_root) || active.contains(p));
+    }
     summary
 }
 
@@ -571,9 +653,10 @@ mod tests {
         std::fs::write(
             legacy_msgs.join("messages.jsonl"),
             format!(
-                "{}\n{}\n",
+                "{}\n{}\n{}\n",
                 json!({"role": "user", "content": "hi"}),
-                json!({"role": "assistant", "usage": {"prompt_tokens": 30, "completion_tokens": 5}})
+                json!({"role": "assistant", "usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+                json!({"role": "assistant", "usage": {"inputTokens": 7, "outputTokens": 3}})
             ),
         )
         .unwrap();

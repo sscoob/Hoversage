@@ -10,6 +10,7 @@ use std::{
 };
 
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RECENT_FILES: usize = 4096;
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -58,6 +59,11 @@ impl<T> LogCache<T> {
                     stamps.push(stamp);
                 }
             }
+        }
+        if stamps.len() > MAX_RECENT_FILES {
+            stamps.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
+            stamps.truncate(MAX_RECENT_FILES);
+            seen_paths = stamps.iter().map(|s| s.path.clone()).collect();
         }
         if stamps.is_empty() {
             let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,17 +125,38 @@ impl<T> LogCache<T> {
 }
 
 pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
-    let mut files = Vec::new();
-    let mut seen_dirs = HashSet::new();
-    let mut seen_files = HashSet::new();
-    if let Ok(canon) = fs::canonicalize(root) {
-        seen_dirs.insert(canon);
-    }
-    let mut dirs = vec![(root.to_path_buf(), depth, false)];
+    let mut files: Vec<FileStamp> = Vec::new();
+    let mut visited_raw_dirs: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut has_symlink = false;
+    let mut dirs = vec![(root.to_path_buf(), depth)];
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    while let Some((dir, levels, via_symlink)) = dirs.pop() {
+
+    let activate_canonical = |has_symlink: &mut bool,
+                              visited_raw_dirs: &mut Vec<PathBuf>,
+                              seen_dirs: &mut HashSet<PathBuf>,
+                              seen_files: &mut HashSet<PathBuf>,
+                              files: &[FileStamp]| {
+        if *has_symlink {
+            return;
+        }
+        *has_symlink = true;
+        for d in visited_raw_dirs.drain(..) {
+            if let Ok(c) = fs::canonicalize(&d) {
+                seen_dirs.insert(c);
+            }
+        }
+        for f in files {
+            if let Ok(c) = fs::canonicalize(&f.path) {
+                seen_files.insert(c);
+            }
+        }
+    };
+
+    while let Some((dir, levels)) = dirs.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -140,27 +167,42 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
             let path = entry.path();
             let is_symlink = kind.is_symlink();
             if (kind.is_dir() || (is_symlink && path.is_dir())) && levels > 0 {
-                let next_via_symlink = via_symlink || is_symlink;
-                if next_via_symlink {
+                if is_symlink {
+                    activate_canonical(
+                        &mut has_symlink,
+                        &mut visited_raw_dirs,
+                        &mut seen_dirs,
+                        &mut seen_files,
+                        &files,
+                    );
+                }
+                if has_symlink {
                     let Ok(canon) = fs::canonicalize(&path) else {
                         continue;
                     };
                     if !seen_dirs.insert(canon) {
                         continue;
                     }
-                } else if let Ok(canon) = fs::canonicalize(&path) {
-                    if !seen_dirs.insert(canon) {
-                        continue;
-                    }
+                } else {
+                    visited_raw_dirs.push(path.clone());
                 }
-                dirs.push((path, levels - 1, next_via_symlink));
+                dirs.push((path, levels - 1));
             } else if (kind.is_file() || (is_symlink && path.is_file()))
                 && path
                     .extension()
                     .and_then(|v| v.to_str())
                     .is_some_and(|v| v.eq_ignore_ascii_case("jsonl"))
             {
-                if (via_symlink || is_symlink)
+                if is_symlink {
+                    activate_canonical(
+                        &mut has_symlink,
+                        &mut visited_raw_dirs,
+                        &mut seen_dirs,
+                        &mut seen_files,
+                        &files,
+                    );
+                }
+                if has_symlink
                     && fs::canonicalize(&path)
                         .ok()
                         .is_some_and(|canon| !seen_files.insert(canon))
@@ -182,6 +224,9 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
         }
     }
     files.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
+    if files.len() > MAX_RECENT_FILES {
+        files.truncate(MAX_RECENT_FILES);
+    }
     files
 }
 

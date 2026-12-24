@@ -102,7 +102,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
             }
             let Ok(modified) = meta.modified() else { continue };
             let len = meta.len();
-            if modified < cutoff || len > MAX_CHAT_FILE_BYTES {
+            if modified < cutoff || len == 0 || len > MAX_CHAT_FILE_BYTES {
                 continue;
             }
             stamps.push((path, len, modified));
@@ -112,9 +112,9 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
         stamps.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
         stamps.truncate(MAX_CACHED_CHATS);
     }
-    let active: HashSet<PathBuf> = stamps.iter().map(|(p, _, _)| p.clone()).collect();
 
     let cache_lock = CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut active = HashSet::with_capacity(stamps.len());
     let mut hits = Vec::with_capacity(stamps.len());
     let mut to_parse = Vec::new();
     {
@@ -124,6 +124,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
                 .get(&path)
                 .filter(|c| c.len == len && c.modified == modified)
             {
+                active.insert(path);
                 hits.push(Arc::clone(hit));
             } else {
                 to_parse.push((path, len, modified));
@@ -135,6 +136,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     for (path, len, modified) in to_parse {
         if let Some(chat) = parse_chat_file(&path, len, modified) {
             let chat = Arc::new(chat);
+            active.insert(path.clone());
             hits.push(Arc::clone(&chat));
             newly_parsed.push((path, chat));
         }
@@ -174,17 +176,19 @@ fn discover_client_roots(
             roots.push(p);
         }
     };
-    if let Some(prefix) = env("NPM_CONFIG_PREFIX")
-        .or_else(|| env("npm_config_prefix"))
-        .filter(|v| !v.is_empty())
-    {
-        push_unique(PathBuf::from(prefix).join("node_modules/@google"));
+    let abs_env = |key: &str| {
+        env(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(prefix) = abs_env("NPM_CONFIG_PREFIX").or_else(|| abs_env("npm_config_prefix")) {
+        push_unique(prefix.join("node_modules/@google"));
     }
     if let Some(data) = data_dir {
         push_unique(data.join("npm/node_modules/@google"));
     }
-    if let Some(pnpm) = env("PNPM_HOME").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(pnpm);
+    if let Some(p) = abs_env("PNPM_HOME") {
         push_unique(p.join("global/5/node_modules/@google"));
         push_unique(p.join("node_modules/@google"));
     }
@@ -193,33 +197,29 @@ fn discover_client_roots(
         push_unique(local.join("Yarn/Data/global/node_modules/@google"));
         push_unique(local.join("Volta/tools/image/packages/@google/gemini-cli/node_modules/@google"));
     }
-    if let Some(bun) = env("BUN_INSTALL").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(bun).join("install/global/node_modules/@google"));
+    if let Some(bun) = abs_env("BUN_INSTALL") {
+        push_unique(bun.join("install/global/node_modules/@google"));
     }
     if let Some(home) = home_dir {
         push_unique(home.join(".bun/install/global/node_modules/@google"));
         push_unique(home.join(".volta/tools/image/packages/@google/gemini-cli/node_modules/@google"));
     }
-    if let Some(volta) = env("VOLTA_HOME").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(volta).join("tools/image/packages/@google/gemini-cli/node_modules/@google"));
+    if let Some(volta) = abs_env("VOLTA_HOME") {
+        push_unique(volta.join("tools/image/packages/@google/gemini-cli/node_modules/@google"));
     }
-    if let Some(fnm) = env("FNM_MULTISHELL_PATH").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(fnm).join("node_modules/@google"));
+    if let Some(fnm) = abs_env("FNM_MULTISHELL_PATH") {
+        push_unique(fnm.join("node_modules/@google"));
     }
-    if let Some(scoop) = env("SCOOP")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir.map(|h| h.join("scoop")))
-    {
+    if let Some(scoop) = abs_env("SCOOP").or_else(|| home_dir.map(|h| h.join("scoop"))) {
         for app in ["nodejs", "nodejs-lts", "gemini-cli"] {
             push_unique(scoop.join("apps").join(app).join("current/node_modules/@google"));
         }
     }
-    if let Some(nvm) = env("NVM_SYMLINK").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(nvm).join("node_modules/@google"));
+    if let Some(nvm) = abs_env("NVM_SYMLINK") {
+        push_unique(nvm.join("node_modules/@google"));
     }
-    if let Some(pf) = env("ProgramFiles").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(pf).join("nodejs/node_modules/@google"));
+    if let Some(pf) = abs_env("ProgramFiles") {
+        push_unique(pf.join("nodejs/node_modules/@google"));
     }
     if let Some(path_var) = env("PATH").filter(|v| !v.is_empty()) {
         for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
@@ -281,10 +281,22 @@ fn client() -> Option<(String, String)> {
             p.extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| matches!(x, "js" | "mjs" | "cjs"))
-                && std::fs::metadata(p)
-                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_CHAT_FILE_BYTES)
         })
-        .find_map(|p| client_from(&std::fs::read_to_string(p).ok()?));
+        .find_map(|p| {
+            use std::io::Read as _;
+            let file = std::fs::File::open(&p).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_CHAT_FILE_BYTES {
+                return None;
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_CHAT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+            if buf.len() as u64 > MAX_CHAT_FILE_BYTES {
+                return None;
+            }
+            let js = String::from_utf8(buf).ok()?;
+            client_from(&js)
+        });
     let mut cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
     match found {
         Some((id, secret)) => {
@@ -468,9 +480,13 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     match call_google(&token, s) {
         Err(EXPIRED) | Err("Account access denied") if !fresh_renew => {
             if let Some(r) = refresh {
-                let (new_tok, _) = renew(a, r, now, true)?;
+                let (new_tok, _) = renew(a, r, Utc::now().timestamp_millis(), true)?;
                 call_google(&new_tok, s).map_err(|e| {
-                    if e == "Account access denied" {
+                    if e == EXPIRED || e == "Account access denied" {
+                        let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.as_ref().is_some_and(|(cr, _, _)| cr == r) {
+                            *cache = None;
+                        }
                         EXPIRED
                     } else {
                         e
@@ -480,7 +496,15 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
                 Err(EXPIRED)
             }
         }
-        Err(EXPIRED) | Err("Account access denied") => Err(EXPIRED),
+        Err(EXPIRED) | Err("Account access denied") => {
+            if let Some(r) = refresh {
+                let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.as_ref().is_some_and(|(cr, _, _)| cr == r) {
+                    *cache = None;
+                }
+            }
+            Err(EXPIRED)
+        }
         r => r,
     }
 }

@@ -473,10 +473,13 @@ impl AppConfig {
     pub(crate) fn from_json_str(raw: &str) -> Self {
         let mut cfg = match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(serde_json::Value::Object(map)) => {
-                let has_preset = map.contains_key("hotkey_preset");
-                let has_legacy = map.contains_key("global_hotkey");
+                let mut has_preset = map.contains_key("hotkey_preset");
+                let mut has_legacy = map.contains_key("global_hotkey");
                 let mut cfg = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone()))
-                    .unwrap_or_else(|_| Self::recover_partial_map(map).unwrap_or_default());
+                    .unwrap_or_else(|_| {
+                        Self::recover_partial_map(map, &mut has_preset, &mut has_legacy)
+                            .unwrap_or_default()
+                    });
                 if !has_preset && !cfg.global_hotkey {
                     cfg.hotkey_preset = HotkeyPreset::Off;
                 } else if has_preset && !has_legacy {
@@ -492,12 +495,18 @@ impl AppConfig {
 
     /// When one field in a saved JSON object is invalid (e.g. an unknown future enum variant),
     /// keep every valid field instead of resetting the entire config to defaults.
-    fn recover_partial_map(mut map: serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+    fn recover_partial_map(
+        mut map: serde_json::Map<String, serde_json::Value>,
+        has_preset: &mut bool,
+        has_legacy: &mut bool,
+    ) -> Option<Self> {
         map.retain(|k, v| {
             let mut single = serde_json::Map::new();
             single.insert(k.clone(), v.clone());
             serde_json::from_value::<Self>(serde_json::Value::Object(single)).is_ok()
         });
+        *has_preset = map.contains_key("hotkey_preset");
+        *has_legacy = map.contains_key("global_hotkey");
         serde_json::from_value(serde_json::Value::Object(map)).ok()
     }
 
@@ -872,6 +881,11 @@ mod tests {
         let future = AppConfig::from_json_str(r#"{"theme":"light","hotkey_preset":"future_v9"}"#);
         assert_eq!(future.theme, ThemeMode::Light);
         assert_eq!(future.effective_hotkey_preset(), HotkeyPreset::CtrlAltH);
+
+        let future_legacy_off =
+            AppConfig::from_json_str(r#"{"global_hotkey":false,"hotkey_preset":"future_v9"}"#);
+        assert!(!future_legacy_off.global_hotkey);
+        assert_eq!(future_legacy_off.effective_hotkey_preset(), HotkeyPreset::Off);
 
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.cycle_hotkey_preset(), HotkeyPreset::CtrlShiftH);

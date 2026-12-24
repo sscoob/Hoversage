@@ -346,10 +346,16 @@ pub(super) fn discover_profiles_with_primary(
                 if !m.enabled {
                     continue;
                 }
+                let effective_dir = m
+                    .home_path
+                    .as_ref()
+                    .filter(|p| p.is_dir())
+                    .cloned()
+                    .unwrap_or(dir);
                 profiles.push(T3Profile {
                     id: m.key.clone(),
                     display_name: m.display_name.clone(),
-                    dir,
+                    dir: effective_dir,
                     is_primary: m.key == primary_key,
                 });
             } else if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {

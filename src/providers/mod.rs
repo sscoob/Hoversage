@@ -66,10 +66,11 @@ fn auth(req: ureq::Request, token: &str, user_agent: &str) -> ureq::Request {
 fn read(path: &Path) -> Option<Value> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+    const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+    if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
         return None;
     }
-    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    serde_json::from_reader(std::io::BufReader::new(file.take(MAX_JSON_BYTES + 1))).ok()
 }
 fn string(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
@@ -193,6 +194,7 @@ fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapsho
 /// Preserves remote API 429 rate-limit backoffs (e.g. Claude) so manual refresh stays polite.
 pub fn clear_transient_backoffs() {
     antigravity::clear_backoff();
+    copilot::clear_backoff();
     kiro::clear_backoff();
 }
 

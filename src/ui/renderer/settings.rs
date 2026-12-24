@@ -383,18 +383,13 @@ impl D2dRenderer {
             &b.text_sec,
         );
         let box_y = sec_y + 22.0;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: PAD_X,
-                top: box_y,
-                right: w - PAD_X,
-                bottom: box_y + box_h,
-            },
-            radiusX: 11.0,
-            radiusY: 11.0,
+        let box_rect = D2D_RECT_F {
+            left: PAD_X,
+            top: box_y,
+            right: w - PAD_X,
+            bottom: box_y + box_h,
         };
-        rt.FillRoundedRectangle(&rr, &b.card);
-        rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+        draw_card_shell(rt, b, pal, box_rect, 0.0, None, 0.0);
 
         for (i, (label, control, action)) in prefs.iter().enumerate() {
             let ry = box_y + i as f32 * SETTINGS_ROW_H;
@@ -405,20 +400,18 @@ impl D2dRenderer {
                 break;
             }
             if i > 0 {
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: PAD_X + 12.0,
-                        y: ry,
-                    },
-                    D2D_POINT_2F {
-                        x: w - PAD_X - 12.0,
-                        y: ry,
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: PAD_X + 12.0,
+                        top: ry,
+                        right: w - PAD_X - 12.0,
+                        bottom: ry + 1.0,
                     },
                     &b.border,
-                    1.0,
-                    None,
                 );
             }
+            let dimmed = !state.config.limit_alerts
+                && matches!(action, UiAction::ToggleAlertSound | UiAction::CycleAlertPreset);
             let row_rect = D2D_RECT_F {
                 left: PAD_X + 1.0,
                 top: ry + 1.0,
@@ -449,7 +442,7 @@ impl D2dRenderer {
                             right: w - PAD_X - 52.0,
                             bottom: ry + SETTINGS_ROW_H,
                         },
-                        &b.text_pri,
+                        if dimmed { &b.text_muted } else { &b.text_pri },
                     );
                     let on_t = self.anim.borrow_mut().scalar(
                         ScalarKey::Toggle(*action),
@@ -463,7 +456,7 @@ impl D2dRenderer {
                         pal,
                         w - PAD_X - 12.0,
                         ry + SETTINGS_ROW_H * 0.5,
-                        on_t,
+                        if dimmed { on_t * 0.25 } else { on_t },
                     );
                 }
                 PrefControl::ProviderToggle { shown, live } => {
@@ -529,7 +522,7 @@ impl D2dRenderer {
                             right: w - PAD_X - 20.0 - pw,
                             bottom: ry + SETTINGS_ROW_H,
                         },
-                        &b.text_pri,
+                        if dimmed { &b.text_muted } else { &b.text_pri },
                     );
                     let pr = D2D_RECT_F {
                         left: w - PAD_X - 12.0 - pw,
@@ -537,13 +530,14 @@ impl D2dRenderer {
                         right: w - PAD_X - 12.0,
                         bottom: ry + SETTINGS_ROW_H - 6.5,
                     };
+                    let use_accent = *accent && !dimmed;
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: pr,
                             radiusX: 6.0,
                             radiusY: 6.0,
                         },
-                        if *accent { &b.accent_bg } else { &b.pill_bg },
+                        if use_accent { &b.accent_bg } else { &b.pill_bg },
                     );
                     if *swatch {
                         rt.FillEllipse(
@@ -566,7 +560,13 @@ impl D2dRenderer {
                             left: pr.left + swatch_pad,
                             ..pr
                         },
-                        if *accent { &b.accent_text } else { &b.text_sec },
+                        if use_accent {
+                            &b.accent_text
+                        } else if dimmed {
+                            &b.text_muted
+                        } else {
+                            &b.text_sec
+                        },
                     );
                 }
             }

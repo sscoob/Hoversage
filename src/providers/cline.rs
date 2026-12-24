@@ -184,13 +184,37 @@ fn scan_standalone_tasks(dir: &Path, today: NaiveDate) -> Option<ProviderSnapsho
     has_data.then_some(probe)
 }
 
+fn parse_week_spend(badge: &str) -> Option<f64> {
+    let raw = badge.strip_prefix('$')?.strip_suffix(" this week")?;
+    raw.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
 fn finish_local_only(
-    real_home: bool,
+    ext_snap: Option<(ProviderSnapshot, bool)>,
     standalone: Option<ProviderSnapshot>,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
-    if real_home {
-        roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s)?;
+    let has_cli_tokens = s.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
+    if let Some((ext, ext_has_data)) = ext_snap {
+        let ext_spend = ext.badge.as_deref().and_then(parse_week_spend);
+        let st_spend = standalone
+            .as_ref()
+            .and_then(|st| st.badge.as_deref())
+            .and_then(parse_week_spend);
+        if ext_has_data || (!has_cli_tokens && standalone.is_none()) {
+            if s.note.is_none() {
+                s.note = ext.note;
+            }
+            if s.badge.is_none() {
+                s.badge = match (ext_spend, st_spend) {
+                    (Some(es), Some(ss)) if es >= 0.005 && ss >= 0.005 => {
+                        Some(format!("${:.2} this week", es + ss))
+                    }
+                    _ => ext.badge,
+                };
+            }
+            s.status = ProviderStatus::Connected;
+        }
     }
     if let Some(st) = standalone {
         if s.note.is_none() {
@@ -203,9 +227,7 @@ fn finish_local_only(
             s.status = ProviderStatus::Connected;
         }
     }
-    if s.status == ProviderStatus::NotDetected
-        && s.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
-    {
+    if s.status == ProviderStatus::NotDetected && has_cli_tokens {
         let sessions = s.local_tokens.as_ref().map_or(0, |t| t.today_sessions);
         s.note = Some(format!("Sessions {sessions} today · local CLI"));
         s.status = ProviderStatus::Connected;
@@ -230,37 +252,25 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         if roo::fetch_extension("saoudrizwan.claude-dev", "Cline", &mut ext).is_ok()
             && ext.status == ProviderStatus::Connected
         {
+            let ext_has_data = ext.local_tokens.as_ref().is_some_and(TokenSummary::has_any)
+                || ext
+                    .badge
+                    .as_deref()
+                    .and_then(parse_week_spend)
+                    .is_some_and(|c| c >= 0.005);
             if let Some(tok) = ext.local_tokens.take() {
                 roo::merge_tokens(&mut s.local_tokens, tok);
             }
-            ext_snap = Some(ext);
+            ext_snap = Some((ext, ext_has_data));
         }
     }
 
     let Some(v) = settings(&dir) else {
-        if let Some(ext) = ext_snap {
-            if s.note.is_none() {
-                s.note = ext.note;
-            }
-            if s.badge.is_none() {
-                s.badge = ext.badge;
-            }
-            s.status = ProviderStatus::Connected;
-        }
-        return finish_local_only(false, standalone, s);
+        return finish_local_only(ext_snap, standalone, s);
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
     let Some(token) = string(&login["accessToken"]).and_then(balance::clean_token) else {
-        if let Some(ext) = ext_snap {
-            if s.note.is_none() {
-                s.note = ext.note;
-            }
-            if s.badge.is_none() {
-                s.badge = ext.badge;
-            }
-            s.status = ProviderStatus::Connected;
-        }
-        return finish_local_only(false, standalone, s);
+        return finish_local_only(ext_snap, standalone, s);
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
     if is_expired(login, Utc::now()) {
@@ -301,12 +311,14 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         }
     })?;
     parse(&data, s)?;
-    if let Some(ext) = ext_snap {
-        if s.note.is_none() {
-            s.note = ext.note;
-        }
-        if s.badge.is_none() {
-            s.badge = ext.badge;
+    if let Some((ext, ext_has_data)) = ext_snap {
+        if ext_has_data {
+            if s.note.is_none() {
+                s.note = ext.note;
+            }
+            if s.badge.is_none() {
+                s.badge = ext.badge;
+            }
         }
     }
     Ok(())

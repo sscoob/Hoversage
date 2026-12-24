@@ -429,7 +429,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                 }
                 let base_label = string(&item["model_name"])
                     .map(str::trim)
-                    .filter(|l| l.len() <= 32)
+                    .filter(|l| !l.is_empty() && l.len() <= 32 && !l.chars().any(char::is_control))
                     .unwrap_or("Coding Plan");
                 let mut label_str = base_label.to_owned();
                 if s.bars.iter().any(|b| b.label == label_str) {

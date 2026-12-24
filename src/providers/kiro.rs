@@ -102,15 +102,15 @@ fn find_kiro_exe(dir: &Path) -> Option<PathBuf> {
 /// Let kiro-cli refresh its own expired login (it owns and rewrites the token).
 fn refresh(dir: &Path) {
     {
-        let mut last = LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let last = LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60)) {
             return;
         }
-        *last = Some(Instant::now());
     }
     let Some(exe) = find_kiro_exe(dir) else {
         return;
     };
+    *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
@@ -126,15 +126,25 @@ fn refresh(dir: &Path) {
     else {
         return;
     };
+    let job = super::antigravity::kill_on_close(&child);
     let start = Instant::now();
+    let mut finished = false;
     while start.elapsed() < Duration::from_secs(15) {
         if let Ok(Some(_)) = child.try_wait() {
-            return;
+            finished = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some(handle) = job {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+    }
+    if !finished {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
@@ -269,7 +279,10 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
                 first(b, &["usageLimitWithPrecision", "usageLimit"]).filter(|l| *l > 0.),
             ) {
                 bonus_idx += 1;
-                let base_label = string(&b["displayName"]).unwrap_or("Bonus");
+                let base_label = string(&b["displayName"])
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && l.len() <= 48 && !l.chars().any(char::is_control))
+                    .unwrap_or("Bonus");
                 let mut label = if bonus_idx == 1 || base_label != "Bonus" {
                     base_label.to_owned()
                 } else {
@@ -301,7 +314,10 @@ fn parse(v: &Value, s: &mut ProviderSnapshot) -> Result<()> {
         let over = first(item, &["currentOveragesWithPrecision", "currentOverages"])
             .unwrap_or(0.)
             .max(0.);
-        let base_name = string(&item["displayNamePlural"]).unwrap_or("Credits");
+        let base_name = string(&item["displayNamePlural"])
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.len() <= 48 && !l.chars().any(char::is_control))
+            .unwrap_or("Credits");
         let name = if main_bars.iter().any(|b| b.label == base_name) {
             format!("{base_name} #{}", main_bars.len() + 1)
         } else {

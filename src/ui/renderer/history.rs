@@ -115,13 +115,23 @@ impl D2dRenderer {
             // Subtle daily average benchmark across the 30-day plot
             if avg > 0 {
                 let avg_h = (102.0 * avg as f32 / max as f32).clamp(4.0, 98.0);
-                let avg_y = (baseline - avg_h).round();
+                let avg_y = (baseline - avg_h).round() + 0.5;
                 let avg_line = b.set_scratch(with_alpha(pal.accent, 0.44));
-                let mut x = left;
-                while x < right {
-                    let seg_r = (x + 5.0).min(right);
-                    rt.FillRectangle(&rect(x, avg_y, seg_r, avg_y + 1.0), avg_line);
-                    x += 9.0;
+                if let Some(stroke) = &self.dash_stroke {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: left, y: avg_y },
+                        D2D_POINT_2F { x: right, y: avg_y },
+                        avg_line,
+                        1.0,
+                        stroke,
+                    );
+                } else {
+                    let mut x = left;
+                    while x < right {
+                        let seg_r = (x + 5.0).min(right);
+                        rt.FillRectangle(&rect(x, avg_y - 0.5, seg_r, avg_y + 0.5), avg_line);
+                        x += 9.0;
+                    }
                 }
             }
         }
@@ -201,11 +211,12 @@ impl D2dRenderer {
                 &b.text_muted,
             );
         }
+        let today_w = self.measure_text_width("Today", &self.fmt_small).ceil();
         self.draw_text(
             rt,
             "Today",
             &self.fmt_small,
-            rect(right - 36.0, baseline + 2.0, right, baseline + 20.0),
+            rect((right - today_w - 2.0).max(left + 84.0), baseline + 2.0, right, baseline + 20.0),
             &b.text_muted,
         );
         rt.FillRectangle(&rect(left, top + 168.0, right, top + 169.0), &b.border);

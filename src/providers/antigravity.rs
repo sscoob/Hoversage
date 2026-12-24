@@ -549,10 +549,17 @@ fn ls_quota(
     expected_email: Option<&str>,
     s: &mut ProviderSnapshot,
 ) -> bool {
+    let clean_csrf = match csrf {
+        Some(raw) => match balance::clean_token(raw) {
+            Some(tok) => Some(tok),
+            None => return false,
+        },
+        None => None,
+    };
     let rpc = |method, body| {
         let url = format!("http://{addr}/exa.language_server_pb.LanguageServerService/{method}");
         let mut req = a.post(&url).timeout(Duration::from_secs(4));
-        if let Some(csrf) = csrf.and_then(balance::clean_token) {
+        if let Some(csrf) = clean_csrf {
             req = req.set("x-codeium-csrf-token", csrf);
         }
         capped_response(req.send_json(body))
@@ -574,7 +581,11 @@ fn ls_quota(
         return false;
     }
     s.bars = bars;
-    s.status = ProviderStatus::Connected;
+    s.status = if s.bars.iter().all(|b| b.used_percent >= 100.0) {
+        ProviderStatus::RateLimited
+    } else {
+        ProviderStatus::Connected
+    };
     if let Some(status) = status {
         let user = &status["userStatus"];
         s.plan = string(&user["userTier"]["name"])
@@ -588,7 +599,24 @@ fn is_daemon_discovery_file(name: &str) -> bool {
     (name.starts_with("hub_") || name.starts_with("cli_")) && name.ends_with(".json")
 }
 
-fn find_pid_hub_file(daemon_dir: &Path, pid: u32) -> Option<(PathBuf, Hub)> {
+fn snapshot_daemon_files(daemon_dir: &Path) -> HashMap<std::ffi::OsString, Option<std::time::SystemTime>> {
+    let Ok(dir) = fs::read_dir(daemon_dir) else {
+        return HashMap::new();
+    };
+    dir.flatten()
+        .filter(|f| is_daemon_discovery_file(&f.file_name().to_string_lossy()))
+        .map(|f| {
+            let mtime = f.metadata().and_then(|m| m.modified()).ok();
+            (f.file_name(), mtime)
+        })
+        .collect()
+}
+
+fn find_pid_hub_file(
+    daemon_dir: &Path,
+    pid: u32,
+    pre_existing: &HashMap<std::ffi::OsString, Option<std::time::SystemTime>>,
+) -> Option<(PathBuf, Hub)> {
     let dir = fs::read_dir(daemon_dir).ok()?;
     let mut files: Vec<_> = dir
         .flatten()
@@ -596,6 +624,13 @@ fn find_pid_hub_file(daemon_dir: &Path, pid: u32) -> Option<(PathBuf, Hub)> {
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     for file in files {
+        let name = file.file_name();
+        let mtime = file.metadata().and_then(|m| m.modified()).ok();
+        if let Some(prev_mtime) = pre_existing.get(&name) {
+            if *prev_mtime == mtime {
+                continue;
+            }
+        }
         let path = file.path();
         let Some(hub) = read(&path).and_then(|v| serde_json::from_value::<Hub>(v).ok()) else {
             continue;
@@ -822,6 +857,8 @@ fn spawn_agy_quota(
             .env_remove("SSH_TTY");
     }
 
+    let daemon_dir = gemini_dir.join(app_data_dir).join("daemon");
+    let pre_existing_hubs = snapshot_daemon_files(&daemon_dir);
     let child = cmd.spawn().ok()?;
     let job = kill_on_close(&child);
     let mut h = Headless { child, _job: job };
@@ -836,7 +873,6 @@ fn spawn_agy_quota(
         ).as_bytes())
         .ok()?;
     stdin.flush().ok()?;
-    let daemon_dir = gemini_dir.join(app_data_dir).join("daemon");
     let mut own_hub_file: Option<PathBuf> = None;
     let mut found = None;
     let start = std::time::Instant::now();
@@ -847,7 +883,7 @@ fn spawn_agy_quota(
             break;
         }
         // agy 1.6.1+ writes `<gemini_dir>/<app_data_dir>/daemon/cli_<port>.json` with a mandatory CSRF token.
-        if let Some((path, hub)) = find_pid_hub_file(&daemon_dir, pid) {
+        if let Some((path, hub)) = find_pid_hub_file(&daemon_dir, pid, &pre_existing_hubs) {
             own_hub_file = Some(path);
             let addr = format!("127.0.0.1:{}", hub.http_port);
             let csrf = (!hub.csrf_token.is_empty()).then_some(hub.csrf_token.as_str());
@@ -1010,13 +1046,14 @@ fn gemini_5h(data: &Value) -> Option<UsageBar> {
 fn summary_bars(data: &Value) -> Vec<UsageBar> {
     let mut bars = Vec::new();
     for group in data["groups"].as_array().into_iter().flatten() {
-        let Some(name) = string(&group["displayName"]) else {
+        let Some(name) = string(&group["displayName"]).map(str::trim) else {
             continue;
         };
         let family = match name {
             "Gemini Models" => "Gemini",
             "Claude and GPT models" => "Claude & GPT",
-            other => other,
+            other if !other.is_empty() && other.len() <= 48 && !other.chars().any(char::is_control) => other,
+            _ => "Quota",
         };
         let Some(buckets) = group["buckets"].as_array() else {
             continue;
@@ -1108,7 +1145,11 @@ fn load(
         if s.bars.is_empty() {
             return Err("Antigravity quota summary unavailable");
         }
-        s.status = ProviderStatus::Connected;
+        s.status = if s.bars.iter().all(|b| b.used_percent >= 100.0) {
+            ProviderStatus::RateLimited
+        } else {
+            ProviderStatus::Connected
+        };
         return Ok(());
     }
     let quota = post("retrieveUserQuota", body.clone())?;
@@ -1134,7 +1175,11 @@ fn load(
     if s.bars.is_empty() {
         return Err("Google quota unavailable");
     }
-    s.status = ProviderStatus::Connected;
+    s.status = if s.bars.iter().all(|b| b.used_percent >= 100.0) {
+        ProviderStatus::RateLimited
+    } else {
+        ProviderStatus::Connected
+    };
     Ok(())
 }
 struct Pool {
@@ -1557,13 +1602,45 @@ mod tests {
         )
         .unwrap();
 
-        let (path, hub) = find_pid_hub_file(&root, 3333).expect("matches live cli discovery");
+        let empty = HashMap::new();
+        let (path, hub) = find_pid_hub_file(&root, 3333, &empty).expect("matches live cli discovery");
         assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("cli_56093.json"));
         assert_eq!(hub.http_port, 56093);
         assert_eq!(hub.csrf_token, "tok-live");
-        assert!(find_pid_hub_file(&root, 2222).is_none());
-        assert!(find_pid_hub_file(&root, 9999).is_none());
+        assert!(find_pid_hub_file(&root, 2222, &empty).is_none());
+        assert!(find_pid_hub_file(&root, 9999, &empty).is_none());
+        // Pre-existing unchanged discovery files from a prior PID are rejected.
+        let pre = snapshot_daemon_files(&root);
+        assert!(find_pid_hub_file(&root, 3333, &pre).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exhausted_quota_sets_rate_limited_and_sanitizes_group_labels() {
+        let mut s = snapshot(ProviderId::Antigravity);
+        load(&mut s, |method, _| match method {
+            "loadCodeAssist" => Ok(json!({
+                "currentTier": {"name": "Google AI Pro"},
+                "cloudaicompanionProject": "proj-1"
+            })),
+            "retrieveUserQuotaSummary" => Ok(json!({
+                "groups": [
+                    {
+                        "displayName": "Bad\nName",
+                        "buckets": [{"window": "5h", "remainingFraction": 0.0}]
+                    },
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [{"window": "5h", "remainingFraction": 0.0}]
+                    }
+                ]
+            })),
+            _ => Err(INVALID),
+        })
+        .unwrap();
+        assert_eq!(s.status, ProviderStatus::RateLimited);
+        assert_eq!(s.bars[0].label, "Quota · 5h");
+        assert_eq!(s.bars[1].label, "Gemini · 5h");
     }
 
     #[test]

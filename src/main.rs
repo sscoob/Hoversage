@@ -149,16 +149,26 @@ impl CliArgs {
         if parsed.install_shortcut && parsed.uninstall_shortcut {
             return Err("--install-shortcut cannot be combined with --uninstall-shortcut.".into());
         }
+        let has_app_flag =
+            parsed.start_in_tray || parsed.open || parsed.keep_open || parsed.reduced_motion;
         if parsed.quit
             && (parsed.wants_cli_report()
                 || parsed.install_shortcut
                 || parsed.uninstall_shortcut
-                || parsed.start_in_tray
-                || parsed.open
-                || parsed.keep_open
-                || parsed.reduced_motion)
+                || has_app_flag)
         {
             return Err("--quit cannot be combined with other action or report options.".into());
+        }
+        if (parsed.install_shortcut || parsed.uninstall_shortcut)
+            && (parsed.wants_cli_report() || has_app_flag)
+        {
+            return Err(
+                "--install-shortcut/--uninstall-shortcut cannot be combined with report or window options."
+                    .into(),
+            );
+        }
+        if parsed.wants_cli_report() && has_app_flag {
+            return Err("CLI report options cannot be combined with GUI launch options.".into());
         }
         if parsed.out.is_some() && parsed.watch.is_some() {
             return Err("--out cannot be combined with --watch.".into());
@@ -210,14 +220,20 @@ fn watch_interval(value: &str) -> Result<u64, String> {
 }
 
 fn attach_parent_console() {
-    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileType, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+    };
     use windows::Win32::System::Console::{
         GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
     unsafe {
         let saved: [_; 2] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|kind| {
             let handle = GetStdHandle(kind).ok().filter(|&h| {
-                !h.is_invalid() && matches!(GetFileType(h), FILE_TYPE_PIPE | FILE_TYPE_DISK)
+                !h.is_invalid()
+                    && matches!(
+                        GetFileType(h),
+                        FILE_TYPE_PIPE | FILE_TYPE_DISK | FILE_TYPE_CHAR
+                    )
             });
             (kind, handle)
         });
@@ -431,6 +447,8 @@ fn main() {
 
     if cli.quit {
         if !tray::request_quit() {
+            attach_parent_console();
+            eprintln!("Timed out waiting for Hoversage to exit.");
             std::process::exit(1);
         }
         return;
@@ -763,6 +781,8 @@ mod tests {
             .unwrap_err()
             .contains("--watch"));
         assert!(CliArgs::parse(["--install-shortcut", "--uninstall-shortcut"]).is_err());
+        assert!(CliArgs::parse(["--install-shortcut", "--summary"]).is_err());
+        assert!(CliArgs::parse(["--summary", "--tray"]).is_err());
         assert!(CliArgs::parse(["--quit", "--summary"]).is_err());
         assert!(CliArgs::parse(["--history", "-j"]).is_err());
         let cli = CliArgs::parse(["--history", "--provider", "work"]).unwrap();

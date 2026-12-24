@@ -179,9 +179,11 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         if roo::fetch_extension("kilocode.kilo-code", "Kilo", &mut ext).is_ok()
             && ext.status == ProviderStatus::Connected
         {
+            let ext_has_week_tokens = ext.local_tokens.as_ref().is_some_and(|t| t.week_tokens > 0);
             let ext_has_tokens = ext.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
             let ext_spend = ext.badge.as_deref().and_then(parse_week_spend);
             let ext_has_spend = ext_spend.is_some_and(|c| c >= 0.005);
+            let db_week_tokens = s.local_tokens.as_ref().map_or(0, |t| t.week_tokens);
             let db_has_tokens = s.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
             let db_spend = s.badge.as_deref().and_then(parse_week_spend);
 
@@ -191,6 +193,7 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
             if let (Some(ds), Some(es)) = (db_spend, ext_spend.filter(|c| *c >= 0.005)) {
                 s.badge = Some(format!("${:.2} this week", ds + es));
             } else if (!db_has_tokens && (ext_has_tokens || ext_has_spend))
+                || (db_week_tokens == 0 && (ext_has_week_tokens || ext_has_spend))
                 || (s.badge.is_none() && ext_has_spend)
             {
                 s.badge = ext.badge;

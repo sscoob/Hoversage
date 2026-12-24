@@ -86,6 +86,17 @@ fn gh_cache() -> &'static Mutex<Option<GhTokenCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+pub(super) fn clear_backoff() {
+    *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenSource {
+    Env,
+    OAuthFile,
+    GhCli,
+}
+
 fn spawn_gh_token() -> Option<String> {
     let gh = find_gh_exe()?;
     let mut cmd = Command::new(gh);
@@ -166,11 +177,11 @@ fn gh_token_cached(force_refresh: bool) -> Option<String> {
     fetched
 }
 
-fn token_with_source(home: &Path) -> Option<(String, bool)> {
+fn token_with_source(home: &Path) -> Option<(String, TokenSource)> {
     for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = env::var(var) {
             if let Some(clean) = balance::clean_token(&value) {
-                return Some((clean.to_owned(), false));
+                return Some((clean.to_owned(), TokenSource::Env));
             }
         }
     }
@@ -182,15 +193,15 @@ fn token_with_source(home: &Path) -> Option<(String, bool)> {
     for dir in dirs.into_iter().flatten() {
         for file in ["apps.json", "hosts.json"] {
             if let Some(value) = read(&dir.join(file)).as_ref().and_then(stored_token) {
-                return Some((value.into(), false));
+                return Some((value.into(), TokenSource::OAuthFile));
             }
         }
     }
-    gh_token_cached(false).map(|t| (t, true))
+    gh_token_cached(false).map(|t| (t, TokenSource::GhCli))
 }
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let Some((token, from_gh)) = token_with_source(home) else {
+    let Some((token, source)) = token_with_source(home) else {
         return Ok(());
     };
     let call = |tok: &str| {
@@ -204,12 +215,25 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         )
     };
     let data = match call(&token) {
-        Err("Account access denied") if from_gh => {
+        Err("Account access denied") if source == TokenSource::GhCli => {
             if let Some(fresh) = gh_token_cached(true).filter(|t| t != &token) {
-                call(&fresh)?
+                match call(&fresh) {
+                    Ok(v) => v,
+                    Err("Account access denied") => {
+                        *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(GhTokenCache::FailedAt(Instant::now()));
+                        return Err(EXPIRED);
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
-                return Err("Account access denied");
+                *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(GhTokenCache::FailedAt(Instant::now()));
+                return Err(EXPIRED);
             }
+        }
+        Err("Account access denied") if source == TokenSource::OAuthFile => {
+            return Err(EXPIRED);
         }
         other => other?,
     };

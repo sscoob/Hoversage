@@ -125,7 +125,7 @@ impl UsageBar {
 
     pub fn pace_label(&self, provider: ProviderId, now: DateTime<Utc>) -> Option<String> {
         let secs = self.projected_exhaustion_secs(provider, now)?;
-        let minutes = ((secs + 30) / 60).max(1);
+        let minutes = (secs.saturating_add(30) / 60).max(1);
         Some(format!("~{}h {}m at pace", minutes / 60, minutes % 60))
     }
 

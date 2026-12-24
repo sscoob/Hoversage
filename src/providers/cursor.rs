@@ -70,7 +70,13 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
         let legacy = get(a.get("https://cursor.com/api/usage").query("user", &id));
         match legacy {
             Ok(v) => parse_requests(s, &v, parse_reset(&summary["billingCycleEnd"])),
-            Err(err) if s.plan.is_none() => return Err(err),
+            Err(err) if s.plan.is_none() => {
+                return Err(if err == "Account access denied" {
+                    EXPIRED
+                } else {
+                    err
+                });
+            }
             _ => {}
         }
     }

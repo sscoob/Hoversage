@@ -1,6 +1,6 @@
 use crate::autostart;
 use crate::config::{AppConfig, HotkeyPreset, PercentDisplay, SortOrder, ThemeMode, TokenPeriod};
-use crate::icon::{create_tray_icon, create_window_icon, fill_for, IconFrame};
+use crate::icon::{create_tray_icon, create_window_icon, fill_for, IconFrame, IconFrameKey};
 use crate::providers;
 use crate::report_text;
 use crate::shortcut;
@@ -40,36 +40,38 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2,
+    VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
     NIIF_NOSOUND, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EndMenu, FindWindowW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowExW, FindWindowW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HTBOTTOM,
-    HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    IDC_SIZENS, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONEXCLAMATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    HMENU, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVING, WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
-    WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, GetSystemMetrics,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HMENU,
+    HTBOTTOM, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, IDC_SIZENS, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONEXCLAMATION, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCREATE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_POWERBROADCAST, WM_PRINTCLIENT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 const CLASS_NAME: PCWSTR = w!("HoversageFlyoutWindow");
@@ -92,7 +94,7 @@ const TIMER_OPACITY_ID: usize = 7;
 const HOTKEY_TOGGLE_ID: i32 = 1;
 
 const RELEASES_URL: &str = "https://github.com/sscoob/Hoversage/releases/latest";
-const ICON_FRAME_MS: u32 = 40;
+const ICON_FRAME_MS: u32 = 68;
 
 /// Where to place the window when sizing it.
 #[derive(Clone, Copy)]
@@ -347,9 +349,10 @@ struct AppState {
     card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     tracking_mouse: bool,
     syncing_style: bool,
+    hiding: bool,
     sizing_start_h_dip: Option<f32>,
     tray_icon: Option<HICON>,
-    last_tray_icon_frame: Option<IconFrame>,
+    last_tray_icon_frame: Option<IconFrameKey>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
     last_win_icon_key: Option<(crate::config::AccentColor, u8, u8)>,
@@ -420,8 +423,8 @@ impl AppState {
                 std::mem::size_of_val(&dark) as u32,
             );
             let border_color: COLORREF = match self.config.theme {
-                ThemeMode::Dark => COLORREF(0x002C2626),
-                ThemeMode::Light => COLORREF(0x00E8E2E2),
+                ThemeMode::Dark => COLORREF(0x00322F2F),
+                ThemeMode::Light => COLORREF(0x00DFDADA),
             };
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
@@ -537,8 +540,14 @@ impl AppState {
         if self.last_win_icon_key == Some(key) {
             return;
         }
-        let big = create_window_icon(48, self.config.accent, peak);
-        let small = create_window_icon(16, self.config.accent, peak);
+        let (big_sz, small_sz) = unsafe {
+            (
+                GetSystemMetrics(SM_CXICON).clamp(16, 64),
+                GetSystemMetrics(SM_CXSMICON).clamp(16, 32),
+            )
+        };
+        let big = create_window_icon(big_sz, self.config.accent, peak);
+        let small = create_window_icon(small_sz, self.config.accent, peak);
         if big.is_some() && small.is_some() {
             self.last_win_icon_key = Some(key);
         }
@@ -821,15 +830,16 @@ impl AppState {
         self.icon_timer_on = active;
         let needs_add = add_new || !self.tray_added;
         let include_tip = with_tip || needs_add;
+        let frame_key = frame.key();
         let icon_changed =
-            needs_add || self.tray_icon.is_none() || self.last_tray_icon_frame != Some(frame);
+            needs_add || self.tray_icon.is_none() || self.last_tray_icon_frame != Some(frame_key);
         if !icon_changed && !include_tip {
             return;
         }
         let old_icon = if icon_changed {
             let new_icon = create_tray_icon(frame);
             if new_icon.is_some() {
-                self.last_tray_icon_frame = Some(frame);
+                self.last_tray_icon_frame = Some(frame_key);
                 std::mem::replace(&mut self.tray_icon, new_icon)
             } else {
                 None
@@ -898,12 +908,16 @@ impl AppState {
             if let Some(ic) = self.tray_icon.take() {
                 let _ = DestroyIcon(ic);
             }
+            self.last_tray_icon_frame = None;
             if let Some(ic) = self.win_icon_big.take() {
+                let _ = SendMessageW(self.hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(0));
                 let _ = DestroyIcon(ic);
             }
             if let Some(ic) = self.win_icon_small.take() {
+                let _ = SendMessageW(self.hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(0));
                 let _ = DestroyIcon(ic);
             }
+            self.last_win_icon_key = None;
         }
     }
 
@@ -1092,6 +1106,7 @@ impl AppState {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(self.hwnd);
+                SetTimer(self.hwnd, TIMER_TICK_ID, 30_000, None);
             }
             self.position_and_resize(Place::Keep, false);
             self.apply_opacity();
@@ -1117,24 +1132,25 @@ impl AppState {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+            SetTimer(self.hwnd, TIMER_TICK_ID, 30_000, None);
         }
         self.apply_opacity();
         self.request_repaint();
     }
 
     fn hide_popup(&mut self) {
-        if self.keep_open {
+        if self.keep_open || self.hiding {
             return;
         }
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+        self.hiding = true;
         self.tracking_mouse = false;
         self.hover_point = None;
-        if self.pressed_action.take().is_some() {
-            unsafe {
+        self.pressed_action = None;
+        unsafe {
+            if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.focused_action = None;
         self.pending_focus_scroll = None;
@@ -1144,6 +1160,7 @@ impl AppState {
         self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
         self.flash = None;
+        self.kill_timer(TIMER_TICK_ID);
         self.kill_timer(TIMER_FLASH_ID);
         self.set_anim_interval(0);
         if self.opacity_timer_on {
@@ -1152,6 +1169,7 @@ impl AppState {
         }
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~4 MB)
         self.renderer.discard_target();
+        self.hiding = false;
     }
 
     fn minimize_window(&mut self) {
@@ -1369,12 +1387,14 @@ impl AppState {
                 && self.scroll_y < max_scroll - 0.5
             {
                 self.scroll_by(step);
+                self.renderer.snap_scroll(self.scroll_y);
                 self.pending_focus_scroll = Some(false);
                 self.request_repaint();
                 return;
             }
             if reverse && current == Some(self.body_zones.start) && self.scroll_y > 0.5 {
                 self.scroll_by(-step);
+                self.renderer.snap_scroll(self.scroll_y);
                 self.pending_focus_scroll = Some(true);
                 self.request_repaint();
                 return;
@@ -1727,7 +1747,17 @@ impl AppState {
                 let mut needs_fetch = false;
                 if self.config.hidden_providers.contains(&pid) {
                     self.config.hidden_providers.remove(&pid);
-                    if !self.report.providers.iter().any(|p| p.id == pid) {
+                    let now = Utc::now();
+                    let mut found_any = false;
+                    for p in self.report.providers.iter().filter(|p| p.id == pid) {
+                        found_any = true;
+                        if matches!(p.status, ProviderStatus::NotDetected | ProviderStatus::Stale)
+                            || (now - p.fetched_at).num_seconds() > 60
+                        {
+                            needs_fetch = true;
+                        }
+                    }
+                    if !found_any {
                         needs_fetch = true;
                     }
                 } else {
@@ -1829,7 +1859,19 @@ impl AppState {
             }
             UiAction::SaveRename => self.finish_rename(true),
             UiAction::CancelRename => self.finish_rename(false),
-            UiAction::OpenSearch | UiAction::FocusFilter => {
+            UiAction::OpenSearch => {
+                self.filter_high_surrogate = None;
+                self.suppress_next_filter_char = false;
+                if self.filter_active || !self.filter_query.is_empty() || self.hot_only {
+                    self.filter_active = false;
+                    self.filter_query.clear();
+                    self.hot_only = false;
+                } else {
+                    self.filter_active = true;
+                }
+                self.update_filter();
+            }
+            UiAction::FocusFilter => {
                 self.filter_high_surrogate = None;
                 self.filter_active = true;
                 self.suppress_next_filter_char = false;
@@ -1932,9 +1974,9 @@ impl AppState {
                 } else if outcome.ambient {
                     40
                 } else if outcome.caret_blink {
-                    500
+                    outcome.next_wake_ms.map_or(500, |w| w.min(500))
                 } else {
-                    0
+                    outcome.next_wake_ms.unwrap_or(0)
                 };
                 self.set_anim_interval(ms);
             } else {
@@ -1960,14 +2002,20 @@ impl AppState {
 pub fn request_quit() -> bool {
     unsafe {
         let replace_msg = RegisterWindowMessageW(REPLACE_MSG_NAME);
-        let Some(existing) = FindWindowW(CLASS_NAME, None)
-            .ok()
-            .filter(|h| !h.0.is_null())
-        else {
+        let mut found_any = false;
+        let mut prev = HWND::default();
+        while let Ok(existing) = FindWindowExW(None, prev, CLASS_NAME, None) {
+            if existing.0.is_null() {
+                break;
+            }
+            found_any = true;
+            if replace_msg != 0 {
+                let _ = PostMessageW(existing, replace_msg, WPARAM(0), LPARAM(0));
+            }
+            prev = existing;
+        }
+        if !found_any {
             return true;
-        };
-        if replace_msg != 0 {
-            let _ = PostMessageW(existing, replace_msg, WPARAM(0), LPARAM(0));
         }
         for _ in 0..30 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2032,6 +2080,11 @@ pub fn run(options: RunOptions) -> Result<(), String> {
                 if running {
                     if options.open_on_start {
                         if let Some(existing) = existing {
+                            let mut pid = 0u32;
+                            GetWindowThreadProcessId(existing, Some(&mut pid));
+                            if pid != 0 {
+                                let _ = AllowSetForegroundWindow(pid);
+                            }
                             let _ =
                                 PostMessageW(existing, WM_APP_SHOW_POPUP, WPARAM(0), LPARAM(0));
                         }
@@ -2150,6 +2203,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             card_bounds: Vec::new(),
             tracking_mouse: false,
             syncing_style: false,
+            hiding: false,
             sizing_start_h_dip: None,
             tray_icon: None,
             last_tray_icon_frame: None,
@@ -2203,7 +2257,6 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             app.add_or_update_tray(true);
             app.sync_hotkey(false);
             app.reset_refresh_timer();
-            SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
             app.trigger_refresh(false);
 
             if options.open_on_start {
@@ -2246,6 +2299,29 @@ use card_menu::{card_at, card_menu, track_card_menu, PopupMenu};
 use card_menu::{build_card_menu, card_command};
 
 unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+            if !ptr.is_null() {
+                (*ptr).remove_tray();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(1);
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -2299,6 +2375,7 @@ unsafe extern "system" fn wnd_proc(
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
                 state.tracking_mouse = false;
+                state.kill_timer(TIMER_TICK_ID);
                 if state.opacity_timer_on {
                     state.kill_timer(TIMER_OPACITY_ID);
                     state.opacity_timer_on = false;
@@ -2306,6 +2383,9 @@ unsafe extern "system" fn wnd_proc(
                 state.set_anim_interval(0);
                 state.renderer.discard_target();
             } else {
+                if IsWindowVisible(hwnd).as_bool() {
+                    SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
+                }
                 state.request_repaint();
             }
             LRESULT(0)
@@ -2485,7 +2565,8 @@ unsafe extern "system" fn wnd_proc(
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
                 state.last_deactivated_at = Some(Instant::now());
-                if state.pressed_action.take().is_some() {
+                state.pressed_action = None;
+                if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
                 if state.config.auto_hide_on_blur {
@@ -2762,11 +2843,66 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.tracking_mouse = false;
-            state.hover_point = None;
-            state.pressed_action = None;
-            state.apply_opacity();
-            state.request_repaint();
+            let still_in_window = {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                GetCursorPos(&mut pt).is_ok()
+                    && GetWindowRect(hwnd, &mut rc).is_ok()
+                    && pt.x >= rc.left
+                    && pt.x < rc.right
+                    && pt.y >= rc.top
+                    && pt.y < rc.bottom
+            };
+            if !still_in_window {
+                state.tracking_mouse = false;
+                state.hover_point = None;
+                state.apply_opacity();
+                state.request_repaint();
+            }
+            LRESULT(0)
+        }
+        WM_NCMOUSEMOVE => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let scale = state.dpi() / 96.0;
+            let dip = (pt.x as f32 / scale, pt.y as f32 / scale);
+            let moved = state.hover_point.replace(dip) != Some(dip);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            if !state.tracking_mouse {
+                state.tracking_mouse = true;
+                state.apply_opacity();
+            }
+            if moved {
+                state.request_repaint();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCMOUSELEAVE => {
+            let still_in_window = {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                GetCursorPos(&mut pt).is_ok()
+                    && GetWindowRect(hwnd, &mut rc).is_ok()
+                    && pt.x >= rc.left
+                    && pt.x < rc.right
+                    && pt.y >= rc.top
+                    && pt.y < rc.bottom
+            };
+            if !still_in_window {
+                state.tracking_mouse = false;
+                state.hover_point = None;
+                state.apply_opacity();
+                state.request_repaint();
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -2845,7 +2981,7 @@ unsafe extern "system" fn wnd_proc(
             let (x, y) = dip_point(hwnd, lparam);
             let clicked = state.hit_test_action(x, y).map(|(_, a)| a);
             let pressed = state.pressed_action.take();
-            if pressed.is_some() {
+            if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
             if let Some(action) = clicked.filter(|action| pressed == Some(*action)) {
@@ -2853,6 +2989,22 @@ unsafe extern "system" fn wnd_proc(
                     && !matches!(action, UiAction::FocusRename | UiAction::SaveRename | UiAction::CancelRename)
                 {
                     state.finish_rename(false);
+                }
+                if state.filter_active
+                    && !matches!(
+                        action,
+                        UiAction::OpenSearch
+                            | UiAction::FocusFilter
+                            | UiAction::ClearFilter
+                            | UiAction::EmptyClearSearch
+                            | UiAction::ToggleHotOnly
+                    )
+                {
+                    state.filter_active = false;
+                    state.filter_high_surrogate = None;
+                    if state.filter_query.is_empty() {
+                        state.position_and_resize(Place::Keep, false);
+                    }
                 }
                 state.handle_action(action);
             } else if pressed.is_some() {
