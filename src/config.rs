@@ -471,28 +471,28 @@ impl AppConfig {
     }
 
     pub(crate) fn from_json_str(raw: &str) -> Self {
-        let mut cfg = match serde_json::from_str::<Self>(raw) {
-            Ok(cfg) => cfg,
-            Err(_) => Self::recover_partial_json(raw).unwrap_or_default(),
-        };
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
-            if !map.contains_key("hotkey_preset") && !cfg.global_hotkey {
-                cfg.hotkey_preset = HotkeyPreset::Off;
-            } else if map.contains_key("hotkey_preset") && !map.contains_key("global_hotkey") {
-                cfg.global_hotkey = cfg.hotkey_preset != HotkeyPreset::Off;
+        let mut cfg = match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => {
+                let has_preset = map.contains_key("hotkey_preset");
+                let has_legacy = map.contains_key("global_hotkey");
+                let mut cfg = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone()))
+                    .unwrap_or_else(|_| Self::recover_partial_map(map).unwrap_or_default());
+                if !has_preset && !cfg.global_hotkey {
+                    cfg.hotkey_preset = HotkeyPreset::Off;
+                } else if has_preset && !has_legacy {
+                    cfg.global_hotkey = cfg.hotkey_preset != HotkeyPreset::Off;
+                }
+                cfg
             }
-        }
+            _ => Self::default(),
+        };
         cfg.sanitize();
         cfg
     }
 
     /// When one field in a saved JSON object is invalid (e.g. an unknown future enum variant),
     /// keep every valid field instead of resetting the entire config to defaults.
-    fn recover_partial_json(raw: &str) -> Option<Self> {
-        let serde_json::Value::Object(mut map) = serde_json::from_str::<serde_json::Value>(raw).ok()?
-        else {
-            return None;
-        };
+    fn recover_partial_map(mut map: serde_json::Map<String, serde_json::Value>) -> Option<Self> {
         map.retain(|k, v| {
             let mut single = serde_json::Map::new();
             single.insert(k.clone(), v.clone());

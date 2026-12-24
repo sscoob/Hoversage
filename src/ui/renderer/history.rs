@@ -66,6 +66,7 @@ impl D2dRenderer {
         bottom: f32,
         state: &UiState<'_>,
         hover: Option<(f32, f32)>,
+        hit_zones: &mut Vec<HitZone>,
     ) -> (f32, bool) {
         let days = crate::history::recent(state.report, 30);
         let total = token_sum(&days);
@@ -180,14 +181,16 @@ impl D2dRenderer {
             rect(left, top + 8.0, left + 110.0, top + 31.0),
             &b.text_muted,
         );
-        if let Some(day) = selected {
-            self.draw_text(
-                rt,
-                &trend_label(day, Some(day) == days.last()),
-                &self.fmt_mono_right,
-                rect(left + 110.0, top + 8.0, right, top + 31.0),
-                &b.accent_text,
-            );
+        if max > 0 {
+            if let Some(day) = selected {
+                self.draw_text(
+                    rt,
+                    &trend_label(day, Some(day) == days.last()),
+                    &self.fmt_mono_right,
+                    rect(left + 110.0, top + 8.0, right, top + 31.0),
+                    &b.accent_text,
+                );
+            }
         }
         if let Some((oldest, _)) = days.first() {
             self.draw_text(
@@ -284,7 +287,9 @@ impl D2dRenderer {
                 break;
             }
             let row_box = rect(PAD_X + 4.0, ry, w - PAD_X - 4.0, ry + CONTRIBUTOR_H - 2.0);
-            let row_hovered = is_hovered(hover, row_box);
+            let row_action = UiAction::CopyHistoryAccount(account.account_key());
+            let row_hovered =
+                is_hovered(hover, row_box) || state.focused_action == Some(row_action);
             if row_hovered {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -295,6 +300,10 @@ impl D2dRenderer {
                     b.set_scratch(pal.btn_hover),
                 );
             }
+            hit_zones.push(HitZone {
+                rect: row_box,
+                action: row_action,
+            });
             let share = (count as f64 / total.max(1) as f64).min(1.0);
             let count_str = if row_hovered {
                 grouped_count(count)

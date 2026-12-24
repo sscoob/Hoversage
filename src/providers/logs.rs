@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, ErrorKind, Read},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -22,13 +22,13 @@ pub(super) struct FileStamp {
 struct CachedEntry<T> {
     len: u64,
     modified: SystemTime,
-    data: T,
+    data: Arc<T>,
 }
 
 /// Thread-safe per-file `(len, modified)` cache shared across JSONL-based providers.
 pub(super) struct LogCache<T>(OnceLock<Mutex<HashMap<PathBuf, CachedEntry<T>>>>);
 
-impl<T: Clone> LogCache<T> {
+impl<T> LogCache<T> {
     pub(super) const fn new() -> Self {
         Self(OnceLock::new())
     }
@@ -39,7 +39,7 @@ impl<T: Clone> LogCache<T> {
         depth: usize,
         filter: impl Fn(&Path) -> bool,
         mut parse: impl FnMut(&Path) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> Vec<Arc<T>> {
         let cache_lock = self.0.get_or_init(|| Mutex::new(HashMap::new()));
         let mut seen_roots = HashSet::new();
         let mut seen_paths = HashSet::new();
@@ -74,7 +74,7 @@ impl<T: Clone> LogCache<T> {
                     .get(&stamp.path)
                     .filter(|c| c.len == stamp.len && c.modified == stamp.modified)
                 {
-                    results.push(hit.data.clone());
+                    results.push(Arc::clone(&hit.data));
                 } else {
                     to_parse.push(stamp);
                 }
@@ -84,7 +84,8 @@ impl<T: Clone> LogCache<T> {
         let mut newly_parsed = Vec::with_capacity(to_parse.len());
         for stamp in to_parse {
             if let Some(data) = parse(&stamp.path) {
-                results.push(data.clone());
+                let data = Arc::new(data);
+                results.push(Arc::clone(&data));
                 newly_parsed.push((stamp, data));
             }
         }
@@ -119,11 +120,16 @@ impl<T: Clone> LogCache<T> {
 
 pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
     let mut files = Vec::new();
-    let mut dirs = vec![(root.to_path_buf(), depth)];
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(root) {
+        seen_dirs.insert(canon);
+    }
+    let mut dirs = vec![(root.to_path_buf(), depth, false)];
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    while let Some((dir, levels)) = dirs.pop() {
+    while let Some((dir, levels, via_symlink)) = dirs.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -132,15 +138,36 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
                 continue;
             };
             let path = entry.path();
-            if (kind.is_dir() || (kind.is_symlink() && path.is_dir())) && levels > 0 {
-                dirs.push((path, levels - 1));
-            } else if kind.is_file()
+            let is_symlink = kind.is_symlink();
+            if (kind.is_dir() || (is_symlink && path.is_dir())) && levels > 0 {
+                let next_via_symlink = via_symlink || is_symlink;
+                if next_via_symlink {
+                    let Ok(canon) = fs::canonicalize(&path) else {
+                        continue;
+                    };
+                    if !seen_dirs.insert(canon) {
+                        continue;
+                    }
+                } else if let Ok(canon) = fs::canonicalize(&path) {
+                    if !seen_dirs.insert(canon) {
+                        continue;
+                    }
+                }
+                dirs.push((path, levels - 1, next_via_symlink));
+            } else if (kind.is_file() || (is_symlink && path.is_file()))
                 && path
                     .extension()
                     .and_then(|v| v.to_str())
                     .is_some_and(|v| v.eq_ignore_ascii_case("jsonl"))
             {
-                if let Ok(meta) = entry.metadata() {
+                if (via_symlink || is_symlink)
+                    && fs::canonicalize(&path)
+                        .ok()
+                        .is_some_and(|canon| !seen_files.insert(canon))
+                {
+                    continue;
+                }
+                if let Ok(meta) = fs::metadata(&path) {
                     if let Ok(modified) = meta.modified() {
                         if modified >= cutoff {
                             files.push(FileStamp {
@@ -386,7 +413,7 @@ mod tests {
             let mut sum = 0u64;
             scan(p, "n", |v| sum += v["n"].as_u64().unwrap_or(0)).then_some(sum)
         });
-        assert_eq!(r1, [1]);
+        assert_eq!(r1.iter().map(|v| **v).collect::<Vec<_>>(), [1]);
         assert_eq!(parses, 1);
 
         // Cache hit without re-parsing.
@@ -394,7 +421,7 @@ mod tests {
             parses += 1;
             Some(999)
         });
-        assert_eq!(r2, [1]);
+        assert_eq!(r2.iter().map(|v| **v).collect::<Vec<_>>(), [1]);
         assert_eq!(parses, 1);
 
         // Appending changes length, invalidating cache.
@@ -404,7 +431,7 @@ mod tests {
             let mut sum = 0u64;
             scan(p, "n", |v| sum += v["n"].as_u64().unwrap_or(0)).then_some(sum)
         });
-        assert_eq!(r3, [5]);
+        assert_eq!(r3.iter().map(|v| **v).collect::<Vec<_>>(), [5]);
         assert_eq!(parses, 2);
 
         // Deleting the file evicts it cleanly.
@@ -459,6 +486,6 @@ mod tests {
                 .then_some(sum)
         });
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(vals, [7]);
+        assert_eq!(vals.iter().map(|v| **v).collect::<Vec<_>>(), [7]);
     }
 }

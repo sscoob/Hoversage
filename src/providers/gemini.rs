@@ -78,8 +78,8 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    const MAX_CACHED_CHATS: usize = 4096;
     let mut stamps = Vec::new();
-    let mut active = HashSet::new();
     for proj in projects.flatten() {
         if !proj
             .file_type()
@@ -105,10 +105,14 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
             if modified < cutoff || len > MAX_CHAT_FILE_BYTES {
                 continue;
             }
-            active.insert(path.clone());
             stamps.push((path, len, modified));
         }
     }
+    if stamps.len() > MAX_CACHED_CHATS {
+        stamps.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+        stamps.truncate(MAX_CACHED_CHATS);
+    }
+    let active: HashSet<PathBuf> = stamps.iter().map(|(p, _, _)| p.clone()).collect();
 
     let cache_lock = CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut hits = Vec::with_capacity(stamps.len());
@@ -154,7 +158,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
             today_sessions.insert(chat.session_id.as_str());
         }
     }
-    summary.today_sessions = today_sessions.len() as u32;
+    summary.today_sessions = u32::try_from(today_sessions.len()).unwrap_or(u32::MAX);
     summary
 }
 

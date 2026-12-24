@@ -224,13 +224,43 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     if let Some(st) = standalone.as_mut().and_then(|st| st.local_tokens.take()) {
         roo::merge_tokens(&mut s.local_tokens, st);
     }
+    let mut ext_snap = None;
+    if real_home {
+        let mut ext = snapshot(ProviderId::Cline);
+        if roo::fetch_extension("saoudrizwan.claude-dev", "Cline", &mut ext).is_ok()
+            && ext.status == ProviderStatus::Connected
+        {
+            if let Some(tok) = ext.local_tokens.take() {
+                roo::merge_tokens(&mut s.local_tokens, tok);
+            }
+            ext_snap = Some(ext);
+        }
+    }
 
     let Some(v) = settings(&dir) else {
-        return finish_local_only(real_home, standalone, s);
+        if let Some(ext) = ext_snap {
+            if s.note.is_none() {
+                s.note = ext.note;
+            }
+            if s.badge.is_none() {
+                s.badge = ext.badge;
+            }
+            s.status = ProviderStatus::Connected;
+        }
+        return finish_local_only(false, standalone, s);
     };
     let login = &v["providers"]["cline"]["settings"]["auth"];
     let Some(token) = string(&login["accessToken"]).and_then(balance::clean_token) else {
-        return finish_local_only(real_home, standalone, s);
+        if let Some(ext) = ext_snap {
+            if s.note.is_none() {
+                s.note = ext.note;
+            }
+            if s.badge.is_none() {
+                s.badge = ext.badge;
+            }
+            s.status = ProviderStatus::Connected;
+        }
+        return finish_local_only(false, standalone, s);
     };
     // The Cline app refreshes its own login; an expired token means Cline has not run since.
     if is_expired(login, Utc::now()) {
@@ -271,8 +301,13 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         }
     })?;
     parse(&data, s)?;
-    if real_home {
-        let _ = roo::fetch_extension("saoudrizwan.claude-dev", "Cline", s);
+    if let Some(ext) = ext_snap {
+        if s.note.is_none() {
+            s.note = ext.note;
+        }
+        if s.badge.is_none() {
+            s.badge = ext.badge;
+        }
     }
     Ok(())
 }

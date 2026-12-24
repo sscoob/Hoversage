@@ -146,6 +146,20 @@ impl CliArgs {
                 }
             }
         }
+        if parsed.install_shortcut && parsed.uninstall_shortcut {
+            return Err("--install-shortcut cannot be combined with --uninstall-shortcut.".into());
+        }
+        if parsed.quit
+            && (parsed.wants_cli_report()
+                || parsed.install_shortcut
+                || parsed.uninstall_shortcut
+                || parsed.start_in_tray
+                || parsed.open
+                || parsed.keep_open
+                || parsed.reduced_motion)
+        {
+            return Err("--quit cannot be combined with other action or report options.".into());
+        }
         if parsed.out.is_some() && parsed.watch.is_some() {
             return Err("--out cannot be combined with --watch.".into());
         }
@@ -299,6 +313,16 @@ fn write_cli_report(
     terminal: bool,
 ) -> io::Result<()> {
     if cli.history {
+        if let Some(seconds) = cli.watch {
+            let updated = report
+                .updated_at
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S");
+            writeln!(
+                out,
+                "Hoversage watch · every {seconds}s · updated {updated} · Ctrl+C to stop"
+            )?;
+        }
         writeln!(
             out,
             "{}",
@@ -738,6 +762,8 @@ mod tests {
         assert!(CliArgs::parse(["--watch", "-o=file"])
             .unwrap_err()
             .contains("--watch"));
+        assert!(CliArgs::parse(["--install-shortcut", "--uninstall-shortcut"]).is_err());
+        assert!(CliArgs::parse(["--quit", "--summary"]).is_err());
         assert!(CliArgs::parse(["--history", "-j"]).is_err());
         let cli = CliArgs::parse(["--history", "--provider", "work"]).unwrap();
         let mut output = Vec::new();
@@ -745,6 +771,14 @@ mod tests {
         assert!(String::from_utf8(output)
             .unwrap()
             .starts_with("Daily tokens (7 days) - work"));
+
+        let watch_hist = CliArgs::parse(["--history", "--watch=15"]).unwrap();
+        let mut wh_out = Vec::new();
+        write_cli_report(&mut wh_out, &watch_hist, &types::UsageReport::empty(), true, true)
+            .unwrap();
+        let wh_text = String::from_utf8(wh_out).unwrap();
+        assert!(wh_text.starts_with("Hoversage watch · every 15s"));
+        assert!(wh_text.contains("Daily tokens (7 days)"));
     }
 
     #[test]

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-24
+
+### Added
+
+- **Interactive 30-day History accounts** — Clicking or activating a `TOP ACCOUNTS · 30 DAYS` row copies that account's 30-day token total and share to the clipboard, with full keyboard focus and footer hint support.
+- **Focused-card quick copy (`C`)** — Pressing `C` while any provider card is focused copies that account's summary (documented in Shortcuts and footer hints).
+- **Complete keyboard scroll navigation** — `Tab` and `Shift+Tab` now scroll smoothly into off-screen Dashboard cards and Settings rows instead of skipping straight to the footer or header.
+- **Complete footer action hints & snooze feedback** — Added missing hover/focus hints for usage/console links, token window tabs, History CSV export, Shortcuts, and Top Accounts rows, plus confirmation toasts for tray `Snooze Alerts (1h)` / `Unsnooze Alerts`.
+
+### Changed
+
+- **More comfortable card collapse & header clamping** — Widened card collapse targets to cover the chevron, status dot, and provider icon; clamped the Dashboard brand/status pill and sub-view titles against the header button strip so narrow widths never overlap.
+- **Toggleable History (`T`) & cleaner empty chart** — Pressing `T` now toggles Token History open/closed (matching `S` and `?`), and empty 30-day charts omit the `"Today · 0"` readout over the empty message.
+- **Performance optimizations** — Switched `LogCache::collect` to `Arc<T>` (eliminating per-poll deep clones in Claude, Codex, and Antigravity), parsed `AppConfig` JSON in a single pass, cached Dashboard today-token totals per invalidation cycle, and fast-pathed solid interior pixels in 4×4 supersampled tray/window icons.
+
+### Fixed
+
+- **Win32 & CLI reliability** — Released mouse capture and cleared pending UTF-16 surrogates on `hide_popup` / view switches / filter exit; added a 5-attempt `OpenClipboard` retry loop; synced window icon gauge fill updates and prevented caching failed GDI creations; refreshed stale unhidden accounts immediately; added the watch header to `--history --watch` and rejected conflicting `--install-shortcut`/`--uninstall-shortcut` and `--quit` CLI flag combinations.
+- **Provider edge cases & hardening** — Prevented symlink cycles and double-counting in `LogCache::recent`; assigned `gh.exe` to a Windows Job Object to prevent timeout hangs in Copilot; mapped Google OAuth HTTP 400 `invalid_grant` to `Expired` with cache eviction and retry in Antigravity; fixed Kilo extension merge overwriting free-model summaries, dropping dual spend, or failing on DB errors; mapped JSON auth codes (`401`/`403`/`1001`) to `"Account access denied"` in balance providers; preserved Cline VS Code extension tokens when offline/expired; capped Gemini chat cache at 4,096 newest sessions.
+
 ## [0.24.0] - 2026-12-23
 
 ### Added

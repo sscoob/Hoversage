@@ -146,6 +146,12 @@ fn query_usage_with(
     Err("Usage database unavailable")
 }
 
+fn parse_week_spend(badge: &str) -> Option<f64> {
+    let num = badge.strip_prefix('$')?.strip_suffix(" this week")?;
+    let val = num.parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
     let real_home = dirs::home_dir().is_some_and(|h| h == home);
     let db = data_dir(home, real_home).join(app).join(format!("{app}.db"));
@@ -156,20 +162,37 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         return Ok(());
     }
     let (today, week, month, tomorrow) = windows(Local::now()).ok_or(INVALID)?;
-    query_usage_with(s, |t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))?;
+    if let Err(err) =
+        query_usage_with(s, |t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))
+    {
+        if app == "kilo"
+            && real_home
+            && roo::fetch_extension("kilocode.kilo-code", "Kilo", s).is_ok()
+            && s.status == ProviderStatus::Connected
+        {
+            return Ok(());
+        }
+        return Err(err);
+    }
     if app == "kilo" && real_home {
         let mut ext = snapshot(ProviderId::Kilo);
         if roo::fetch_extension("kilocode.kilo-code", "Kilo", &mut ext).is_ok()
             && ext.status == ProviderStatus::Connected
         {
-            let adopt_ext_summary = s.local_tokens.as_ref().is_none_or(|t| !t.has_any())
-                || (s.badge.is_none()
-                    && (ext.badge.is_some()
-                        || s.local_tokens.as_ref().is_none_or(|t| t.week_tokens == 0)));
+            let ext_has_tokens = ext.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
+            let ext_spend = ext.badge.as_deref().and_then(parse_week_spend);
+            let ext_has_spend = ext_spend.is_some_and(|c| c >= 0.005);
+            let db_has_tokens = s.local_tokens.as_ref().is_some_and(TokenSummary::has_any);
+            let db_spend = s.badge.as_deref().and_then(parse_week_spend);
+
             if let Some(ext_tokens) = ext.local_tokens.take() {
                 roo::merge_tokens(&mut s.local_tokens, ext_tokens);
             }
-            if adopt_ext_summary {
+            if let (Some(ds), Some(es)) = (db_spend, ext_spend.filter(|c| *c >= 0.005)) {
+                s.badge = Some(format!("${:.2} this week", ds + es));
+            } else if (!db_has_tokens && (ext_has_tokens || ext_has_spend))
+                || (s.badge.is_none() && ext_has_spend)
+            {
                 s.badge = ext.badge;
                 s.note = ext.note;
             }
@@ -295,5 +318,8 @@ mod tests {
         parse(&row, &mut s2).unwrap();
         let t2 = s2.local_tokens.unwrap();
         assert_eq!((t2.today_tokens, t2.today_sessions), (77, 1));
+        assert_eq!(parse_week_spend("$1.25 this week"), Some(1.25));
+        assert_eq!(parse_week_spend("$0.00 this week"), Some(0.0));
+        assert_eq!(parse_week_spend("Free models"), None);
     }
 }

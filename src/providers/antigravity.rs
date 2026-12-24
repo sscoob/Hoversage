@@ -72,8 +72,8 @@ fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
         return TokenSummary::default();
     }
     let mut summary = TokenSummary::default();
-    for tc in all_counts {
-        for (day, tokens) in tc.daily_tokens {
+    for tc in &all_counts {
+        for (&day, &tokens) in &tc.daily_tokens {
             logs::add_date(&mut summary, today, day, tokens);
         }
         if tc.active_days.contains(&today) {
@@ -135,7 +135,7 @@ impl Cached {
         self.config == *config && self.expires.saturating_sub(now) > 60
     }
 }
-fn access(a: &Agent, c: Config) -> Result<String> {
+fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(String, bool)> {
     if !matches!(
         c.token_uri.as_str(),
         "https://oauth2.googleapis.com/token"
@@ -146,25 +146,32 @@ fn access(a: &Agent, c: Config) -> Result<String> {
     }
     let cache_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Utc::now().timestamp();
-    {
+    if !force_refresh {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&c).filter(|entry| entry.valid(&c, now)) {
-            return Ok(hit.access.clone());
+        if let Some(hit) = cache.get(c).filter(|entry| entry.valid(c, now)) {
+            return Ok((hit.access.clone(), true));
         }
     }
-    let data = capped_response(a.post(&c.token_uri).send_form(&[
+    let resp = a.post(&c.token_uri).send_form(&[
         ("client_id", &c.client_id),
         ("client_secret", &c.client_secret),
         ("refresh_token", &c.refresh_token),
         ("grant_type", "refresh_token"),
-    ]))
-    .map_err(|e| {
-        if e == "Account access denied" {
-            EXPIRED
-        } else {
-            e
+    ]);
+    let data = match resp {
+        Err(ureq::Error::Status(400 | 401 | 403, _)) => {
+            cache_lock.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
+            return Err(EXPIRED);
         }
-    })?;
+        other => capped_response(other).map_err(|e| {
+            if e == "Account access denied" {
+                cache_lock.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
+                EXPIRED
+            } else {
+                e
+            }
+        })?,
+    };
     let token = string(&data["access_token"])
         .and_then(balance::clean_token)
         .ok_or(INVALID)?
@@ -174,13 +181,27 @@ fn access(a: &Agent, c: Config) -> Result<String> {
         cache.insert(
             c.clone(),
             Cached {
-                config: c,
+                config: c.clone(),
                 access: token.clone(),
                 expires: now.saturating_add(ttl),
             },
         );
     }
-    Ok(token)
+    Ok((token, false))
+}
+
+fn google_with_oauth(a: &Agent, c: Config, s: &mut ProviderSnapshot) -> Result<()> {
+    let (token, from_cache) = access_with_refresh(a, &c, false)?;
+    match google(a, &token, s) {
+        Err(EXPIRED) if from_cache => {
+            if let Some(lock) = CACHE.get() {
+                lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&c);
+            }
+            let (fresh, _) = access_with_refresh(a, &c, true)?;
+            google(a, &fresh, s)
+        }
+        other => other,
+    }
 }
 fn last_bars_file() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"))
@@ -403,7 +424,7 @@ fn fetch_t3_profile(
         return Ok(());
     }
     if let Some(config) = read_oauth_config(&profile.dir.join("antigravity-acp/acp_token.json")) {
-        return access(a, config).and_then(|token| google(a, &token, s));
+        return google_with_oauth(a, config, s);
     }
     Err("Antigravity quota unavailable")
 }
@@ -425,7 +446,7 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     {
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {
-        access(a, config).and_then(|token| google(a, &token, s))
+        google_with_oauth(a, config, s)
     } else if signed_in() && agy_exe(home).is_some() {
         Err("Antigravity quota unavailable")
     } else {
@@ -692,7 +713,7 @@ impl Drop for Headless {
         }
     }
 }
-fn kill_on_close(child: &std::process::Child) -> Option<windows::Win32::Foundation::HANDLE> {
+pub(super) fn kill_on_close(child: &std::process::Child) -> Option<windows::Win32::Foundation::HANDLE> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,

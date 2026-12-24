@@ -26,12 +26,12 @@ fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
     let all_counts = FILE_CACHE.collect(&[root.to_path_buf()], 3, |_| true, parse_claude_log);
     let mut summary = TokenSummary::default();
     let mut today_sessions = HashSet::new();
-    for fc in all_counts {
-        for (day, tokens) in fc.daily_tokens {
+    for fc in &all_counts {
+        for (&day, &tokens) in &fc.daily_tokens {
             logs::add_date(&mut summary, today, day, tokens);
         }
         if let Some(sessions) = fc.daily_sessions.get(&today) {
-            today_sessions.extend(sessions.iter().cloned());
+            today_sessions.extend(sessions.iter().map(String::as_str));
         }
     }
     summary.today_sessions = u32::try_from(today_sessions.len()).unwrap_or(u32::MAX);

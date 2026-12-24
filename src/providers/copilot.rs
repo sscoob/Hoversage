@@ -102,6 +102,7 @@ fn spawn_gh_token() -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let job = super::antigravity::kill_on_close(&child);
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::with_capacity(256);
@@ -116,13 +117,23 @@ fn spawn_gh_token() -> Option<String> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
+                if let Some(handle) = job {
+                    unsafe {
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                // Do not block on `reader.join()` after timeout in case a detached grandchild held stdout.
                 return None;
             }
         }
     };
+    if let Some(handle) = job {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+    }
     if !status.success() {
         let _ = reader.join();
         return None;

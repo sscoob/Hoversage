@@ -342,6 +342,8 @@ struct AppState {
     filter_high_surrogate: Option<u16>,
     rename: Option<RenameEdit>,
     hit_zones: Vec<HitZone>,
+    body_zones: std::ops::Range<usize>,
+    pending_focus_scroll: Option<bool>,
     card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     tracking_mouse: bool,
     syncing_style: bool,
@@ -350,7 +352,7 @@ struct AppState {
     last_tray_icon_frame: Option<IconFrame>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
-    last_win_icon_key: Option<(crate::config::AccentColor, u8)>,
+    last_win_icon_key: Option<(crate::config::AccentColor, u8, u8)>,
     tray_added: bool,
     taskbar_created_msg: u32,
     replace_msg: u32,
@@ -530,13 +532,16 @@ impl AppState {
             Some(p) if p >= 80.0 => 1,
             _ => 0,
         };
-        let key = (self.config.accent, tier);
+        let fill_step = (crate::icon::fill_for(peak) * 20.0).round() as u8;
+        let key = (self.config.accent, tier, fill_step);
         if self.last_win_icon_key == Some(key) {
             return;
         }
-        self.last_win_icon_key = Some(key);
         let big = create_window_icon(48, self.config.accent, peak);
         let small = create_window_icon(16, self.config.accent, peak);
+        if big.is_some() && small.is_some() {
+            self.last_win_icon_key = Some(key);
+        }
         unsafe {
             if let Some(ic) = big {
                 let _ = SendMessageW(self.hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ic.0 as isize));
@@ -1126,10 +1131,16 @@ impl AppState {
         }
         self.tracking_mouse = false;
         self.hover_point = None;
-        self.pressed_action = None;
+        if self.pressed_action.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.focused_action = None;
+        self.pending_focus_scroll = None;
         self.rename = None;
         self.filter_active = false;
+        self.filter_high_surrogate = None;
         self.suppress_next_filter_char = false;
         self.last_hide_at = Some(Instant::now());
         self.flash = None;
@@ -1348,6 +1359,28 @@ impl AppState {
             .hit_zones
             .iter()
             .position(|z| Some(z.action) == self.focused_action);
+        let max_scroll = (self.content_height - self.viewport_height).max(0.0);
+        // When Tab reaches the edge of the visible body while more scrollable items exist off-screen,
+        // scroll to reveal them and let the next paint focus the newly exposed control.
+        if !self.body_zones.is_empty() && max_scroll > 0.5 {
+            let step = (self.viewport_height * 0.45).max(80.0);
+            if !reverse
+                && current == Some(self.body_zones.end.saturating_sub(1))
+                && self.scroll_y < max_scroll - 0.5
+            {
+                self.scroll_by(step);
+                self.pending_focus_scroll = Some(false);
+                self.request_repaint();
+                return;
+            }
+            if reverse && current == Some(self.body_zones.start) && self.scroll_y > 0.5 {
+                self.scroll_by(-step);
+                self.pending_focus_scroll = Some(true);
+                self.request_repaint();
+                return;
+            }
+        }
+        self.pending_focus_scroll = None;
         let index = match (current, reverse) {
             (Some(i), false) => (i + 1) % count,
             (Some(i), true) => (i + count - 1) % count,
@@ -1362,9 +1395,7 @@ impl AppState {
         if r.top >= body_top - 0.5 && r.bottom <= body_bottom + 0.5 {
             if r.top < body_top + 6.0 && self.scroll_y > 0.0 {
                 self.scroll_by(-34.0);
-            } else if r.bottom > body_bottom - 6.0
-                && self.scroll_y < (self.content_height - self.viewport_height).max(0.0)
-            {
+            } else if r.bottom > body_bottom - 6.0 && self.scroll_y < max_scroll {
                 self.scroll_by(34.0);
             }
         }
@@ -1373,9 +1404,12 @@ impl AppState {
 
     fn set_view(&mut self, view: ViewMode) {
         self.hit_zones.clear();
+        self.body_zones = 0..0;
+        self.pending_focus_scroll = None;
         self.card_bounds.clear();
         self.rename = None;
         self.filter_active = false;
+        self.filter_high_surrogate = None;
         self.suppress_next_filter_char = false;
         self.focused_action = None;
         self.view = view;
@@ -1429,11 +1463,40 @@ impl AppState {
         // All sort, visibility, pin and period changes go through this entry point.
         self.renderer.invalidate_dashboard();
         match action {
-            UiAction::OpenHistory => self.set_view(ViewMode::History),
+            UiAction::OpenHistory => {
+                if self.view == ViewMode::History {
+                    self.set_view(ViewMode::Dashboard);
+                } else {
+                    self.set_view(ViewMode::History);
+                }
+            }
             UiAction::ExportHistory => match report_text::save_history_csv(&self.report) {
                 Ok(name) => self.show_toast(format!("Saved {name}"), false),
                 Err(err) => self.show_toast(format!("CSV export failed: {err}"), true),
             },
+            UiAction::CopyHistoryAccount(akey) => {
+                if let Some(snap) = self.report.providers.iter().find(|p| p.account_key() == akey) {
+                    let days = crate::history::recent(&self.report, 30);
+                    let total: u64 = days
+                        .iter()
+                        .fold(0u64, |acc, day| acc.saturating_add(day.1));
+                    let count: u64 = snap
+                        .daily_tokens
+                        .iter()
+                        .fold(0u64, |acc, day| acc.saturating_add(day.1));
+                    let share = report_text::format_share(count, total);
+                    let text = format!(
+                        "{} (30d): {} tokens ({share} of 30d total)",
+                        snap.display_name(),
+                        count
+                    );
+                    if copy_text(self.hwnd, &text) {
+                        self.show_flash(format!("Copied 30d: {}", snap.display_name()));
+                    } else {
+                        self.show_toast("Could not copy to clipboard", true);
+                    }
+                }
+            }
             UiAction::Refresh | UiAction::EmptyRefresh => {
                 self.trigger_refresh(true);
             }
@@ -1697,6 +1760,8 @@ impl AppState {
                     let key = snap.key();
                     let pid = snap.id;
                     let was_not_detected = snap.status == ProviderStatus::NotDetected;
+                    let is_stale = snap.status == ProviderStatus::Stale
+                        || (Utc::now() - snap.fetched_at).num_seconds() > 60;
                     let name = snap.display_name().to_owned();
                     let mut unhid = false;
                     if self.config.hidden_providers.contains(&pid) {
@@ -1717,7 +1782,7 @@ impl AppState {
                         self.config.hide_account(snap);
                     }
                     self.config.save();
-                    if unhid && was_not_detected {
+                    if unhid && (was_not_detected || is_stale) {
                         self.trigger_refresh(false);
                     }
                     if !unhid && self.view == ViewMode::Dashboard {
@@ -1837,11 +1902,28 @@ impl AppState {
 
             if let Ok(outcome) = render_res {
                 self.hit_zones = outcome.hit_zones;
+                self.body_zones = outcome.body_zones;
                 self.card_bounds = outcome.card_bounds;
                 self.content_height = outcome.content_height;
                 self.viewport_height = outcome.viewport_height;
                 let max_scroll = (self.content_height - self.viewport_height).max(0.0);
                 self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+                if let Some(reverse) = self.pending_focus_scroll.take() {
+                    let body = &self.hit_zones[self.body_zones.clone()];
+                    let prev_idx = body
+                        .iter()
+                        .position(|z| Some(z.action) == self.focused_action);
+                    let next = match (prev_idx, reverse) {
+                        (Some(i), false) if i + 1 < body.len() => Some(body[i + 1].action),
+                        (Some(i), true) if i > 0 => Some(body[i - 1].action),
+                        (_, false) => body.last().map(|z| z.action),
+                        (_, true) => body.first().map(|z| z.action),
+                    };
+                    if let Some(action) = next {
+                        self.focused_action = Some(action);
+                        self.request_repaint();
+                    }
+                }
                 let visible = self.is_visible_unminimized();
                 let ms = if !visible {
                     0
@@ -2063,6 +2145,8 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             filter_high_surrogate: None,
             rename: None,
             hit_zones: Vec::new(),
+            body_zones: 0..0,
+            pending_focus_scroll: None,
             card_bounds: Vec::new(),
             tracking_mouse: false,
             syncing_style: false,
@@ -2351,8 +2435,14 @@ unsafe extern "system" fn wnd_proc(
                 MENU_SHORTCUT => state.handle_action(UiAction::ToggleShortcut),
                 MENU_HOT => state.handle_action(UiAction::ToggleHotOnly),
                 MENU_ALERTS => state.handle_action(UiAction::ToggleLimitAlerts),
-                MENU_SNOOZE => state.alerts_snoozed_until = Some(Instant::now() + ALERT_SNOOZE),
-                MENU_UNSNOOZE => state.alerts_snoozed_until = None,
+                MENU_SNOOZE => {
+                    state.alerts_snoozed_until = Some(Instant::now() + ALERT_SNOOZE);
+                    state.show_toast("Limit alerts snoozed for 1 hour", false);
+                }
+                MENU_UNSNOOZE => {
+                    state.alerts_snoozed_until = None;
+                    state.show_toast("Limit alerts unsnoozed", false);
+                }
                 MENU_HOTKEY => state.cycle_hotkey_preset(),
                 MENU_EXPORT => state.export_snapshot(),
                 MENU_COPY => state.copy_summary(),
@@ -2371,7 +2461,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MENU_HISTORY => {
                     state.show_popup(false);
-                    state.handle_action(UiAction::OpenHistory);
+                    if state.view != ViewMode::History {
+                        state.set_view(ViewMode::History);
+                    }
                 }
                 MENU_SETTINGS => {
                     state.show_popup(false);
@@ -2508,6 +2600,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     k if k == VK_RETURN.0 || k == VK_TAB.0 => {
                         state.filter_active = false;
+                        state.filter_high_surrogate = None;
                         if k == VK_TAB.0 {
                             state.focused_action = search_focus(&state.hit_zones, shift);
                         }
@@ -2565,7 +2658,7 @@ unsafe extern "system" fn wnd_proc(
                 k if (k == u16::from(b'R') || k == VK_F5.0) && first => {
                     state.handle_action(UiAction::Refresh);
                 }
-                k if (k == u16::from(b'F') || k == VK_F2.0)
+                k if (k == u16::from(b'F') || k == u16::from(b'C') || k == VK_F2.0)
                     && !ctrl
                     && !shift
                     && first
@@ -2578,6 +2671,8 @@ unsafe extern "system" fn wnd_proc(
                     {
                         state.handle_action(if k == VK_F2.0 {
                             UiAction::RenameAccount(key)
+                        } else if k == u16::from(b'C') {
+                            UiAction::CopyProvider(key)
                         } else {
                             UiAction::ToggleFavorite(key)
                         });
@@ -2738,6 +2833,7 @@ unsafe extern "system" fn wnd_proc(
                 state.finish_rename(false);
             } else if state.filter_active {
                 state.filter_active = false;
+                state.filter_high_surrogate = None;
                 if state.filter_query.is_empty() {
                     state.position_and_resize(Place::Keep, false);
                 }

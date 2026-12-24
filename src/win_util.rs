@@ -122,7 +122,17 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        if OpenClipboard(hwnd).is_err() {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(hwnd).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !opened {
             return false;
         }
         let mut ok = false;

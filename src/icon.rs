@@ -79,7 +79,10 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
     };
     let spin = frame.spin.filter(|s| s.is_finite());
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let dot_r2 = (3.1 + 1.2 * glow).powi(2);
+    let dot_r = 3.1 + 1.2 * glow;
+    let dot_r2 = dot_r * dot_r;
+    let half_pad = 0.5 / scale;
+    let diag_pad = half_pad * std::f32::consts::SQRT_2;
 
     // 4x4 supersampling for razor-sharp anti-aliased icons on HiDPI taskbars
     for y in 0..size {
@@ -88,6 +91,29 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
             let cpx = (x as f32 - cx) / scale;
             let cpy = (y as f32 - cy) / scale;
             if cpx.abs() > 15.8 || cpy.abs() > 15.8 {
+                continue;
+            }
+
+            // Fast-path solid interior pixels strictly away from every geometric boundary.
+            let dist = (cpx * cpx + cpy * cpy).sqrt();
+            if dist + diag_pad < dot_r {
+                let idx = ((y * size + x) * 4) as usize;
+                pixels[idx] = 250;
+                pixels[idx + 1] = 248;
+                pixels[idx + 2] = 248;
+                pixels[idx + 3] = 255;
+                continue;
+            }
+            let bx_max = (cpx.abs() + half_pad - 9.5).max(0.0);
+            let by_max = (cpy.abs() + half_pad - 9.5).max(0.0);
+            if bx_max * bx_max + by_max * by_max < 19.36
+                && ((dist - diag_pad > dot_r && dist + diag_pad < 7.0) || dist - diag_pad > 10.4)
+            {
+                let idx = ((y * size + x) * 4) as usize;
+                pixels[idx] = 18;
+                pixels[idx + 1] = 15;
+                pixels[idx + 2] = 15;
+                pixels[idx + 3] = 255;
                 continue;
             }
 

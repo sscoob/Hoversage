@@ -216,6 +216,9 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
 
 fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
     let d = &v["data"];
+    if matches!(v["code"].as_i64(), Some(401 | 403 | 1001)) {
+        return Err("Account access denied");
+    }
     if v["status"] == false || v["success"] == false {
         return Err(INVALID);
     }
@@ -873,5 +876,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(minimax.bars[0].window_seconds, None);
+
+        let mut zai = snapshot(ProviderId::Zai);
+        assert_eq!(
+            parse(&mut zai, &json!({ "code": 1001, "success": false })),
+            Err("Account access denied")
+        );
     }
 }

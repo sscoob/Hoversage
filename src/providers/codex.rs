@@ -33,19 +33,19 @@ fn scan_codex_logs(
 
     let mut summary = TokenSummary::default();
     let mut fallback: Option<(DateTime<Utc>, Value)> = None;
-    for data in all_sessions {
-        for (day, tokens) in data.daily_tokens {
+    for data in &all_sessions {
+        for (&day, &tokens) in &data.daily_tokens {
             logs::add_date(&mut summary, today, day, tokens);
         }
         if data.active_days.contains(&today) {
             summary.today_sessions = summary.today_sessions.saturating_add(1);
         }
-        if data
+        if let Some(latest) = data
             .latest
             .as_ref()
-            .is_some_and(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
+            .filter(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
         {
-            fallback = data.latest;
+            fallback = Some(latest.clone());
         }
     }
     (summary, fallback)
