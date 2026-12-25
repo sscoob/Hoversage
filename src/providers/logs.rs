@@ -209,7 +209,12 @@ pub(super) fn recent(root: &Path, depth: usize) -> Vec<FileStamp> {
                 {
                     continue;
                 }
-                if let Ok(meta) = fs::metadata(&path) {
+                let meta = if is_symlink {
+                    fs::metadata(&path)
+                } else {
+                    entry.metadata()
+                };
+                if let Ok(meta) = meta {
                     if let Ok(modified) = meta.modified() {
                         if modified >= cutoff {
                             files.push(FileStamp {

@@ -90,7 +90,6 @@ pub(super) enum PrefControl {
     },
     Pill {
         text: std::borrow::Cow<'static, str>,
-        accent: bool,
         swatch: bool,
     },
 }
@@ -132,7 +131,6 @@ impl D2dRenderer {
                 "Window Opacity",
                 PrefControl::Pill {
                     text: state.config.opacity_label().into(),
-                    accent: state.config.window_opacity < 100,
                     swatch: false,
                 },
                 UiAction::CycleOpacity,
@@ -141,8 +139,6 @@ impl D2dRenderer {
                 "Global Hotkey",
                 PrefControl::Pill {
                     text: state.config.effective_hotkey_preset().label().into(),
-                    accent: state.config.effective_hotkey_preset()
-                        != crate::config::HotkeyPreset::Off,
                     swatch: false,
                 },
                 UiAction::ToggleGlobalHotkey,
@@ -164,7 +160,6 @@ impl D2dRenderer {
                 "Appearance",
                 PrefControl::Pill {
                     text: state.config.theme_label().into(),
-                    accent: false,
                     swatch: false,
                 },
                 UiAction::CycleTheme,
@@ -173,7 +168,6 @@ impl D2dRenderer {
                 "Accent Color",
                 PrefControl::Pill {
                     text: state.config.accent.label().into(),
-                    accent: true,
                     swatch: true,
                 },
                 UiAction::CycleAccent,
@@ -185,7 +179,6 @@ impl D2dRenderer {
                         PercentDisplay::Used => "% Used".into(),
                         PercentDisplay::Remaining => "% Remaining".into(),
                     },
-                    accent: false,
                     swatch: false,
                 },
                 UiAction::TogglePercentDisplay,
@@ -204,7 +197,6 @@ impl D2dRenderer {
                 "Token Window",
                 PrefControl::Pill {
                     text: state.config.token_period.label().into(),
-                    accent: state.config.token_period != TokenPeriod::Today,
                     swatch: false,
                 },
                 UiAction::CycleTokenPeriod,
@@ -213,7 +205,6 @@ impl D2dRenderer {
                 "Card Order",
                 PrefControl::Pill {
                     text: state.config.sort_order.label().into(),
-                    accent: state.config.sort_order != SortOrder::Default,
                     swatch: false,
                 },
                 UiAction::CycleSortOrder,
@@ -222,7 +213,6 @@ impl D2dRenderer {
                 "Auto-Refresh",
                 PrefControl::Pill {
                     text: format!("Every {}", state.config.refresh_label()).into(),
-                    accent: false,
                     swatch: false,
                 },
                 UiAction::CycleRefreshInterval,
@@ -254,7 +244,6 @@ impl D2dRenderer {
                 "Alert Levels",
                 PrefControl::Pill {
                     text: state.config.alert_preset.label().into(),
-                    accent: state.config.alert_preset != crate::config::AlertPreset::Standard,
                     swatch: false,
                 },
                 UiAction::CycleAlertPreset,
@@ -347,6 +336,13 @@ impl D2dRenderer {
         let box_h = prefs.len() as f32 * SETTINGS_ROW_H;
         let end = y + 22.0 + box_h;
         if y >= bottom || end + 12.0 <= HEADER_H {
+            let mut anim = self.anim.borrow_mut();
+            if let Some((_, btn_action)) = header_action {
+                anim.clear_action_hover(btn_action);
+            }
+            for (_, _, action) in prefs {
+                anim.clear_action_hover(*action);
+            }
             return end;
         }
         if shown < 1.0 {
@@ -380,6 +376,8 @@ impl D2dRenderer {
                     rect: btn_rect,
                     action: btn_action,
                 });
+            } else {
+                self.anim.borrow_mut().clear_action_hover(btn_action);
             }
             title_right = btn_rect.left - 8.0;
         }
@@ -408,9 +406,14 @@ impl D2dRenderer {
         for (i, (label, control, action)) in prefs.iter().enumerate() {
             let ry = box_y + i as f32 * SETTINGS_ROW_H;
             if ry + SETTINGS_ROW_H <= HEADER_H {
+                self.anim.borrow_mut().clear_action_hover(*action);
                 continue;
             }
             if ry >= bottom {
+                let mut anim = self.anim.borrow_mut();
+                for (_, _, rest_action) in &prefs[i..] {
+                    anim.clear_action_hover(*rest_action);
+                }
                 break;
             }
             if i > 0 {
@@ -535,11 +538,7 @@ impl D2dRenderer {
                         on_t,
                     );
                 }
-                PrefControl::Pill {
-                    text,
-                    accent,
-                    swatch,
-                } => {
+                PrefControl::Pill { text, swatch } => {
                     let swatch_pad = if *swatch { 12.0 } else { 0.0 };
                     let chev_pad = 12.0;
                     let pw = (self.measure_text_width(text, &self.fmt_pill)
@@ -570,7 +569,7 @@ impl D2dRenderer {
                         radiusX: 6.5,
                         radiusY: 6.5,
                     };
-                    let use_accent = *accent && !dimmed && *swatch;
+                    let use_accent = !dimmed && *swatch;
                     rt.FillRoundedRectangle(
                         &pill_rr,
                         if use_accent { &b.accent_bg } else { &b.pill_bg },

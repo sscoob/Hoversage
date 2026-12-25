@@ -100,17 +100,17 @@ fn find_kiro_exe(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Let kiro-cli refresh its own expired login (it owns and rewrites the token).
-fn refresh(dir: &Path) {
+/// Returns `true` if `kiro-cli` ran and exited cleanly; records a 30-minute backoff on failure.
+fn refresh(dir: &Path) -> bool {
     {
         let last = LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60)) {
-            return;
+            return false;
         }
     }
     let Some(exe) = find_kiro_exe(dir) else {
-        return;
+        return false;
     };
-    *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
@@ -124,14 +124,17 @@ fn refresh(dir: &Path) {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return;
+        *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        return false;
     };
     let job = super::antigravity::kill_on_close(&child);
     let start = Instant::now();
+    let mut exit_ok = false;
     let mut finished = false;
     while start.elapsed() < Duration::from_secs(15) {
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
             finished = true;
+            exit_ok = status.success();
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -145,6 +148,18 @@ fn refresh(dir: &Path) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    if !exit_ok {
+        *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    exit_ok
+}
+
+fn mark_refresh_failed() {
+    *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+fn clear_refresh_backoff() {
+    *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
@@ -154,9 +169,17 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
         return Ok(());
     };
     if !fresh(&t, Utc::now()) {
-        refresh(&dir);
-        t = token(&db).ok_or(EXPIRED)?;
-        if !fresh(&t, Utc::now()) {
+        if refresh(&dir) {
+            t = token(&db).ok_or_else(|| {
+                mark_refresh_failed();
+                EXPIRED
+            })?;
+            if !fresh(&t, Utc::now()) {
+                mark_refresh_failed();
+                return Err(EXPIRED);
+            }
+            clear_refresh_backoff();
+        } else {
             return Err(EXPIRED);
         }
     }
@@ -192,21 +215,33 @@ pub(super) fn fetch(a: &Agent, _home: &Path, s: &mut ProviderSnapshot) -> Result
     };
     let data = match call_api(access) {
         Err("Account access denied") => {
-            refresh(&dir);
-            let refreshed = token(&db).ok_or(EXPIRED)?;
-            let new_access = string(&refreshed["access_token"])
-                .and_then(balance::clean_token)
-                .ok_or(EXPIRED)?;
-            if new_access == access {
+            if !refresh(&dir) {
                 return Err(EXPIRED);
             }
-            call_api(new_access).map_err(|e| {
+            let refreshed = token(&db).ok_or_else(|| {
+                mark_refresh_failed();
+                EXPIRED
+            })?;
+            let new_access = string(&refreshed["access_token"])
+                .and_then(balance::clean_token)
+                .ok_or_else(|| {
+                    mark_refresh_failed();
+                    EXPIRED
+                })?;
+            if new_access == access {
+                mark_refresh_failed();
+                return Err(EXPIRED);
+            }
+            let res = call_api(new_access).map_err(|e| {
                 if e == "Account access denied" {
+                    mark_refresh_failed();
                     EXPIRED
                 } else {
                     e
                 }
-            })?
+            })?;
+            clear_refresh_backoff();
+            res
         }
         other => other?,
     };

@@ -348,6 +348,9 @@ struct AppState {
     pending_focus_scroll: Option<bool>,
     card_bounds: Vec<(D2D_RECT_F, AccountKey)>,
     tracking_mouse: bool,
+    client_leave_armed: bool,
+    nc_leave_armed: bool,
+    was_minimized: bool,
     syncing_style: bool,
     hiding: bool,
     sizing_start_h_dip: Option<f32>,
@@ -1144,6 +1147,9 @@ impl AppState {
         }
         self.hiding = true;
         self.tracking_mouse = false;
+        self.client_leave_armed = false;
+        self.nc_leave_armed = false;
+        self.was_minimized = false;
         self.hover_point = None;
         self.pressed_action = None;
         unsafe {
@@ -2202,6 +2208,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             pending_focus_scroll: None,
             card_bounds: Vec::new(),
             tracking_mouse: false,
+            client_leave_armed: false,
+            nc_leave_armed: false,
+            was_minimized: false,
             syncing_style: false,
             hiding: false,
             sizing_start_h_dip: None,
@@ -2375,6 +2384,11 @@ unsafe fn wnd_proc_inner(
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
                 state.tracking_mouse = false;
+                state.client_leave_armed = false;
+                state.nc_leave_armed = false;
+                state.was_minimized = true;
+                state.hover_point = None;
+                state.pressed_action = None;
                 state.kill_timer(TIMER_TICK_ID);
                 if state.opacity_timer_on {
                     state.kill_timer(TIMER_OPACITY_ID);
@@ -2383,8 +2397,12 @@ unsafe fn wnd_proc_inner(
                 state.set_anim_interval(0);
                 state.renderer.discard_target();
             } else {
+                let restored = std::mem::take(&mut state.was_minimized);
                 if IsWindowVisible(hwnd).as_bool() {
                     SetTimer(hwnd, TIMER_TICK_ID, 30_000, None);
+                }
+                if restored {
+                    state.apply_opacity();
                 }
                 state.request_repaint();
             }
@@ -2825,14 +2843,18 @@ unsafe fn wnd_proc_inner(
         WM_MOUSEMOVE => {
             let pt = dip_point(hwnd, lparam);
             let moved = state.hover_point.replace(pt) != Some(pt);
-            if !state.tracking_mouse {
+            if !state.client_leave_armed {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                let _ = TrackMouseEvent(&mut tme);
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    state.client_leave_armed = true;
+                }
+            }
+            if !state.tracking_mouse {
                 state.tracking_mouse = true;
                 state.apply_opacity();
             }
@@ -2843,6 +2865,7 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            state.client_leave_armed = false;
             let still_in_window = {
                 let mut pt = POINT::default();
                 let mut rc = RECT::default();
@@ -2870,13 +2893,17 @@ unsafe fn wnd_proc_inner(
             let scale = state.dpi() / 96.0;
             let dip = (pt.x as f32 / scale, pt.y as f32 / scale);
             let moved = state.hover_point.replace(dip) != Some(dip);
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE | TME_NONCLIENT,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
+            if !state.nc_leave_armed {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    state.nc_leave_armed = true;
+                }
+            }
             if !state.tracking_mouse {
                 state.tracking_mouse = true;
                 state.apply_opacity();
@@ -2887,6 +2914,7 @@ unsafe fn wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCMOUSELEAVE => {
+            state.nc_leave_armed = false;
             let still_in_window = {
                 let mut pt = POINT::default();
                 let mut rc = RECT::default();

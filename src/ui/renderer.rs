@@ -468,6 +468,7 @@ pub struct D2dRenderer {
     dashboard_order: Option<Vec<usize>>,
     dashboard_today_tokens: Option<u64>,
     width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    tail_cache: RefCell<Option<(String, u32, usize, f32)>>,
     utf16_buf: RefCell<Vec<u16>>,
     // Text formats
     fmt_brand: IDWriteTextFormat,
@@ -783,6 +784,7 @@ impl D2dRenderer {
                 dashboard_order: None,
                 dashboard_today_tokens: None,
                 width_cache: RefCell::new(HashMap::with_capacity(12)),
+                tail_cache: RefCell::new(None),
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_brand,
                 fmt_hero,
@@ -2034,14 +2036,12 @@ impl D2dRenderer {
                 } else {
                     // Reserve the caret width even while hidden so long names never jump.
                     let limit = field.right - field.left - 6.0;
-                    let tail = self.fit_text_tail(draft, &self.fmt_label, limit);
+                    let (tail, tail_w) = self.fit_text_tail(draft, &self.fmt_label, limit);
                     if selected {
                         rt.FillRectangle(
                             &D2D_RECT_F {
                                 left: field.left - 2.0,
-                                right: field.left
-                                    + self.measure_text_width_uncached(tail, &self.fmt_label)
-                                    + 2.0,
+                                right: field.left + tail_w + 2.0,
                                 top: fr.top + 4.0,
                                 bottom: fr.bottom - 4.0,
                             },
@@ -2056,7 +2056,7 @@ impl D2dRenderer {
                 (format!("{caret}Find provider or account"), &b.text_muted)
             } else {
                 let limit = field.right - field.left - 6.0;
-                let tail = self.fit_text_tail(state.filter_query, &self.fmt_label, limit);
+                let (tail, _) = self.fit_text_tail(state.filter_query, &self.fmt_label, limit);
                 (format!("{tail}{caret}"), &b.text_pri)
             };
             if !renaming {
@@ -2344,6 +2344,7 @@ impl D2dRenderer {
             let active_period = state.config.token_period;
             let bars = sparkline(&state.report.daily_tokens);
             if y + TOTAL_TOKENS_INSIGHT_CARD_H + TREND_ROW_H <= HEADER_H {
+                self.anim.borrow_mut().clear_total_tokens_hover();
                 if let Some(height) = total_tokens_card_height(visible, active_period, bars.is_some()) {
                     y += height + gap;
                 }
@@ -3200,6 +3201,10 @@ impl D2dRenderer {
 
                 for (bar_idx, bar) in provider.bars.iter().enumerate() {
                     if row_y >= h - FOOTER_H {
+                        let mut anim = self.anim.borrow_mut();
+                        for rest in bar_idx..provider.bars.len() {
+                            anim.hover(HoverKey::BarRow(akey, rest), false, true);
+                        }
                         break;
                     }
                     if row_y + row_step <= HEADER_H {
@@ -3364,12 +3369,9 @@ impl D2dRenderer {
                         };
 
                         if let Some(sec_str) = secondary {
-                            let sec_w = if bar_tweening {
-                                self.measure_text_width_uncached(&sec_str, &self.fmt_small_right)
-                            } else {
-                                self.measure_text_width(&sec_str, &self.fmt_small_right)
-                            }
-                            .ceil();
+                            let sec_w = self
+                                .measure_text_width(&sec_str, &self.fmt_small_right)
+                                .ceil();
                             let pct_w = if bar_tweening {
                                 self.measure_text_width_uncached(&pct_str, &self.fmt_mono_right)
                             } else {
@@ -4175,26 +4177,43 @@ impl D2dRenderer {
         text: &'a str,
         fmt: &IDWriteTextFormat,
         limit: f32,
-    ) -> &'a str {
+    ) -> (&'a str, f32) {
         if text.is_empty() || limit <= 0.0 {
-            return "";
+            return ("", 0.0);
         }
-        if self.measure_text_width_uncached(text, fmt) <= limit {
-            return text;
-        }
-        // Inputs are short. Binary-search by character without allocating an offset table.
-        let tail = |n| text.char_indices().nth(n).map_or("", |(i, _)| &text[i..]);
-        let mut lo = 0usize;
-        let mut hi = text.chars().count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.measure_text_width_uncached(tail(mid), fmt) <= limit {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+        let limit_bits = limit.to_bits();
+        if let Some((cached_text, cached_limit, offset, width)) = self.tail_cache.borrow().as_ref()
+        {
+            if *cached_limit == limit_bits && cached_text == text && text.is_char_boundary(*offset)
+            {
+                return (&text[*offset..], *width);
             }
         }
-        tail(lo)
+        let full_w = self.measure_text_width_uncached(text, fmt);
+        let (offset, width) = if full_w <= limit {
+            (0usize, full_w)
+        } else {
+            // Inputs are short. Binary-search by character without allocating an offset table.
+            let tail_at = |n| {
+                text.char_indices()
+                    .nth(n)
+                    .map_or((text.len(), ""), |(i, _)| (i, &text[i..]))
+            };
+            let mut lo = 0usize;
+            let mut hi = text.chars().count();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.measure_text_width_uncached(tail_at(mid).1, fmt) <= limit {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let (idx, slice) = tail_at(lo);
+            (idx, self.measure_text_width_uncached(slice, fmt))
+        };
+        *self.tail_cache.borrow_mut() = Some((text.to_owned(), limit_bits, offset, width));
+        (&text[offset..], width)
     }
 
     unsafe fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {

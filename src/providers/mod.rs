@@ -373,6 +373,18 @@ fn fresh_or_cached(mut s: ProviderSnapshot, now: DateTime<Utc>) -> ProviderSnaps
     s
 }
 
+/// Inspect a cached `last_good` snapshot for `key` if it is still within `CACHE_HOURS` and has
+/// at least one unexpired bar (or badge). Returns `(fetched_at, plan)`.
+fn last_good_info(key: &str, now: DateTime<Utc>) -> Option<(DateTime<Utc>, Option<String>)> {
+    let cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+    let old = cache.get(key)?;
+    if now - old.fetched_at >= chrono::Duration::hours(CACHE_HOURS) {
+        return None;
+    }
+    let has_unexpired = old.bars.iter().any(|b| b.resets_at.is_none_or(|r| r > now));
+    (has_unexpired || old.badge.is_some()).then(|| (old.fetched_at, old.plan.clone()))
+}
+
 /// Entry by entry, so a provider this build does not know (another version wrote it)
 /// is skipped instead of discarding the whole cache. Supports both legacy `ProviderId` keys
 /// and multi-account `"provider:account_id"` keys.

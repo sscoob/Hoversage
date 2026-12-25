@@ -207,9 +207,10 @@ fn finish_local_only(
             }
             if s.badge.is_none() {
                 s.badge = match (ext_spend, st_spend) {
-                    (Some(es), Some(ss)) if es >= 0.005 && ss >= 0.005 => {
+                    (Some(es), Some(ss)) if es >= 0.005 || ss >= 0.005 => {
                         Some(format!("${:.2} this week", es + ss))
                     }
+                    (None, Some(ss)) if ss >= 0.005 => Some(format!("${ss:.2} this week")),
                     _ => ext.badge,
                 };
             }
@@ -440,5 +441,22 @@ mod tests {
         assert_eq!(s2.local_tokens.unwrap().today_tokens, 25);
         assert_eq!(s2.badge.as_deref(), Some("$0.15 this week"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn finish_local_only_keeps_standalone_spend_when_extension_spend_is_zero() {
+        let mut ext = snapshot(ProviderId::Cline);
+        ext.status = ProviderStatus::Connected;
+        ext.badge = Some("$0.00 this week".into());
+        ext.note = Some("Tasks 1 today / 1 in 7d · $0.00 today".into());
+
+        let mut standalone = snapshot(ProviderId::Cline);
+        standalone.status = ProviderStatus::Connected;
+        standalone.badge = Some("$1.50 this week".into());
+
+        let mut s = snapshot(ProviderId::Cline);
+        finish_local_only(Some((ext, true)), Some(standalone), &mut s).unwrap();
+        assert_eq!(s.status, ProviderStatus::Connected);
+        assert_eq!(s.badge.as_deref(), Some("$1.50 this week"));
     }
 }

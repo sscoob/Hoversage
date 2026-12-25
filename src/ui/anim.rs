@@ -262,6 +262,17 @@ impl AnimState {
         v
     }
 
+    pub fn clear_action_hover(&mut self, action: UiAction) {
+        self.hover.remove(&HoverKey::Action(action));
+    }
+
+    pub fn clear_total_tokens_hover(&mut self) {
+        self.hover.remove(&HoverKey::TotalTokensCard);
+        for i in 0..7 {
+            self.hover.remove(&HoverKey::TrendBar(i));
+        }
+    }
+
     /// Tweened bar fill in [0, 1]; starts from 0 the first time a bar is seen.
     pub fn bar(
         &mut self,

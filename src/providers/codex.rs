@@ -271,6 +271,18 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                         )
                     });
                     if !cached.bars.is_empty() {
+                        // Do not let an older, incomplete local session fallback override a fresher
+                        // live API snapshot already in `last_good` (which retains plan & monthly credits).
+                        if error != "Account access denied" {
+                            if let Some((last_at, last_plan)) = last_good_info(&s.key(), now) {
+                                if last_at >= recorded_at {
+                                    return Err(error);
+                                }
+                                if cached.plan.is_none() {
+                                    cached.plan = last_plan;
+                                }
+                            }
+                        }
                         cached.fetched_at = recorded_at;
                         cached.local_tokens = s.local_tokens.take();
                         cached.note = Some("Last recorded session limits".into());

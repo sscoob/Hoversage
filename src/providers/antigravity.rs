@@ -487,9 +487,19 @@ fn fill_from_last(
             .unwrap_or(BAR_ORDER.len())
     });
     if kept {
-        s.note = Some("Some limits from last sync".into());
+        s.note = Some(if ok {
+            "Some limits from last sync".into()
+        } else {
+            "Limits from last sync".into()
+        });
         if !ok {
             s.status = ProviderStatus::Stale;
+        } else if !s.bars.is_empty() {
+            s.status = if s.bars.iter().all(|b| b.used_percent >= 100.0) {
+                ProviderStatus::RateLimited
+            } else {
+                ProviderStatus::Connected
+            };
         }
     }
     if ok || kept {
@@ -1662,5 +1672,29 @@ mod tests {
         let (res2, _) = merge_last_bars(&mut expired, Err(EXPIRED));
         assert_eq!(res2, Err(EXPIRED));
         assert_eq!(expired.bars.len(), 1);
+    }
+
+    #[test]
+    fn fill_from_last_recomputes_rate_limited_when_restored_bar_is_available() {
+        let now = Utc::now();
+        let mut last = vec![UsageBar {
+            label: "Gemini · 5h".into(),
+            used_percent: 25.0,
+            resets_at: Some(now + chrono::Duration::hours(2)),
+            window_seconds: None,
+            detail: None,
+        }];
+        let mut s = snapshot(ProviderId::Antigravity);
+        s.status = ProviderStatus::RateLimited;
+        s.bars.push(UsageBar {
+            label: "Claude & GPT · 5h".into(),
+            used_percent: 100.0,
+            resets_at: Some(now + chrono::Duration::hours(2)),
+            window_seconds: None,
+            detail: None,
+        });
+        fill_from_last(&mut s, &mut last, true, now);
+        assert_eq!(s.status, ProviderStatus::Connected);
+        assert_eq!(s.bars.len(), 2);
     }
 }
