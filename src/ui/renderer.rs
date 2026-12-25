@@ -9,7 +9,7 @@ use crate::ui::anim::{
     ScalarKey,
 };
 use crate::ui::icons::{
-    draw_chevron_icon, draw_close_icon, draw_copy_icon, draw_minimize_icon,
+    draw_back_chevron, draw_chevron_icon, draw_close_icon, draw_copy_icon, draw_minimize_icon,
     draw_pin_icon, draw_search_icon, draw_sliders_icon, IconGeometries,
 };
 use crate::ui::theme::Palette;
@@ -36,12 +36,12 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -240,41 +240,184 @@ struct BrushSet {
     scratch: ID2D1SolidColorBrush,
     /// Smooth linear gradient for top/bottom scroll edge fade masks.
     scroll_fade: ID2D1LinearGradientBrush,
+    /// Subtle ambient top header wash.
+    header_glow: ID2D1LinearGradientBrush,
+    /// Horizontal linear gradients for jewel-like quota progress bars.
+    bar_accent: ID2D1LinearGradientBrush,
+    bar_warn: ID2D1LinearGradientBrush,
+    bar_danger: ID2D1LinearGradientBrush,
+    /// Vertical linear gradients for 30-day History bar columns.
+    hist_bar_muted: ID2D1LinearGradientBrush,
+    hist_bar_accent: ID2D1LinearGradientBrush,
 }
 
 impl BrushSet {
+    unsafe fn make_linear(
+        rt: &ID2D1RenderTarget,
+        stops: &[D2D1_GRADIENT_STOP],
+        end_x: f32,
+        end_y: f32,
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        let collection = rt.CreateGradientStopCollection(
+            stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        rt.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                endPoint: D2D_POINT_2F { x: end_x, y: end_y },
+            },
+            None,
+            &collection,
+        )
+    }
+
     unsafe fn new(
         rt: &ID2D1RenderTarget,
         mode: ThemeMode,
         accent: AccentColor,
         pal: &Palette,
     ) -> windows::core::Result<Self> {
-        let fade_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: with_alpha(pal.bg, 0.85),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: with_alpha(pal.bg, 0.30),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: with_alpha(pal.bg, 0.0),
-            },
-        ];
-        let stop_collection = rt.CreateGradientStopCollection(
-            &fade_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
+        let is_light = mode == ThemeMode::Light;
+        let scroll_fade = Self::make_linear(
+            rt,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: with_alpha(pal.bg, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.16,
+                    color: with_alpha(pal.bg, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.56,
+                    color: with_alpha(pal.bg, 0.72),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: with_alpha(pal.bg, 0.0),
+                },
+            ],
+            0.0,
+            24.0,
         )?;
-        let scroll_fade = rt.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                endPoint: D2D_POINT_2F { x: 0.0, y: 12.0 },
-            },
-            None,
-            &stop_collection,
+        let header_glow = Self::make_linear(
+            rt,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: with_alpha(pal.accent, if is_light { 0.045 } else { 0.065 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: with_alpha(pal.accent, 0.0),
+                },
+            ],
+            0.0,
+            HEADER_H,
+        )?;
+        let bar_grad = |col: D2D1_COLOR_F| {
+            let root = if is_light {
+                mix(col, pal.text_primary, 0.08)
+            } else {
+                mix(col, pal.bg, 0.22)
+            };
+            let tip = if is_light {
+                col
+            } else {
+                mix(
+                    col,
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    0.12,
+                )
+            };
+            Self::make_linear(
+                rt,
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: root,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.72,
+                        color: col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: tip,
+                    },
+                ],
+                100.0,
+                0.0,
+            )
+        };
+        let bar_accent = bar_grad(pal.accent)?;
+        let bar_warn = bar_grad(pal.warn)?;
+        let bar_danger = bar_grad(pal.danger)?;
+        let hist_bar_muted = Self::make_linear(
+            rt,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: if is_light {
+                        D2D1_COLOR_F {
+                            r: 0.45,
+                            g: 0.46,
+                            b: 0.51,
+                            a: 0.42,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: 0.82,
+                            g: 0.84,
+                            b: 0.90,
+                            a: 0.34,
+                        }
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: if is_light {
+                        D2D1_COLOR_F {
+                            r: 0.45,
+                            g: 0.46,
+                            b: 0.51,
+                            a: 0.18,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: 0.82,
+                            g: 0.84,
+                            b: 0.90,
+                            a: 0.16,
+                        }
+                    },
+                },
+            ],
+            0.0,
+            100.0,
+        )?;
+        let hist_bar_accent = Self::make_linear(
+            rt,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: pal.accent,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: mix(pal.accent, pal.card, if is_light { 0.34 } else { 0.42 }),
+                },
+            ],
+            0.0,
+            100.0,
         )?;
         Ok(Self {
             key: (mode, accent),
@@ -297,6 +440,12 @@ impl BrushSet {
             scrollbar: rt.CreateSolidColorBrush(&pal.scrollbar, None)?,
             scratch: rt.CreateSolidColorBrush(&pal.text_primary, None)?,
             scroll_fade,
+            header_glow,
+            bar_accent,
+            bar_warn,
+            bar_danger,
+            hist_bar_muted,
+            hist_bar_accent,
         })
     }
 
@@ -322,12 +471,15 @@ pub struct D2dRenderer {
     utf16_buf: RefCell<Vec<u16>>,
     // Text formats
     fmt_brand: IDWriteTextFormat,
+    fmt_hero: IDWriteTextFormat,
+    fmt_stat: IDWriteTextFormat,
     fmt_card_title: IDWriteTextFormat,
     fmt_label: IDWriteTextFormat,
     fmt_mono_right: IDWriteTextFormat,
     fmt_mono_left: IDWriteTextFormat,
     fmt_pill: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
+    fmt_small_right: IDWriteTextFormat,
     fmt_section: IDWriteTextFormat,
     fmt_center_title: IDWriteTextFormat,
     fmt_center_muted: IDWriteTextFormat,
@@ -500,6 +652,22 @@ impl D2dRenderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
+            let fmt_hero = make_format(
+                &dwrite_factory,
+                ui_font,
+                DWRITE_FONT_WEIGHT_BOLD,
+                21.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_stat = make_format(
+                &dwrite_factory,
+                ui_font,
+                DWRITE_FONT_WEIGHT_BOLD,
+                15.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
             let fmt_card_title = make_format(
                 &dwrite_factory,
                 ui_font,
@@ -548,6 +716,14 @@ impl D2dRenderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
+            let fmt_small_right = make_format(
+                &dwrite_factory,
+                ui_font,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
             let fmt_section = make_format(
                 &dwrite_factory,
                 ui_font,
@@ -574,11 +750,14 @@ impl D2dRenderer {
             )?;
             let _ = fmt_center_muted.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
+            set_ellipsis_trimming(&dwrite_factory, &fmt_hero);
+            set_ellipsis_trimming(&dwrite_factory, &fmt_stat);
             set_ellipsis_trimming(&dwrite_factory, &fmt_card_title);
             set_ellipsis_trimming(&dwrite_factory, &fmt_label);
             set_ellipsis_trimming(&dwrite_factory, &fmt_mono_right);
             set_ellipsis_trimming(&dwrite_factory, &fmt_pill);
             set_ellipsis_trimming(&dwrite_factory, &fmt_small);
+            set_ellipsis_trimming(&dwrite_factory, &fmt_small_right);
             set_ellipsis_trimming(&dwrite_factory, &fmt_section);
 
             let dash_stroke = d2d_factory
@@ -606,12 +785,15 @@ impl D2dRenderer {
                 width_cache: RefCell::new(HashMap::with_capacity(12)),
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_brand,
+                fmt_hero,
+                fmt_stat,
                 fmt_card_title,
                 fmt_label,
                 fmt_mono_right,
                 fmt_mono_left,
                 fmt_pill,
                 fmt_small,
+                fmt_small_right,
                 fmt_section,
                 fmt_center_title,
                 fmt_center_muted,
@@ -1094,6 +1276,17 @@ impl D2dRenderer {
             rt.BeginDraw();
             rt.Clear(Some(&pal.bg));
 
+                // Whisper-subtle ambient header wash for flagship hardware depth
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 1.0,
+                        top: 1.0,
+                        right: (w - 1.0).max(1.0),
+                        bottom: HEADER_H,
+                    },
+                    &brushes.header_glow,
+                );
+
                 // Subtle outer 1px border frame (8 DIP matches Windows 11 DWMWCP_ROUND)
                 let frame_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1168,11 +1361,11 @@ impl D2dRenderer {
                     content_height = ch;
                     reveal_busy = busy;
 
-                    // Smooth linear-gradient scroll edge fade masks so scrolled cards melt under header/footer
+                    // Smooth 24px linear-gradient scroll edge fade masks (hits opaque 3.8px before edge so nothing peeks)
                     if content_height > viewport_height + 2.0 {
-                        const FADE_H: f32 = 14.0;
+                        const FADE_H: f32 = 24.0;
                         let max_scroll = (content_height - viewport_height).max(1.0);
-                        let top_fade = (state.scroll_y / FADE_H).clamp(0.0, 1.0);
+                        let top_fade = (state.scroll_y / 12.0).clamp(0.0, 1.0);
                         if top_fade > 0.01 {
                             let bottom_y = (body_clip.top + FADE_H).min(body_clip.bottom);
                             brushes.scroll_fade.SetStartPoint(D2D_POINT_2F {
@@ -1194,7 +1387,7 @@ impl D2dRenderer {
                                 &brushes.scroll_fade,
                             );
                         }
-                        let bot_fade = ((max_scroll - state.scroll_y) / FADE_H).clamp(0.0, 1.0);
+                        let bot_fade = ((max_scroll - state.scroll_y) / 12.0).clamp(0.0, 1.0);
                         if bot_fade > 0.01 {
                             let top_y = (body_clip.bottom - FADE_H).max(body_clip.top);
                             brushes.scroll_fade.SetStartPoint(D2D_POINT_2F {
@@ -1224,7 +1417,7 @@ impl D2dRenderer {
                         let sb_target = if scroll_moving || near_edge {
                             1.0
                         } else {
-                            0.38
+                            0.52
                         };
                         let sb_vis = self.anim.borrow_mut().scalar(
                             ScalarKey::ScrollbarVis,
@@ -1239,12 +1432,12 @@ impl D2dRenderer {
                             let max_scroll = (content_height - viewport_height).max(1.0);
                             let frac = (state.scroll_y / max_scroll).clamp(0.0, 1.0);
                             let thumb_y = HEADER_H + 6.0 + frac * (track_h - thumb_h);
-                            let thumb_w = 2.6 + 1.1 * ((sb_vis - 0.38).max(0.0) / 0.62);
+                            let thumb_w = 2.6 + 1.1 * ((sb_vis - 0.52).max(0.0) / 0.48);
                             let sb_rect = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: w - 2.4 - thumb_w,
+                                    left: w - 4.0 - thumb_w,
                                     top: thumb_y,
-                                    right: w - 2.4,
+                                    right: w - 4.0,
                                     bottom: thumb_y + thumb_h,
                                 },
                                 radiusX: thumb_w * 0.5,
@@ -1589,7 +1782,8 @@ impl D2dRenderer {
         let cy = HEADER_H * 0.5;
         // Compute button strip bounds first so brand/title never collides with header actions.
         let btn_size = 28.0;
-        let btn_gap = 3.0;
+        let btn_gap = 2.5;
+        let sep_gap = 9.0; // Subtle vertical divider between utility tools and OS window controls
         let buttons = [
             UiAction::OpenSearch,
             UiAction::ToggleAlwaysOnTop,
@@ -1603,7 +1797,8 @@ impl D2dRenderer {
         } else {
             &buttons[1..]
         };
-        let total_w = (buttons.len() as f32) * btn_size + ((buttons.len() - 1) as f32) * btn_gap;
+        let total_w =
+            (buttons.len() as f32) * btn_size + ((buttons.len() - 1) as f32) * btn_gap + sep_gap;
         let mut bx = w - PAD_X - total_w;
         let max_left_right = (bx - 8.0).max(PAD_X + 60.0);
 
@@ -1612,21 +1807,39 @@ impl D2dRenderer {
         } else {
             let rect = D2D_RECT_F {
                 left: PAD_X,
-                right: PAD_X + 54.0,
+                right: PAD_X + 58.0,
                 top: cy - 12.0,
                 bottom: cy + 12.0,
             };
             let action = UiAction::CloseSubView;
             let (hover, press) = self.animate_press_hover(action, rect, state.hover_point, state);
+            let back_rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: 6.5,
+                radiusY: 6.5,
+            };
             rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                },
+                &back_rr,
                 b.set_scratch(mix(pal.pill_bg, pal.btn_hover, hover.max(press))),
             );
-            self.draw_text(rt, "‹  Back", &self.fmt_pill, rect, &b.text_pri);
+            rt.DrawRoundedRectangle(
+                &back_rr,
+                b.set_scratch(with_alpha(pal.border, 0.72)),
+                1.0,
+                None,
+            );
+            draw_back_chevron(rt, rect.left + 12.0, cy, &b.text_pri);
+            self.draw_text(
+                rt,
+                "Back",
+                &self.fmt_pill,
+                D2D_RECT_F {
+                    left: rect.left + 16.0,
+                    right: rect.right - 4.0,
+                    ..rect
+                },
+                &b.text_pri,
+            );
             hit_zones.push(HitZone { rect, action });
             let title = match state.view {
                 ViewMode::History => "Token History",
@@ -1648,10 +1861,24 @@ impl D2dRenderer {
             );
         }
 
-        // Desktop app header controls: Search, Pin (Always on Top), Refresh, Settings, Minimize, Close to Tray
+        // Desktop app header controls: Search, Pin, Refresh, Settings | Minimize, Close to Tray
         let by = cy - btn_size * 0.5;
 
         for &action in buttons {
+            if action == UiAction::MinimizeWindow {
+                // Dead-center the vertical hairline between Settings' right edge (bx - btn_gap) and Minimize's left edge (bx + sep_gap)
+                let div_x = (bx - btn_gap + (btn_gap + sep_gap) * 0.5).floor();
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: div_x,
+                        top: cy - 7.0,
+                        right: div_x + 1.0,
+                        bottom: cy + 7.0,
+                    },
+                    b.set_scratch(with_alpha(pal.border, 0.85)),
+                );
+                bx += sep_gap;
+            }
             let hit_r = D2D_RECT_F {
                 left: bx,
                 top: by,
@@ -1677,14 +1904,21 @@ impl D2dRenderer {
                 radiusY: 7.0,
             };
             if active {
-                rt.FillRoundedRectangle(&rr, &b.accent_bg);
+                // Calm monochrome active capsule + crisp accent icon (avoids neon box clutter)
+                rt.FillRoundedRectangle(&rr, b.set_scratch(pal.btn_hover));
+                rt.DrawRoundedRectangle(
+                    &rr,
+                    b.set_scratch(with_alpha(pal.border, 0.90)),
+                    1.0,
+                    None,
+                );
             } else if hv > 0.0 {
                 let hover_bg = b.set_scratch(with_alpha(pal.btn_hover, hv * (1.0 - 0.15 * pv)));
                 rt.FillRoundedRectangle(&rr, hover_bg);
             }
 
             let icon_brush = if active {
-                &b.accent
+                &b.accent_text
             } else {
                 b.set_scratch(mix(pal.text_secondary, pal.text_primary, hv))
             };
@@ -1847,14 +2081,20 @@ impl D2dRenderer {
             } else {
                 pal.pill_bg
             };
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: button,
-                    radiusX: 10.0,
-                    radiusY: 10.0,
-                },
-                b.set_scratch(bg),
-            );
+            let pill_rr = D2D1_ROUNDED_RECT {
+                rect: button,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            rt.FillRoundedRectangle(&pill_rr, b.set_scratch(bg));
+            if !highlighted {
+                rt.DrawRoundedRectangle(
+                    &pill_rr,
+                    b.set_scratch(with_alpha(pal.border, 0.72)),
+                    1.0,
+                    None,
+                );
+            }
             self.draw_text(
                 rt,
                 if renaming { "Save" } else { "Hot" },
@@ -1863,7 +2103,7 @@ impl D2dRenderer {
                 if highlighted {
                     &b.accent_text
                 } else {
-                    &b.text_sec
+                    &b.text_muted
                 },
             );
             hit_zones.push(HitZone {
@@ -2126,7 +2366,7 @@ impl D2dRenderer {
                     tok_hovered,
                     state.reduced_motion,
                 );
-                draw_card_shell(rt, b, pal, card_rect, tok_hv, body_hover, 0.0);
+                draw_card_shell(rt, b, pal, card_rect, tok_hv, body_hover, 0.0, None);
 
                 let active_total = breakdown.active_total;
                 let displayed_total = self.anim.borrow_mut().scalar(
@@ -2143,22 +2383,22 @@ impl D2dRenderer {
                     active_total
                 };
 
-                // Segmented Today / 7d / 30d toggle on the right with spring-sliding active pill
-                let seg_h = 24.0;
+                // Segmented Today / 7d / 30d toggle on the right with sleek elevated monochrome thumb
+                let seg_h = 22.0;
                 let seg_top = card_rect.top + (TOTAL_TOKENS_CARD_H - seg_h) * 0.5;
                 let seg_widths: [(TokenPeriod, f32); 3] = [
                     (TokenPeriod::Today, 44.0),
-                    (TokenPeriod::Week, 32.0),
-                    (TokenPeriod::Month, 36.0),
+                    (TokenPeriod::Week, 31.0),
+                    (TokenPeriod::Month, 35.0),
                 ];
                 let seg_gap = 2.0;
                 let seg_pad = 3.0;
                 let group_w =
                     seg_widths.iter().map(|(_, sw)| *sw).sum::<f32>() + seg_gap * 2.0 + seg_pad * 2.0;
                 let group_rect = D2D_RECT_F {
-                    left: card_rect.right - 12.0 - group_w,
+                    left: card_rect.right - 13.0 - group_w,
                     top: seg_top - seg_pad,
-                    right: card_rect.right - 12.0,
+                    right: card_rect.right - 13.0,
                     bottom: seg_top + seg_h + seg_pad,
                 };
                 rt.FillRoundedRectangle(
@@ -2206,8 +2446,33 @@ impl D2dRenderer {
                     radiusX: 6.0,
                     radiusY: 6.0,
                 };
-                rt.FillRoundedRectangle(&sliding_rr, &b.accent_bg);
-                rt.DrawRoundedRectangle(&sliding_rr, &b.accent, 1.0, None);
+                let is_light_tok = pal.bg.r > 0.5;
+                let thumb_fill = if is_light_tok {
+                    pal.card
+                } else {
+                    mix(
+                        pal.card,
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        0.09,
+                    )
+                };
+                let thumb_border = if is_light_tok {
+                    with_alpha(pal.border, 0.92)
+                } else {
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.16,
+                    }
+                };
+                rt.FillRoundedRectangle(&sliding_rr, b.set_scratch(thumb_fill));
+                rt.DrawRoundedRectangle(&sliding_rr, b.set_scratch(thumb_border), 1.0, None);
 
                 let mut sx = group_rect.left + seg_pad;
                 for (period, sw) in seg_widths {
@@ -2235,9 +2500,9 @@ impl D2dRenderer {
                         &self.fmt_pill,
                         sr,
                         if selected {
-                            &b.accent_text
-                        } else if hovered {
                             &b.text_pri
+                        } else if hovered {
+                            &b.text_sec
                         } else {
                             &b.text_muted
                         },
@@ -2246,7 +2511,7 @@ impl D2dRenderer {
                     sx += sw + seg_gap;
                 }
 
-                // Left side: label + rolling total count + contributing provider count
+                // Left side: uppercase eyebrow + commanding 21.5pt Bold hero count + account count
                 let left_r = group_rect.left - 8.0;
                 self.draw_text(
                     rt,
@@ -2254,17 +2519,17 @@ impl D2dRenderer {
                     &self.fmt_section,
                     D2D_RECT_F {
                         left: card_rect.left + 13.0,
-                        top: card_rect.top + 8.0,
+                        top: card_rect.top + 6.0,
                         right: left_r,
-                        bottom: card_rect.top + 22.0,
+                        bottom: card_rect.top + 18.0,
                     },
                     &b.text_muted,
                 );
-                let total_label = format_tokens(shown_total);
+                let total_label = format_tokens_clean(shown_total);
                 let total_w = if rolling {
-                    self.measure_text_width_uncached(&total_label, &self.fmt_brand)
+                    self.measure_text_width_uncached(&total_label, &self.fmt_hero)
                 } else {
-                    self.measure_text_width(&total_label, &self.fmt_brand)
+                    self.measure_text_width(&total_label, &self.fmt_hero)
                 };
                 let val_brush = if rolling {
                     b.set_scratch(mix(pal.text_primary, pal.accent_text, 0.55))
@@ -2274,19 +2539,19 @@ impl D2dRenderer {
                 self.draw_text(
                     rt,
                     &total_label,
-                    &self.fmt_brand,
+                    &self.fmt_hero,
                     D2D_RECT_F {
                         left: card_rect.left + 13.0,
-                        top: card_rect.top + 24.0,
+                        top: card_rect.top + 18.0,
                         right: (card_rect.left + 13.0 + total_w + 4.0).min(left_r),
                         bottom: card_rect.top + 46.0,
                     },
                     val_brush,
                 );
-                let sub_left = card_rect.left + 13.0 + total_w + 6.0;
+                let sub_left = card_rect.left + 13.0 + total_w + 7.0;
                 if sub_left + 36.0 < left_r {
                     let sub = format!(
-                        "· {} {}",
+                        "{} {}",
                         breakdown.count,
                         if breakdown.count == 1 { "account" } else { "accounts" }
                     );
@@ -2296,9 +2561,9 @@ impl D2dRenderer {
                         &self.fmt_small,
                         D2D_RECT_F {
                             left: sub_left,
-                            top: card_rect.top + 27.0,
+                            top: card_rect.top + 25.0,
                             right: left_r,
-                            bottom: card_rect.top + 44.0,
+                            bottom: card_rect.top + 43.0,
                         },
                         &b.text_muted,
                     );
@@ -2359,13 +2624,54 @@ impl D2dRenderer {
                 }
 
                 if let Some(bars) = bars {
+                    let strip_top = card_rect.bottom - TREND_ROW_H;
+                    let strip_r = D2D_RECT_F {
+                        top: strip_top,
+                        ..card_rect
+                    };
+                    let strip_hover = is_hovered(body_hover, strip_r);
+                    if strip_hover {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: card_rect.left + 4.0,
+                                    top: strip_top + 1.0,
+                                    right: card_rect.right - 4.0,
+                                    bottom: card_rect.bottom - 3.0,
+                                },
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            },
+                            b.set_scratch(with_alpha(pal.btn_hover, 0.65)),
+                        );
+                    }
+                    // Subtle hairline separator above the 7d trend footer strip
+                    rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: card_rect.left + 13.0,
+                            top: strip_top - 2.0,
+                            right: card_rect.right - 13.0,
+                            bottom: strip_top - 1.0,
+                        },
+                        b.set_scratch(with_alpha(pal.border, 0.55)),
+                    );
                     hit_zones.push(HitZone {
-                        rect: D2D_RECT_F { top: card_rect.bottom - TREND_ROW_H, ..card_rect },
+                        rect: strip_r,
                         action: UiAction::OpenHistory,
                     });
                     let bottom = card_rect.bottom - 7.0;
                     let start = card_rect.left + 13.0;
                     let rects = trend_rects(start, bottom, bars);
+                    // Subtle 1px baseline rail beneath the 7d sparkline (sits below bar bottom so pixel gaps stay crisp)
+                    rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: start,
+                            top: bottom + 1.0,
+                            right: start + 60.0,
+                            bottom: bottom + 2.0,
+                        },
+                        b.set_scratch(with_alpha(pal.border, 0.60)),
+                    );
                     let hovered = rects.iter().position(|&rect| is_hovered(body_hover, rect));
                     for (idx, rect) in rects.into_iter().enumerate() {
                         let fade = self.anim.borrow_mut().hover(
@@ -2378,11 +2684,12 @@ impl D2dRenderer {
                         } else {
                             pal.text_muted
                         };
+                        let bar_r = ((rect.bottom - rect.top) * 0.45).min(1.0);
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect,
-                                radiusX: 1.0,
-                                radiusY: 1.0,
+                                radiusX: bar_r,
+                                radiusY: bar_r,
                             },
                             b.set_scratch(mix(idle, pal.accent, fade)),
                         );
@@ -2394,23 +2701,31 @@ impl D2dRenderer {
                         &self.fmt_small,
                         D2D_RECT_F {
                             left: start + 69.0,
-                            right: card_rect.right - 122.0,
-                            top: bottom - 16.0,
-                            bottom,
+                            right: card_rect.right - 118.0,
+                            top: bottom - 15.0,
+                            bottom: bottom + 1.0,
                         },
-                        &b.text_muted,
+                        if hovered.is_some() {
+                            &b.text_pri
+                        } else {
+                            &b.text_muted
+                        },
                     );
                     self.draw_text(
                         rt,
-                        "30-day history  ›",
-                        &self.fmt_pill,
+                        "30-day history ›",
+                        &self.fmt_small_right,
                         D2D_RECT_F {
-                            left: card_rect.right - 106.0,
-                            right: card_rect.right - 5.0,
-                            top: bottom - 16.0,
-                            bottom,
+                            left: card_rect.right - 114.0,
+                            right: card_rect.right - 13.0,
+                            top: bottom - 15.0,
+                            bottom: bottom + 1.0,
                         },
-                        &b.accent_text,
+                        if strip_hover {
+                            &b.accent_text
+                        } else {
+                            &b.text_sec
+                        },
                     );
                 }
                 y += card_h + gap;
@@ -2469,35 +2784,23 @@ impl D2dRenderer {
             } else {
                 0.05
             };
-            draw_card_shell(rt, b, pal, card_rect, hv, body_hover, sheen_alpha);
-
-            // Subtle left-edge status bar so urgent/problem cards scan in a glance
-            let status_strip = match provider.status {
+            let max_bar_pct = provider
+                .bars
+                .iter()
+                .filter_map(|bar| bar.used_percent.is_finite().then_some(bar.used_percent))
+                .fold(0.0f64, f64::max);
+            // Smooth rounded semantic border tint (replaces awkward straight left-edge stripe)
+            let border_tint = match provider.status {
                 ProviderStatus::RateLimited | ProviderStatus::Expired | ProviderStatus::Error => {
-                    Some(with_alpha(pal.danger, 0.82))
+                    Some(with_alpha(pal.danger, 0.42))
                 }
-                ProviderStatus::Stale => Some(with_alpha(pal.warn, 0.72)),
+                ProviderStatus::Stale => Some(with_alpha(pal.warn, 0.38)),
+                ProviderStatus::Connected if max_bar_pct >= 95.0 => {
+                    Some(with_alpha(pal.danger, 0.34))
+                }
                 _ => None,
             };
-            if let Some(strip_col) = status_strip {
-                let inset_y = (ch * 0.24).clamp(7.0, 12.0);
-                if card_rect.bottom - card_rect.top > inset_y * 2.0 + 4.0 {
-                    let strip_b = b.set_scratch(strip_col);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: card_rect.left + 1.0,
-                                top: card_rect.top + inset_y,
-                                right: card_rect.left + 3.5,
-                                bottom: card_rect.bottom - inset_y,
-                            },
-                            radiusX: 1.25,
-                            radiusY: 1.25,
-                        },
-                        strip_b,
-                    );
-                }
-            }
+            draw_card_shell(rt, b, pal, card_rect, hv, body_hover, sheen_alpha, border_tint);
 
             let inner_l = card_rect.left + 12.0;
             let inner_r = card_rect.right - 12.0;
@@ -2506,30 +2809,44 @@ impl D2dRenderer {
             let hdr_bot = hdr_top + 22.0;
             let hdr_mid = (hdr_top + hdr_bot) * 0.5;
 
-            // Smooth rotating collapse/expand target covering chevron, status dot, and provider icon
-            let chev_right =
-                inner_l + 22.0 + if state.config.show_provider_icons { 21.0 } else { 0.0 };
+            let has_collapsible_body = !provider.bars.is_empty()
+                || card_footer_lines(provider, compact).iter().any(Option::is_some);
+            let show_icons = state.config.show_provider_icons;
+            let chev_right = inner_l + if show_icons { 22.0 } else { 14.0 };
             let chev_r = D2D_RECT_F {
-                left: inner_l - 4.0,
+                left: card_rect.left + 2.0,
                 top: hdr_top + 1.0,
                 right: chev_right,
                 bottom: hdr_bot - 1.0,
             };
             let chev_hover = is_hovered(body_hover, chev_r);
-            draw_chevron_icon(
-                rt,
-                inner_l + 3.0,
-                hdr_mid,
-                collapse_t,
-                if chev_hover { &b.text_pri } else { &b.text_muted },
-            );
+            // Reveal whisper-quiet collapse chevron in the left gutter on hover/collapsed so the icon axis stays flush.
+            let chev_vis = if has_collapsible_body {
+                hv.max(collapse_t)
+            } else {
+                collapse_t
+            };
+            if chev_vis > 0.05 {
+                let chev_col = if chev_hover {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                };
+                draw_chevron_icon(
+                    rt,
+                    card_rect.left + 8.0,
+                    hdr_mid,
+                    collapse_t,
+                    b.set_scratch(with_alpha(chev_col, chev_vis * 0.85)),
+                );
+            }
             hit_zones.push(HitZone {
                 rect: chev_r,
                 action: UiAction::ToggleCollapseCard(akey),
             });
             let header_zones_from = hit_zones.len();
 
-            // Small status dot
+            // Clean 1-emblem left axis aligned flush with bar labels below
             let dot_brush = match provider.status {
                 ProviderStatus::Connected => &b.accent,
                 ProviderStatus::RateLimited | ProviderStatus::Expired | ProviderStatus::Error => {
@@ -2538,52 +2855,93 @@ impl D2dRenderer {
                 ProviderStatus::Stale => &b.warn,
                 ProviderStatus::NotDetected => &b.text_muted,
             };
-            let dot_center = D2D_POINT_2F {
-                x: inner_l + 16.5,
-                y: hdr_mid,
-            };
-            if matches!(
-                provider.status,
-                ProviderStatus::Connected | ProviderStatus::RateLimited
-            ) {
-                let pulse_active = !state.reduced_motion
-                    && (state.config.ambient_motion || state.is_refreshing || state.open_t < 2.4);
-                let halo_color = if provider.status == ProviderStatus::RateLimited {
-                    pal.danger
-                } else {
-                    pal.accent
-                };
-                let (halo_alpha, r) = if pulse_active {
-                    let period = if provider.status == ProviderStatus::RateLimited {
-                        1.8
+            let name_left = if show_icons {
+                let icon_cx = inner_l + 8.0;
+                crate::ui::icons::draw_provider_icon(
+                    rt,
+                    provider.id,
+                    icon_cx,
+                    hdr_mid,
+                    15.0,
+                    if matches!(provider.status, ProviderStatus::NotDetected) {
+                        &b.text_muted
                     } else {
-                        2.6
-                    };
-                    let phase = ((state.time + idx as f32 * 0.55) / period).rem_euclid(1.0);
-                    (0.55 * (1.0 - phase), 3.2 + 5.6 * ease_out_cubic(phase))
-                } else {
-                    (0.24, 5.2)
+                        &b.text_pri
+                    },
+                );
+                // Crisp status presence pip tucked cleanly past the icon corner so strokes never clip
+                let pip = D2D_POINT_2F {
+                    x: icon_cx + 7.5,
+                    y: hdr_mid + 6.1,
                 };
-                let halo = b.set_scratch(with_alpha(halo_color, halo_alpha));
-                rt.DrawEllipse(
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pip,
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    },
+                    &b.card,
+                );
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pip,
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    dot_brush,
+                );
+                inner_l + 24.0
+            } else {
+                let dot_center = D2D_POINT_2F {
+                    x: inner_l + 4.5,
+                    y: hdr_mid,
+                };
+                if matches!(
+                    provider.status,
+                    ProviderStatus::Connected | ProviderStatus::RateLimited
+                ) {
+                    let pulse_active = !state.reduced_motion
+                        && (state.config.ambient_motion
+                            || state.is_refreshing
+                            || state.open_t < 2.4);
+                    let halo_color = if provider.status == ProviderStatus::RateLimited {
+                        pal.danger
+                    } else {
+                        pal.accent
+                    };
+                    let (halo_alpha, r) = if pulse_active {
+                        let period = if provider.status == ProviderStatus::RateLimited {
+                            1.8
+                        } else {
+                            2.6
+                        };
+                        let phase = ((state.time + idx as f32 * 0.55) / period).rem_euclid(1.0);
+                        (0.55 * (1.0 - phase), 3.2 + 5.0 * ease_out_cubic(phase))
+                    } else {
+                        (0.24, 5.0)
+                    };
+                    let halo = b.set_scratch(with_alpha(halo_color, halo_alpha));
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: dot_center,
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        halo,
+                        1.2,
+                        None,
+                    );
+                }
+                rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: dot_center,
-                        radiusX: r,
-                        radiusY: r,
+                        radiusX: 3.1,
+                        radiusY: 3.1,
                     },
-                    halo,
-                    1.2,
-                    None,
+                    dot_brush,
                 );
-            }
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: dot_center,
-                    radiusX: 3.2,
-                    radiusY: 3.2,
-                },
-                dot_brush,
-            );
+                inner_l + 16.0
+            };
 
             // Right header badge (collapsed shows tightest bar summary!)
             let right_pill: Option<(Cow<'_, str>, &ID2D1SolidColorBrush, &ID2D1SolidColorBrush)> =
@@ -2619,19 +2977,6 @@ impl D2dRenderer {
                     }
                 };
 
-            let mut name_left = inner_l + 28.0;
-            if state.config.show_provider_icons {
-                crate::ui::icons::draw_provider_icon(
-                    rt,
-                    provider.id,
-                    name_left + 8.0,
-                    hdr_mid,
-                    16.0,
-                    &b.text_sec,
-                );
-                name_left += 21.0;
-            }
-
             let star_rect = D2D_RECT_F {
                 left: inner_r - 20.0,
                 right: inner_r,
@@ -2647,8 +2992,19 @@ impl D2dRenderer {
                 );
             }
             if pinned || focused || hv > 0.01 {
+                let is_status_alert = matches!(
+                    provider.status,
+                    ProviderStatus::RateLimited
+                        | ProviderStatus::Expired
+                        | ProviderStatus::Error
+                        | ProviderStatus::Stale
+                );
                 let brush = if pinned {
-                    &b.accent_text
+                    if is_status_alert {
+                        &b.text_pri
+                    } else {
+                        &b.accent_text
+                    }
                 } else {
                     b.set_scratch(with_alpha(
                         pal.text_secondary,
@@ -2802,13 +3158,17 @@ impl D2dRenderer {
                         right: px + pw,
                         bottom: hdr_bot - 2.0,
                     };
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 5.0,
-                            radiusY: 5.0,
-                        },
-                        &b.pill_bg,
+                    let prr = D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    rt.FillRoundedRectangle(&prr, &b.pill_bg);
+                    rt.DrawRoundedRectangle(
+                        &prr,
+                        b.set_scratch(with_alpha(pal.border, 0.70)),
+                        1.0,
+                        None,
                     );
                     self.draw_text(rt, plan, &self.fmt_pill, pr, &b.text_sec);
                 }
@@ -2828,7 +3188,15 @@ impl D2dRenderer {
                 let row_step = if compact { 27.0 } else { 35.0 };
                 let bar_offset = if compact { 17.5 } else { 21.0 };
                 let base_bar_h = if compact { 4.5 } else { 6.0 };
-                let mut row_y = hdr_bot + if compact { 5.0 } else { 9.0 };
+                // Balance vertical breathing room cleanly on single-note state cards with no bars
+                let mut row_y = hdr_bot
+                    + if compact {
+                        5.0
+                    } else if provider.bars.is_empty() {
+                        5.5
+                    } else {
+                        9.0
+                    };
 
                 for (bar_idx, bar) in provider.bars.iter().enumerate() {
                     if row_y >= h - FOOTER_H {
@@ -2886,13 +3254,16 @@ impl D2dRenderer {
                     );
                     if row_hv > 0.01 {
                         let tint = b.set_scratch(with_alpha(pal.btn_hover, 0.42 * row_hv));
+                        let hover_bot = (row_y + bar_offset + base_bar_h + 5.0)
+                            .min(card_rect.bottom - 3.5)
+                            .max(row_y + 10.0);
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: inner_l - 6.0,
                                     top: row_y - 2.0,
                                     right: inner_r + 6.0,
-                                    bottom: row_y + bar_offset + base_bar_h + 4.0,
+                                    bottom: hover_bot,
                                 },
                                 radiusX: 6.0,
                                 radiusY: 6.0,
@@ -2963,7 +3334,8 @@ impl D2dRenderer {
                         } else {
                             0.0
                         };
-                        let (chip_bg, chip_border, chip_text) = pal.reset_chip_colors(breath);
+                        let (chip_bg, chip_border, chip_text) =
+                            pal.reset_chip_colors_for(bar.used_percent, breath);
                         let chip_rr = D2D1_ROUNDED_RECT {
                             rect: chip_rect,
                             radiusX: 4.5,
@@ -2977,7 +3349,8 @@ impl D2dRenderer {
                         self.draw_text(rt, &when, &self.fmt_pill, chip_rect, chip_text_b);
                         label_r
                     } else {
-                        let meta_str = if let Some(resets) = bar.resets_at {
+                        // Two-tier hierarchy: bold primary percentage + calm muted secondary reset/pace metadata.
+                        let secondary: Option<String> = if let Some(resets) = bar.resets_at {
                             let when = if let Some(eta) = &eta {
                                 format!("resets {} · {eta}", format_reset_at(resets, now))
                             } else if row_hover && resets > now {
@@ -2985,35 +3358,77 @@ impl D2dRenderer {
                             } else {
                                 format_reset_countdown(resets, now)
                             };
-                            format!("{pct_str} · {when}")
-                        } else if let Some(detail) = &bar.detail {
-                            format!("{pct_str} · {detail}")
+                            Some(format!("· {when}"))
                         } else {
-                            pct_str
+                            bar.detail.as_ref().map(|detail| format!("· {detail}"))
                         };
 
-                        let fmt = &self.fmt_mono_right;
-                        let meta_w = if bar_tweening {
-                            self.measure_text_width_uncached(&meta_str, fmt)
+                        if let Some(sec_str) = secondary {
+                            let sec_w = if bar_tweening {
+                                self.measure_text_width_uncached(&sec_str, &self.fmt_small_right)
+                            } else {
+                                self.measure_text_width(&sec_str, &self.fmt_small_right)
+                            }
+                            .ceil();
+                            let pct_w = if bar_tweening {
+                                self.measure_text_width_uncached(&pct_str, &self.fmt_mono_right)
+                            } else {
+                                self.measure_text_width(&pct_str, &self.fmt_mono_right)
+                            }
+                            .ceil();
+                            let max_sec_w = (inner_r - inner_l - 64.0 - pct_w - 6.0).max(24.0);
+                            let sec_draw_w = sec_w.min(max_sec_w);
+                            let sec_left = (inner_r - sec_draw_w).max(inner_l + 64.0);
+                            self.draw_text(
+                                rt,
+                                &sec_str,
+                                &self.fmt_small_right,
+                                D2D_RECT_F {
+                                    left: sec_left,
+                                    top: row_y,
+                                    right: inner_r,
+                                    bottom: row_y + 15.0,
+                                },
+                                &b.text_sec,
+                            );
+                            let pct_right = (sec_left - 2.5).max(inner_l + 48.0);
+                            let val_left =
+                                (pct_right - pct_w - 4.0).max(inner_l + 56.0).min(pct_right);
+                            self.draw_text(
+                                rt,
+                                &pct_str,
+                                &self.fmt_mono_right,
+                                D2D_RECT_F {
+                                    left: val_left,
+                                    top: row_y,
+                                    right: pct_right,
+                                    bottom: row_y + 15.0,
+                                },
+                                meta_brush,
+                            );
+                            (val_left - 8.0).max(inner_l + 48.0)
                         } else {
-                            self.measure_text_width(&meta_str, fmt)
+                            let pct_w = if bar_tweening {
+                                self.measure_text_width_uncached(&pct_str, &self.fmt_mono_right)
+                            } else {
+                                self.measure_text_width(&pct_str, &self.fmt_mono_right)
+                            }
+                            .ceil();
+                            let val_left = (inner_r - pct_w - 4.0).max(inner_l + 56.0);
+                            self.draw_text(
+                                rt,
+                                &pct_str,
+                                &self.fmt_mono_right,
+                                D2D_RECT_F {
+                                    left: val_left,
+                                    top: row_y,
+                                    right: inner_r,
+                                    bottom: row_y + 15.0,
+                                },
+                                meta_brush,
+                            );
+                            (val_left - 8.0).max(inner_l + 48.0)
                         }
-                        .ceil();
-                        let val_left = (inner_r - meta_w - 4.0).max(inner_l + 56.0);
-                        let label_r = (val_left - 8.0).max(inner_l + 48.0);
-                        self.draw_text(
-                            rt,
-                            &meta_str,
-                            fmt,
-                            D2D_RECT_F {
-                                left: val_left,
-                                top: row_y,
-                                right: inner_r,
-                                bottom: row_y + 15.0,
-                            },
-                            meta_brush,
-                        );
-                        label_r
                     };
                     let label_brush = if row_hv > 0.01 {
                         b.set_scratch(mix(pal.text_secondary, pal.text_primary, row_hv * 0.85))
@@ -3079,25 +3494,85 @@ impl D2dRenderer {
                         }
 
                         if fill_frac > 0.005 {
-                            let fill_w = (full_w * fill_frac).max(bar_h);
+                            let fill_w = (full_w * fill_frac).max(bar_h.max(7.0));
                             let fill_col = pal.bar_color(bar.used_percent);
-                            let fill_brush = b.set_scratch(fill_col);
                             let fill_rect = D2D_RECT_F {
                                 left: inner_l,
                                 top: bar_top,
                                 right: (inner_l + fill_w).min(inner_r),
                                 bottom: bar_bot,
                             };
+                            // Smooth horizontal gradient fill for jewel-like depth
+                            let bar_grad = if bar.used_percent >= 95.0 {
+                                &b.bar_danger
+                            } else if bar.used_percent >= 80.0 {
+                                &b.bar_warn
+                            } else {
+                                &b.bar_accent
+                            };
+                            bar_grad.SetStartPoint(D2D_POINT_2F {
+                                x: fill_rect.left,
+                                y: 0.0,
+                            });
+                            bar_grad.SetEndPoint(D2D_POINT_2F {
+                                x: fill_rect.right.max(fill_rect.left + 1.0),
+                                y: 0.0,
+                            });
+                            // Subtle ambient glow halo on critical bars (>=95% used) or hovered bars
+                            if !state.reduced_motion
+                                && (bar.used_percent >= 95.0 || row_hv > 0.05)
+                            {
+                                let pulse = if state.config.ambient_motion {
+                                    0.5 + 0.5 * (state.time * 2.8 + bar_idx as f32).sin()
+                                } else {
+                                    0.4
+                                };
+                                let glow_a = if bar.used_percent >= 95.0 {
+                                    0.16 + 0.10 * pulse
+                                } else {
+                                    0.14 * row_hv
+                                };
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: fill_rect.left,
+                                            top: fill_rect.top - 1.5,
+                                            right: (fill_rect.right + 1.0).min(inner_r),
+                                            bottom: fill_rect.bottom + 1.5,
+                                        },
+                                        radiusX: rad + 1.5,
+                                        radiusY: rad + 1.5,
+                                    },
+                                    b.set_scratch(with_alpha(fill_col, glow_a)),
+                                );
+                            }
                             rt.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
                                     rect: fill_rect,
                                     radiusX: rad,
                                     radiusY: rad,
                                 },
-                                fill_brush,
+                                bar_grad,
                             );
+                            // Crisp top specular micro-highlight inside filled bar
+                            if fill_rect.right - fill_rect.left > bar_h + 2.0 {
+                                rt.FillRectangle(
+                                    &D2D_RECT_F {
+                                        left: fill_rect.left + rad,
+                                        top: fill_rect.top + 0.5,
+                                        right: fill_rect.right - rad,
+                                        bottom: fill_rect.top + 1.5,
+                                    },
+                                    b.set_scratch(D2D1_COLOR_F {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: if pal.bg.r > 0.5 { 0.24 } else { 0.18 },
+                                    }),
+                                );
+                            }
                             // Whisper-subtle reserve notches when the bar extends past the threshold marks
-                            let fill_tick = b.set_scratch(with_alpha(pal.bg, 0.34));
+                            let fill_tick = b.set_scratch(with_alpha(pal.bg, 0.30));
                             for mark in marks {
                                 if fill_frac > mark + 0.02 {
                                     let mx = inner_l + full_w * mark;
@@ -3115,49 +3590,6 @@ impl D2dRenderer {
                                         None,
                                     );
                                 }
-                            }
-                            // Crisp bright leading tip glint on active partial bars
-                            if fill_frac > 0.03 && fill_frac < 0.985 {
-                                let tip_col = mix(
-                                    fill_col,
-                                    D2D1_COLOR_F {
-                                        r: 1.0,
-                                        g: 1.0,
-                                        b: 1.0,
-                                        a: 1.0,
-                                    },
-                                    0.38 + 0.18 * row_hv,
-                                );
-                                let tip_center = D2D_POINT_2F {
-                                    x: fill_rect.right - rad,
-                                    y: (bar_top + bar_bot) * 0.5,
-                                };
-                                if !state.reduced_motion
-                                    && (state.config.ambient_motion || row_hv > 0.05)
-                                    && (bar.used_percent >= 80.0 || row_hv > 0.05)
-                                {
-                                    let pulse = 0.5 + 0.5 * (state.time * 3.2 + bar_idx as f32).sin();
-                                    let glow_a = (0.18 + 0.22 * pulse).max(0.32 * row_hv);
-                                    let glow_r = rad * (1.55 + 0.45 * pulse + 0.35 * row_hv);
-                                    let glow_b = b.set_scratch(with_alpha(fill_col, glow_a));
-                                    rt.FillEllipse(
-                                        &D2D1_ELLIPSE {
-                                            point: tip_center,
-                                            radiusX: glow_r,
-                                            radiusY: glow_r,
-                                        },
-                                        glow_b,
-                                    );
-                                }
-                                let tip_b = b.set_scratch(tip_col);
-                                rt.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: tip_center,
-                                        radiusX: rad * 0.72,
-                                        radiusY: rad * 0.72,
-                                    },
-                                    tip_b,
-                                );
                             }
                             // Live shimmer while refreshing, completion sweep after sync, OR periodic ambient glass sheen
                             let (sweep_pos, sweep_alpha) = if state.is_refreshing
@@ -3219,21 +3651,42 @@ impl D2dRenderer {
                             }
                         }
                         if let Some(pace) = bar.pace_position(provider.id, now, state.config.percent_display) {
-                            let x = (inner_l + full_w * pace).floor() + 0.5;
-                            let on_fill = fill_frac > 0.005 && full_w * pace <= (full_w * fill_frac).max(bar_h);
-                            let tick = if on_fill { &b.card } else { &b.text_pri };
-                            rt.DrawLine(
-                                D2D_POINT_2F {
-                                    x,
-                                    y: bar_top - 1.5,
+                            // Pixel-snapped 2px in-track pace tick with clean knockout halo (no fractional distortion)
+                            let px = (inner_l + full_w * pace)
+                                .clamp(inner_l + 3.0, inner_r - 3.0)
+                                .round();
+                            let bt = bar_top.round();
+                            let bb = bar_bot.round();
+                            let on_fill = fill_frac > 0.005
+                                && full_w * pace <= (full_w * fill_frac).max(bar_h.max(7.0));
+                            let halo_col = if on_fill { pal.bg } else { pal.track };
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: px - 2.0,
+                                    top: bt,
+                                    right: px + 2.0,
+                                    bottom: bb,
                                 },
-                                D2D_POINT_2F {
-                                    x,
-                                    y: bar_bot + 1.5,
+                                b.set_scratch(with_alpha(halo_col, 0.80)),
+                            );
+                            let marker_col = if on_fill {
+                                D2D1_COLOR_F {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 0.94,
+                                }
+                            } else {
+                                with_alpha(pal.text_primary, 0.88)
+                            };
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: px - 1.0,
+                                    top: bt,
+                                    right: px + 1.0,
+                                    bottom: bb,
                                 },
-                                tick,
-                                1.0,
-                                None,
+                                b.set_scratch(marker_col),
                             );
                         }
                     }
@@ -3266,6 +3719,16 @@ impl D2dRenderer {
                         if let Some(rects) = inline_trend_rects(foot_r, width, bars) {
                             // Reserve the same slot during hover so the bars never move.
                             foot_r.right = rects[0].left - 8.0;
+                            // Quiet 1px baseline rail below the 7 inline sparkline bars
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: rects[0].left,
+                                    top: rects[0].bottom + 1.0,
+                                    right: rects[6].right,
+                                    bottom: rects[0].bottom + 2.0,
+                                },
+                                b.set_scratch(with_alpha(pal.border, 0.55)),
+                            );
                             let hovered = rects
                                 .iter()
                                 .position(|&r| !folding && is_hovered(body_hover, r));
@@ -3292,18 +3755,36 @@ impl D2dRenderer {
                     let console_link = provider.id == ProviderId::MistralVibe
                         && provider.status == ProviderStatus::Connected
                         && matches!(footer, FooterLine::Note(_));
+                    if console_link && !foot_text.ends_with('↗') {
+                        foot_text = format!("{foot_text} ↗").into();
+                    }
                     let brush = if console_link {
                         let width = self.measure_text_width(&foot_text, &self.fmt_small);
+                        let link_rect = D2D_RECT_F {
+                            right: (foot_r.left + width + 6.0).min(foot_r.right),
+                            ..foot_r
+                        };
+                        let link_hover = !folding && is_hovered(body_hover, link_rect);
                         if !folding {
                             hit_zones.push(HitZone {
-                                rect: D2D_RECT_F {
-                                    right: (foot_r.left + width + 6.0).min(foot_r.right),
-                                    ..foot_r
-                                },
+                                rect: link_rect,
                                 action: UiAction::OpenConsoleLink(akey),
                             });
                         }
-                        &b.accent_text
+                        if link_hover {
+                            rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: foot_r.left,
+                                    top: foot_r.bottom - 1.5,
+                                    right: (foot_r.left + width).min(foot_r.right),
+                                    bottom: foot_r.bottom - 0.5,
+                                },
+                                &b.accent_text,
+                            );
+                            &b.accent_text
+                        } else {
+                            &b.text_sec
+                        }
                     } else {
                         &b.text_muted
                     };
@@ -3368,7 +3849,7 @@ impl D2dRenderer {
             right: w - PAD_X,
             bottom: box_y + box_h,
         };
-        draw_card_shell(rt, b, pal, box_rect, 0.0, None, 0.0);
+        draw_card_shell(rt, b, pal, box_rect, 0.0, None, 0.0, None);
 
         for (i, (key, desc)) in SHORTCUT_ROWS.iter().enumerate() {
             let ry = box_y + i as f32 * 28.0;
@@ -3452,8 +3933,10 @@ impl D2dRenderer {
         let footer_zones_from = hit_zones.len();
         // Right-side pill buttons with subtle press detent
         let mut right_x = w - PAD_X;
-        let mut push_pill = |label: &str, action: UiAction, active: bool| {
-            let pw = (self.measure_text_width(label, &self.fmt_pill) + 14.0).clamp(42.0, 110.0);
+        let mut push_pill = |label: &str, action: UiAction, active: bool, primary_cta: bool| {
+            let dot_pad = if active && !primary_cta { 8.0 } else { 0.0 };
+            let pw = (self.measure_text_width(label, &self.fmt_pill) + 16.0 + dot_pad)
+                .clamp(44.0, 114.0);
             let hit_r = D2D_RECT_F {
                 left: right_x - pw,
                 top: fy + 8.0,
@@ -3468,23 +3951,57 @@ impl D2dRenderer {
                     right: hit_r.right - pv * 0.5,
                     bottom: hit_r.bottom + pv * 0.4,
                 };
-                let fill_col = if active {
-                    pal.accent_bg
+                let pill_rr = D2D1_ROUNDED_RECT {
+                    rect: br,
+                    radiusX: 6.5,
+                    radiusY: 6.5,
+                };
+                let fill_col = if primary_cta {
+                    mix(pal.accent_bg, pal.btn_hover, hv * 0.30)
+                } else if active {
+                    mix(pal.btn_hover, pal.pill_bg, 0.25)
                 } else {
                     mix(pal.pill_bg, pal.btn_hover, hv)
                 };
-                let fill = b.set_scratch(with_alpha(fill_col, pill_alpha));
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: br,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    },
-                    fill,
-                );
-                let text_col = if active { pal.accent_text } else { pal.text_secondary };
+                rt.FillRoundedRectangle(&pill_rr, b.set_scratch(with_alpha(fill_col, pill_alpha)));
+                let border_col = if primary_cta {
+                    with_alpha(pal.accent, (0.42 + 0.22 * hv) * pill_alpha)
+                } else {
+                    with_alpha(pal.border, (if active { 0.92 } else { 0.72 }) * pill_alpha)
+                };
+                rt.DrawRoundedRectangle(&pill_rr, b.set_scratch(border_col), 1.0, None);
+                if active && !primary_cta {
+                    // Subtle accent indicator dot on active monochrome footer pills
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: br.left + 8.5,
+                                y: (br.top + br.bottom) * 0.5,
+                            },
+                            radiusX: 2.1,
+                            radiusY: 2.1,
+                        },
+                        b.set_scratch(with_alpha(pal.accent, pill_alpha)),
+                    );
+                }
+                let text_col = if primary_cta {
+                    pal.accent_text
+                } else if active {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                };
                 let text_b = b.set_scratch(with_alpha(text_col, pill_alpha));
-                self.draw_text(rt, label, &self.fmt_pill, br, text_b);
+                self.draw_text(
+                    rt,
+                    label,
+                    &self.fmt_pill,
+                    D2D_RECT_F {
+                        left: br.left + dot_pad,
+                        ..br
+                    },
+                    text_b,
+                );
             }
             if !long_dashboard_flash {
                 hit_zones.push(HitZone {
@@ -3496,9 +4013,9 @@ impl D2dRenderer {
         };
 
         match state.view {
-            ViewMode::History => push_pill("Export 30d CSV", UiAction::ExportHistory, true),
+            ViewMode::History => push_pill("Export 30d CSV", UiAction::ExportHistory, true, true),
             ViewMode::Settings => {
-                push_pill("Keys ?", UiAction::ToggleShortcuts, false);
+                push_pill("? Shortcuts", UiAction::ToggleShortcuts, false, false);
             }
             ViewMode::Shortcuts => {}
             ViewMode::Dashboard => {
@@ -3506,7 +4023,7 @@ impl D2dRenderer {
                     PercentDisplay::Used => "% Used",
                     PercentDisplay::Remaining => "% Left",
                 };
-                push_pill(pct_label, UiAction::TogglePercentDisplay, false);
+                push_pill(pct_label, UiAction::TogglePercentDisplay, false, false);
                 push_pill(
                     if state.config.compact_mode {
                         "Compact"
@@ -3515,6 +4032,7 @@ impl D2dRenderer {
                     },
                     UiAction::ToggleCompactMode,
                     state.config.compact_mode,
+                    false,
                 );
                 let sort_label = match state.config.sort_order {
                     SortOrder::Default => "Sort",
@@ -3526,6 +4044,7 @@ impl D2dRenderer {
                     sort_label,
                     UiAction::CycleSortOrder,
                     state.config.sort_order != SortOrder::Default,
+                    false,
                 );
             }
         }
@@ -3706,14 +4225,16 @@ impl D2dRenderer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_card_shell(
     rt: &ID2D1RenderTarget,
     b: &BrushSet,
     pal: &Palette,
     rect: D2D_RECT_F,
     hv: f32,
-    body_hover: Option<(f32, f32)>,
+    _body_hover: Option<(f32, f32)>,
     sheen_alpha: f32,
+    border_tint: Option<D2D1_COLOR_F>,
 ) {
     let rr = D2D1_ROUNDED_RECT {
         rect,
@@ -3722,89 +4243,93 @@ unsafe fn draw_card_shell(
     };
     let is_light = pal.bg.r > 0.5;
     if is_light {
-        // Soft grounded elevation hairline beneath white cards on light canvas
-        let shadow_b = b.set_scratch(D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.045 + 0.025 * hv,
-        });
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: rect.left,
-                    top: rect.top + 1.5,
-                    right: rect.right,
-                    bottom: rect.bottom + 1.5,
+        // Two-layer grounded elevation shadow beneath white cards on light canvas
+        for (dy, alpha) in [(2.5f32, 0.025 + 0.015 * hv), (1.0, 0.042 + 0.020 * hv)] {
+            let shadow_b = b.set_scratch(D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: alpha,
+            });
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top + dy,
+                        right: rect.right,
+                        bottom: rect.bottom + dy,
+                    },
+                    radiusX: 11.0,
+                    radiusY: 11.0,
                 },
-                radiusX: 11.0,
-                radiusY: 11.0,
-            },
-            shadow_b,
-        );
+                shadow_b,
+            );
+        }
     }
     rt.FillRoundedRectangle(&rr, &b.card);
     if !is_light && rect.right - rect.left > 24.0 {
-        // Whisper-subtle inner top specular edge in dark mode for crisp surface separation
-        let top_edge = b.set_scratch(D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.042 + sheen_alpha * hv,
-        });
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: rect.left + 12.0,
-                y: rect.top + 1.0,
-            },
-            D2D_POINT_2F {
-                x: rect.right - 12.0,
-                y: rect.top + 1.0,
+        // Refined full-width inner top specular rim (harmonizes with semantic tint on urgent cards)
+        let top_col = if let Some(tint) = border_tint {
+            with_alpha(tint, 0.22 + 0.14 * hv)
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.055 + sheen_alpha * hv,
+            }
+        };
+        let top_edge = b.set_scratch(top_col);
+        rt.FillRectangle(
+            &D2D_RECT_F {
+                left: rect.left + 11.0,
+                top: rect.top + 1.0,
+                right: rect.right - 11.0,
+                bottom: rect.top + 2.0,
             },
             top_edge,
-            1.0,
-            None,
         );
     }
+    let base_border = border_tint.unwrap_or(pal.border);
     if hv > 0.01 {
-        if is_light && sheen_alpha > 0.0 && rect.right - rect.left > 24.0 {
-            let sheen = b.set_scratch(with_alpha(pal.text_primary, sheen_alpha * hv));
-            rt.DrawLine(
-                D2D_POINT_2F {
-                    x: rect.left + 12.0,
-                    y: rect.top + 1.0,
-                },
-                D2D_POINT_2F {
-                    x: rect.right - 12.0,
-                    y: rect.top + 1.0,
-                },
-                sheen,
-                1.0,
-                None,
-            );
-        }
-        if let Some((hx, _)) = body_hover.filter(|_| rect.right - rect.left > 64.0) {
-            let cx = hx.clamp(rect.left + 32.0, rect.right - 32.0);
-            let spot = b.set_scratch(with_alpha(pal.accent, 0.46 * hv));
-            rt.DrawLine(
-                D2D_POINT_2F {
-                    x: (cx - 44.0).max(rect.left + 10.0),
-                    y: rect.top + 1.0,
-                },
-                D2D_POINT_2F {
-                    x: (cx + 44.0).min(rect.right - 10.0),
-                    y: rect.top + 1.0,
-                },
-                spot,
-                1.5,
-                None,
-            );
-        }
-        let edge = b.set_scratch(mix(pal.border, with_alpha(pal.accent, 0.60), hv));
+        // Calm monochrome hover border brightening (or boosted semantic tint on urgent cards)
+        let hover_target = if let Some(tint) = border_tint {
+            with_alpha(tint, (tint.a + 0.24).min(0.80))
+        } else if is_light {
+            D2D1_COLOR_F {
+                r: 0.05,
+                g: 0.05,
+                b: 0.07,
+                a: 0.24,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.20,
+            }
+        };
+        let edge = b.set_scratch(mix(base_border, hover_target, hv));
         rt.DrawRoundedRectangle(&rr, edge, 1.0, None);
+    } else if let Some(tint) = border_tint {
+        rt.DrawRoundedRectangle(&rr, b.set_scratch(tint), 1.0, None);
     } else {
         rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
     }
+}
+
+/// Editorial token formatting for UI surfaces: strips redundant `.0` (e.g. `480K`, `2M`, `8.3M`).
+pub(super) fn format_tokens_clean(count: u64) -> String {
+    let raw = format_tokens(count);
+    for suffix in ['B', 'M', 'K'] {
+        if let Some(prefix) = raw.strip_suffix(suffix) {
+            if let Some(whole) = prefix.strip_suffix(".0") {
+                return format!("{whole}{suffix}");
+            }
+        }
+    }
+    raw
 }
 
 fn collapsed_pill<'a>(
@@ -3847,7 +4372,7 @@ fn collapsed_pill<'a>(
             } else if let Some(tok) = &p.local_tokens {
                 if tok.today_tokens > 0 {
                     Some((
-                        Cow::Owned(format!("{} tok", format_tokens(tok.today_tokens))),
+                        Cow::Owned(format!("{} tok", format_tokens_clean(tok.today_tokens))),
                         &b.pill_bg,
                         &b.text_sec,
                     ))
@@ -4170,24 +4695,25 @@ impl<'a> FooterLine<'a> {
             Self::Tokens(None) => "7d trend".into(),
             Self::Tokens(Some(tok)) => match period {
                 TokenPeriod::Today => format!(
-                    "Today {} tok · 7d {} · 30d {}",
-                    format_tokens(tok.today_tokens),
-                    format_tokens(tok.week_tokens),
-                    format_tokens(tok.month_tokens),
+                    "Today {} · 7d {} · 30d {}",
+                    format_tokens_clean(tok.today_tokens),
+                    format_tokens_clean(tok.week_tokens),
+                    format_tokens_clean(tok.month_tokens),
                 ),
                 TokenPeriod::Week => format!(
-                    "7d {} tok · Today {} · 30d {}",
-                    format_tokens(tok.week_tokens),
-                    format_tokens(tok.today_tokens),
-                    format_tokens(tok.month_tokens),
+                    "7d {} · Today {} · 30d {}",
+                    format_tokens_clean(tok.week_tokens),
+                    format_tokens_clean(tok.today_tokens),
+                    format_tokens_clean(tok.month_tokens),
                 ),
                 TokenPeriod::Month => format!(
-                    "30d {} tok · 7d {} · Today {}",
-                    format_tokens(tok.month_tokens),
-                    format_tokens(tok.week_tokens),
-                    format_tokens(tok.today_tokens),
+                    "30d {} · 7d {} · Today {}",
+                    format_tokens_clean(tok.month_tokens),
+                    format_tokens_clean(tok.week_tokens),
+                    format_tokens_clean(tok.today_tokens),
                 ),
-            }.into(),
+            }
+            .into(),
         }
     }
 }
@@ -4265,7 +4791,7 @@ fn footer_status(state: &UiState<'_>, cached_today: Option<u64>) -> Cow<'static,
             .fold(0, u64::saturating_add)
     });
     if today > 0 {
-        format!("Synced {ago_str} · {} today", format_tokens(today)).into()
+        format!("Synced {ago_str} · {} today", format_tokens_clean(today)).into()
     } else {
         format!("Synced {ago_str} · Every {}", state.config.refresh_label()).into()
     }
@@ -4427,7 +4953,14 @@ mod tests {
         let rows = provider_setting_rows(&mixed, &hidden, &ProviderCounts::new(&mixed));
         assert_eq!(rows[0].0, "Studio");
         assert_eq!(rows[0].2, UiAction::ToggleAccountVisibility(single.account_key()));
-        assert!(matches!(rows[0].1, settings::PrefControl::ProviderToggle { shown: false, live: true }));
+        assert!(matches!(
+            rows[0].1,
+            settings::PrefControl::ProviderToggle {
+                shown: false,
+                live: true,
+                ..
+            }
+        ));
         assert_eq!(rows[1].2, UiAction::ToggleProviderVisibility(ProviderId::Codex));
         for (i, p) in report.providers.iter().enumerate() {
             assert_eq!(rows[i + 2].2, UiAction::ToggleAccountVisibility(p.account_key()));
@@ -5482,18 +6015,18 @@ mod tests {
         report.daily_tokens = (1..=30)
             .map(|d| (format!("2026-12-{d:02}"), (d * 13 % 31) * 12_345_678))
             .collect();
-        let names = [
-            "Gemini CLI",
-            "Mistral Vibe",
-            "Claude Personal",
-            "Codex Work",
-            "Antigravity",
-            "Claude Work",
-            "Codex Personal",
+        let entries = [
+            (ProviderId::GeminiCli, "Gemini CLI"),
+            (ProviderId::MistralVibe, "Mistral Vibe"),
+            (ProviderId::Claude, "Claude Personal"),
+            (ProviderId::Codex, "Codex Work"),
+            (ProviderId::Antigravity, "Antigravity"),
+            (ProviderId::Claude, "Claude Work"),
+            (ProviderId::Codex, "Codex Personal"),
         ];
-        for (i, name) in names.iter().enumerate() {
+        for (i, (id, name)) in entries.iter().enumerate() {
             report.providers.push(ProviderSnapshot {
-                id: ProviderId::Claude,
+                id: *id,
                 account_id: Some(i.to_string()),
                 account_label: None,
                 nickname: None,
@@ -5598,8 +6131,9 @@ mod tests {
                     hover_point: Some((34., 150.)),
                     ..state
                 });
+                // Single-focus hover: Dec 1 glows full accent while Today dims subtly
                 assert_eq!(pixel(34), today);
-                assert_eq!(pixel(382), today);
+                assert_ne!(pixel(382), today);
                 if !rep.providers.is_empty() {
                     capture_frame(&surface, &format!("history-hover-{theme:?}"));
                 }

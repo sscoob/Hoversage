@@ -50,7 +50,11 @@ pub(super) fn provider_setting_rows<'a>(
         rows.resize_with(rows.len() + counts.0[i].max(1), || {
             (
                 label,
-                PrefControl::ProviderToggle { shown, live: false },
+                PrefControl::ProviderToggle {
+                    id,
+                    shown,
+                    live: false,
+                },
                 UiAction::ToggleProviderVisibility(id),
             )
         });
@@ -66,7 +70,7 @@ pub(super) fn provider_setting_rows<'a>(
         } else if let Some(name) = &p.nickname {
             row.0 = name;
         }
-        if let PrefControl::ProviderToggle { shown, live } = &mut row.1 {
+        if let PrefControl::ProviderToggle { shown, live, .. } = &mut row.1 {
             *shown &= !hidden;
             *live = matches!(
                 p.status,
@@ -80,6 +84,7 @@ pub(super) fn provider_setting_rows<'a>(
 pub(super) enum PrefControl {
     Toggle(bool),
     ProviderToggle {
+        id: ProviderId,
         shown: bool,
         live: bool,
     },
@@ -275,7 +280,16 @@ impl D2dRenderer {
         let provider_prefs = provider_setting_rows(state.report, state.config, counts);
         let live_count = provider_prefs
             .iter()
-            .filter(|(_, c, _)| matches!(c, PrefControl::ProviderToggle { shown: true, live: true }))
+            .filter(|(_, c, _)| {
+                matches!(
+                    c,
+                    PrefControl::ProviderToggle {
+                        shown: true,
+                        live: true,
+                        ..
+                    }
+                )
+            })
             .count();
         let shown_count = provider_prefs
             .iter()
@@ -285,11 +299,11 @@ impl D2dRenderer {
         let has_hidden = !state.config.hidden_providers.is_empty()
             || !state.config.hidden_accounts.is_empty();
         let providers_title = if shown_count < total_rows {
-            format!("PROVIDERS  ·  {shown_count}/{total_rows} SHOWN")
+            format!("PROVIDERS · {shown_count}/{total_rows} SHOWN")
         } else if live_count > 0 {
-            format!("PROVIDERS  ·  {live_count} LIVE")
+            format!("PROVIDERS · {live_count} LIVE")
         } else {
-            "PROVIDERS  ·  VISIBLE ON DASHBOARD".to_string()
+            "PROVIDERS · VISIBLE ON DASHBOARD".to_string()
         };
         let header_action = has_hidden.then_some(("Show all", UiAction::ShowAllProviders));
         y = self.draw_pref_section(
@@ -389,7 +403,7 @@ impl D2dRenderer {
             right: w - PAD_X,
             bottom: box_y + box_h,
         };
-        draw_card_shell(rt, b, pal, box_rect, 0.0, None, 0.0);
+        draw_card_shell(rt, b, pal, box_rect, 0.0, None, 0.0, None);
 
         for (i, (label, control, action)) in prefs.iter().enumerate() {
             let ry = box_y + i as f32 * SETTINGS_ROW_H;
@@ -400,14 +414,15 @@ impl D2dRenderer {
                 break;
             }
             if i > 0 {
+                let div_b = b.set_scratch(with_alpha(pal.border, 0.65));
                 rt.FillRectangle(
                     &D2D_RECT_F {
-                        left: PAD_X + 12.0,
+                        left: PAD_X + 14.0,
                         top: ry,
-                        right: w - PAD_X - 12.0,
+                        right: w - PAD_X - 14.0,
                         bottom: ry + 1.0,
                     },
-                    &b.border,
+                    div_b,
                 );
             }
             let dimmed = !state.config.limit_alerts
@@ -459,36 +474,52 @@ impl D2dRenderer {
                         if dimmed { on_t * 0.25 } else { on_t },
                     );
                 }
-                PrefControl::ProviderToggle { shown, live } => {
+                PrefControl::ProviderToggle { id, shown, live } => {
                     let on_t = self.anim.borrow_mut().scalar(
                         ScalarKey::Toggle(*action),
                         if *shown { 1.0 } else { 0.0 },
                         22.0,
                         state.reduced_motion,
                     );
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: PAD_X + 16.0,
-                                y: ry + SETTINGS_ROW_H * 0.5,
+                    let icx = PAD_X + 20.0;
+                    let icy = ry + SETTINGS_ROW_H * 0.5;
+                    let icon_b = if *shown {
+                        &b.text_sec
+                    } else {
+                        b.set_scratch(with_alpha(pal.text_muted, 0.55))
+                    };
+                    crate::ui::icons::draw_provider_icon(rt, *id, icx, icy, 14.5, icon_b);
+                    if *shown && *live {
+                        // Crisp presence pip with card knockout ring
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: icx + 5.8,
+                                    y: icy + 5.0,
+                                },
+                                radiusX: 3.1,
+                                radiusY: 3.1,
                             },
-                            radiusX: 2.8,
-                            radiusY: 2.8,
-                        },
-                        if !*shown {
-                            &b.track
-                        } else if *live {
-                            &b.accent
-                        } else {
-                            &b.text_muted
-                        },
-                    );
+                            &b.card,
+                        );
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: icx + 5.8,
+                                    y: icy + 5.0,
+                                },
+                                radiusX: 2.1,
+                                radiusY: 2.1,
+                            },
+                            &b.accent,
+                        );
+                    }
                     self.draw_text(
                         rt,
                         label,
                         &self.fmt_label,
                         D2D_RECT_F {
-                            left: PAD_X + 27.0,
+                            left: PAD_X + 35.0,
                             top: ry,
                             right: w - PAD_X - 52.0,
                             bottom: ry + SETTINGS_ROW_H,
@@ -500,7 +531,7 @@ impl D2dRenderer {
                         b,
                         pal,
                         w - PAD_X - 12.0,
-                        ry + SETTINGS_ROW_H * 0.5,
+                        icy,
                         on_t,
                     );
                 }
@@ -509,9 +540,13 @@ impl D2dRenderer {
                     accent,
                     swatch,
                 } => {
-                    let swatch_pad = if *swatch { 11.0 } else { 0.0 };
-                    let pw = (self.measure_text_width(text, &self.fmt_pill) + 18.0 + swatch_pad)
-                        .clamp(48.0, 124.0);
+                    let swatch_pad = if *swatch { 12.0 } else { 0.0 };
+                    let chev_pad = 12.0;
+                    let pw = (self.measure_text_width(text, &self.fmt_pill)
+                        + 18.0
+                        + swatch_pad
+                        + chev_pad)
+                        .clamp(56.0, 134.0);
                     self.draw_text(
                         rt,
                         label,
@@ -526,19 +561,26 @@ impl D2dRenderer {
                     );
                     let pr = D2D_RECT_F {
                         left: w - PAD_X - 12.0 - pw,
-                        top: ry + 6.5,
+                        top: ry + 6.0,
                         right: w - PAD_X - 12.0,
-                        bottom: ry + SETTINGS_ROW_H - 6.5,
+                        bottom: ry + SETTINGS_ROW_H - 6.0,
                     };
-                    let use_accent = *accent && !dimmed;
+                    let pill_rr = D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: 6.5,
+                        radiusY: 6.5,
+                    };
+                    let use_accent = *accent && !dimmed && *swatch;
                     rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
+                        &pill_rr,
                         if use_accent { &b.accent_bg } else { &b.pill_bg },
                     );
+                    let border_col = if use_accent {
+                        with_alpha(pal.accent, 0.32)
+                    } else {
+                        with_alpha(pal.border, if dimmed { 0.45 } else { 0.78 })
+                    };
+                    rt.DrawRoundedRectangle(&pill_rr, b.set_scratch(border_col), 1.0, None);
                     if *swatch {
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
@@ -546,27 +588,43 @@ impl D2dRenderer {
                                     x: pr.left + 10.5,
                                     y: ry + SETTINGS_ROW_H * 0.5,
                                 },
-                                radiusX: 3.2,
-                                radiusY: 3.2,
+                                radiusX: 3.3,
+                                radiusY: 3.3,
                             },
                             &b.accent,
                         );
                     }
+                    let txt_brush = if use_accent {
+                        &b.accent_text
+                    } else if dimmed {
+                        &b.text_muted
+                    } else {
+                        &b.text_pri
+                    };
                     self.draw_text(
                         rt,
                         text,
                         &self.fmt_pill,
                         D2D_RECT_F {
-                            left: pr.left + swatch_pad,
+                            left: pr.left + 3.0 + swatch_pad,
+                            right: pr.right - chev_pad - 2.0,
                             ..pr
                         },
+                        txt_brush,
+                    );
+                    let chev_b = b.set_scratch(with_alpha(
                         if use_accent {
-                            &b.accent_text
-                        } else if dimmed {
-                            &b.text_muted
+                            pal.accent_text
                         } else {
-                            &b.text_sec
+                            pal.text_muted
                         },
+                        if dimmed { 0.5 } else { 0.85 },
+                    ));
+                    crate::ui::icons::draw_down_chevron_sm(
+                        rt,
+                        pr.right - 9.0,
+                        ry + SETTINGS_ROW_H * 0.5 - 0.5,
+                        chev_b,
                     );
                 }
             }
@@ -590,13 +648,45 @@ unsafe fn draw_animated_toggle(
     on_t: f32,
 ) {
     let t = on_t.clamp(0.0, 1.0);
-    let track_col = mix(pal.pill_bg, pal.accent, t);
-    let border_col = mix(pal.border, pal.accent, t);
-    let thumb_col = mix(pal.text_muted, pal.bg, t);
-    // Use scratch sequentially or create no new COM objects by drawing with pre-known brushes?
-    // Wait: draw_toggle_switch takes 3 brush refs, so reuse b.accent/b.border? Better: draw directly using b.set_scratch!
-    let w = 30.0f32;
-    let h = 16.0f32;
+    let is_light = pal.bg.r > 0.5;
+    let on_track = if is_light {
+        pal.accent
+    } else {
+        mix(pal.accent, pal.bg, 0.14)
+    };
+    let track_col = mix(pal.pill_bg, on_track, t);
+    let border_col = mix(pal.border, on_track, t);
+    // Always use a crisp luminous white thumb when ON in both Dark & Light modes
+    // (avoids dark-hole inverted thumbs; Mono accent in Dark uses subtle dark ink thumb).
+    let accent_luma = 0.2126 * on_track.r + 0.7152 * on_track.g + 0.0722 * on_track.b;
+    let on_thumb = if !is_light && accent_luma > 0.68 {
+        pal.bg
+    } else {
+        D2D1_COLOR_F {
+            r: 0.99,
+            g: 0.99,
+            b: 1.0,
+            a: 1.0,
+        }
+    };
+    let off_thumb = if is_light {
+        D2D1_COLOR_F {
+            r: 0.56,
+            g: 0.56,
+            b: 0.60,
+            a: 1.0,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.62,
+            g: 0.62,
+            b: 0.66,
+            a: 1.0,
+        }
+    };
+    let thumb_col = mix(off_thumb, on_thumb, t);
+    let w = 31.0f32;
+    let h = 17.0f32;
     let left = right - w;
     let top = cy - h * 0.5;
     let rr = D2D1_ROUNDED_RECT {
@@ -614,12 +704,30 @@ unsafe fn draw_animated_toggle(
     let bb = b.set_scratch(border_col);
     rt.DrawRoundedRectangle(&rr, bb, 1.0, None);
     let thumb_cx = left + h * 0.5 + (w - h) * t;
+    // Soft micro-shadow beneath thumb for tactile hardware feel
+    let shadow_b = b.set_scratch(D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: if is_light { 0.14 } else { 0.28 },
+    });
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: thumb_cx,
+                y: cy + 0.7,
+            },
+            radiusX: 5.8,
+            radiusY: 5.8,
+        },
+        shadow_b,
+    );
     let kb = b.set_scratch(thumb_col);
     rt.FillEllipse(
         &D2D1_ELLIPSE {
             point: D2D_POINT_2F { x: thumb_cx, y: cy },
-            radiusX: 5.4,
-            radiusY: 5.4,
+            radiusX: 5.7,
+            radiusY: 5.7,
         },
         kb,
     );

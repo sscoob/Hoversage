@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-25
+
+### Changed
+
+- **Luminous Hardware Craft & Monochrome+1-Accent Discipline** — Added an ambient top header wash, two-layer Light-mode card elevation shadows, harmonious tinted top specular rims on urgent cards, smooth rounded semantic card borders (replacing flat left stripes), a dead-centered vertical divider separating header tools from window controls, calm monochrome active header/footer pills, crisp vector `< Back` and Settings `⌄` picker chevrons, and 24px smooth opaque-lipped scroll edge scrims with improved Dark scrollbar visibility.
+- **Editorial Hero Typography & 1-Emblem Card Alignment** — Promoted the Total Tokens readout to a commanding `21.5pt Bold` hero display numeral paired with an elevated monochrome `Today | 7d | 30d` segmented thumb and a cleanly divided `7d trend` footer strip; aligned provider icons flush with quota bars below with knockout-ring presence pips and left-gutter hover collapse chevrons; cleaned redundant `.0K`/`.0M` UI decimals; split bar readouts into bold primary percentages + calm muted secondary reset/pace details; matched urgent reset chip tint to crimson at `>= 95%`; added `↗` affordance to live console links (`Mistral Vibe`).
+- **Jewel-Like Progress Meters & Pixel-Snapped Pace Markers** — Upgraded quota bars to smooth cached horizontal Direct2D linear gradients (`bar_accent`, `bar_warn`, `bar_danger`) with top micro-sheen, critical ambient glow, minimum visible capsule width at `<= 5%` remaining, and razor-sharp pixel-snapped `2px` in-track pace ticks.
+- **Flagship 30-Day Token History & Leaderboard** — Upgraded 30-day columns to flat-bottomed, top-rounded vertical gradient bars with single-focus hover (dimming Today when inspecting past days), anchored floating micro-tooltips with subtle drop shadows, crisp midpoint date ticks, three baseline-aligned `15.5pt Bold` KPI columns (`30d Total`, `Daily Avg`, `Peak · <Date>`), authentic provider icons in `TOP ACCOUNTS · 30 DAYS`, and comparative bar scaling relative to the #1 account.
+- **Hardware-Grade Settings & Refreshed README Preview** — Switched ON toggle thumbs to crisp pure white in both Dark and Light modes, replaced offline-looking provider dots with real monochrome provider icons + live presence pips, rendered all active Settings dropdown values in primary ink with `⌄` chevrons, renamed `Keys ?` to `? Shortcuts`, standardized single-space middots, and refreshed `assets/preview.png`.
+
 ## [0.26.0] - 2026-12-25
 
 ### Changed

@@ -460,6 +460,76 @@ pub unsafe fn draw_chevron_icon(
     }
 }
 
+/// Crisp left-pointing back chevron vertically centered for sub-view navigation pills.
+pub unsafe fn draw_back_chevron(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx + 1.8,
+            y: cy - 3.4,
+        },
+        D2D_POINT_2F {
+            x: cx - 1.8,
+            y: cy,
+        },
+        brush,
+        1.45,
+        None,
+    );
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx - 1.8,
+            y: cy,
+        },
+        D2D_POINT_2F {
+            x: cx + 1.8,
+            y: cy + 3.4,
+        },
+        brush,
+        1.45,
+        None,
+    );
+}
+
+/// Tiny downward picker chevron used inside clickable Settings cycle pills.
+pub unsafe fn draw_down_chevron_sm(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx - 2.4,
+            y: cy - 1.1,
+        },
+        D2D_POINT_2F {
+            x: cx,
+            y: cy + 1.4,
+        },
+        brush,
+        1.15,
+        None,
+    );
+    rt.DrawLine(
+        D2D_POINT_2F {
+            x: cx,
+            y: cy + 1.4,
+        },
+        D2D_POINT_2F {
+            x: cx + 2.4,
+            y: cy - 1.1,
+        },
+        brush,
+        1.15,
+        None,
+    );
+}
+
 /// Small magnifier icon for the live dashboard filter bar.
 pub unsafe fn draw_search_icon(
     rt: &ID2D1RenderTarget,

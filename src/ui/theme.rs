@@ -124,7 +124,7 @@ impl Palette {
                 danger_text: rgba(255, 111, 111, 1.0),
                 danger_bg: rgba(239, 68, 68, 0.15),
                 btn_hover: rgba(38, 38, 45, 1.0),
-                scrollbar: rgba(117, 117, 125, 0.7),
+                scrollbar: rgba(148, 148, 158, 0.82),
             },
             ThemeMode::Light => Self {
                 bg: rgba(245, 245, 247, 1.0),
@@ -187,6 +187,32 @@ impl Palette {
             ..self.warn
         };
         (bg, border, self.warn_text)
+    }
+
+    /// Semantic reset chip colors matching bar severity: crimson at `>= 95%`, warm amber at `80..95%`.
+    pub fn reset_chip_colors_for(
+        &self,
+        used_percent: f64,
+        breath: f32,
+    ) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+        if used_percent.is_finite() && used_percent >= 95.0 {
+            let b = if breath.is_finite() {
+                breath.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bg = D2D1_COLOR_F {
+                a: 0.15 + 0.08 * b,
+                ..self.danger
+            };
+            let border = D2D1_COLOR_F {
+                a: 0.34 + 0.18 * b,
+                ..self.danger
+            };
+            (bg, border, self.danger_text)
+        } else {
+            self.reset_chip_colors(breath)
+        }
     }
 }
 
@@ -295,6 +321,14 @@ mod tests {
                     assert!(bg.a > 0.0 && border.a > bg.a);
                     let ratio = contrast(text, bg, pal.card);
                     assert!(ratio >= 4.5, "{mode:?} / {accent:?} chip contrast: {ratio}");
+
+                    let (dbg, dborder, dtext) = pal.reset_chip_colors_for(96.0, breath);
+                    assert!(dbg.a > 0.0 && dborder.a > dbg.a);
+                    let dratio = contrast(dtext, dbg, pal.card);
+                    assert!(
+                        dratio >= 4.5,
+                        "{mode:?} / {accent:?} danger chip contrast: {dratio}"
+                    );
                 }
                 let tones = pal.share_bar_tones();
                 for (idx, tone) in tones.iter().enumerate() {

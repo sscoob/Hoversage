@@ -52,7 +52,7 @@ pub(super) fn trend_label((date, count): &(String, u64), today: bool) -> String 
     } else {
         day_label(date)
     };
-    format!("{day} · {}", format_tokens(*count))
+    format!("{day} · {}", format_tokens_clean(*count))
 }
 
 impl D2dRenderer {
@@ -93,11 +93,23 @@ impl D2dRenderer {
                 0.0,
                 None,
                 0.0,
+                None,
             );
         };
         card(top, HISTORY_CHART_H);
         let baseline = top + 142.0;
         let step = (right - left) / 30.0;
+        let mut hovered_idx: Option<usize> = None;
+        for i in 0..days.len() {
+            let x = left + i as f32 * step;
+            let slot = rect(x, top + 40.0, x + step, baseline);
+            if hover.is_some_and(|(hx, hy)| {
+                hx >= slot.left && hx < slot.right && hy >= slot.top && hy <= slot.bottom
+            }) {
+                hovered_idx = Some(i);
+                break;
+            }
+        }
         if max == 0 {
             self.draw_text(
                 rt,
@@ -107,16 +119,21 @@ impl D2dRenderer {
                 &b.text_muted,
             );
         } else {
-            let guide = b.set_scratch(with_alpha(pal.border, 0.72));
-            for offset in [34.0, 68.0] {
+            let guide = b.set_scratch(with_alpha(pal.border, 0.55));
+            for offset in [34.0, 68.0, 100.0] {
                 let y = baseline - offset;
                 rt.FillRectangle(&rect(left, y, right, y + 1.0), guide);
             }
+            // Subtle baseline rail
+            rt.FillRectangle(
+                &rect(left, baseline, right, baseline + 1.0),
+                b.set_scratch(with_alpha(pal.border, 0.85)),
+            );
             // Subtle daily average benchmark across the 30-day plot
             if avg > 0 {
-                let avg_h = (102.0 * avg as f32 / max as f32).clamp(4.0, 98.0);
+                let avg_h = (100.0 * avg as f32 / max as f32).clamp(4.0, 96.0);
                 let avg_y = (baseline - avg_h).round() + 0.5;
-                let avg_line = b.set_scratch(with_alpha(pal.accent, 0.44));
+                let avg_line = b.set_scratch(with_alpha(pal.accent, 0.42));
                 if let Some(stroke) = &self.dash_stroke {
                     rt.DrawLine(
                         D2D_POINT_2F { x: left, y: avg_y },
@@ -135,32 +152,38 @@ impl D2dRenderer {
                 }
             }
         }
-        let mut selected = days.last();
+        let is_light = pal.bg.r > 0.5;
+        let muted_top = if is_light {
+            rgba_f(0.45, 0.46, 0.51, 0.42)
+        } else {
+            rgba_f(0.82, 0.84, 0.90, 0.34)
+        };
+        let muted_bot = if is_light {
+            rgba_f(0.45, 0.46, 0.51, 0.18)
+        } else {
+            rgba_f(0.82, 0.84, 0.90, 0.18)
+        };
+        let mut hovered_bar_top: Option<(f32, f32)> = None;
         for (i, day) in days.iter().enumerate() {
             let x = left + i as f32 * step;
             let slot = rect(x, top + 40.0, x + step, baseline);
-            let active = hover.is_some_and(|(x, y)| {
-                x >= slot.left && x < slot.right && y >= slot.top && y <= slot.bottom
-            });
-            if active {
-                selected = Some(day);
-                if max > 0 {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: slot,
-                            radiusX: 3.0,
-                            radiusY: 3.0,
-                        },
-                        &b.accent_bg,
-                    );
-                }
+            let active = hovered_idx == Some(i);
+            if active && max > 0 {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: slot,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    b.set_scratch(with_alpha(pal.accent, if is_light { 0.08 } else { 0.10 })),
+                );
             }
             let fade = self.anim.borrow_mut().hover(
                 HoverKey::TrendBar(7 + i),
                 active,
                 state.reduced_motion,
             );
-            let height = (102.0 * day.1 as f32 / max.max(1) as f32)
+            let height = (100.0 * day.1 as f32 / max.max(1) as f32)
                 .round()
                 .max(if day.1 == 0 { 2.0 } else { 4.0 });
             let bar = rect(
@@ -169,20 +192,121 @@ impl D2dRenderer {
                 (x + step - 1.5).round(),
                 baseline,
             );
-            let base = if i + 1 == days.len() {
-                pal.accent
-            } else {
-                pal.text_muted
+            let is_today = i + 1 == days.len();
+            if active {
+                hovered_bar_top = Some(((bar.left + bar.right) * 0.5, bar.top));
+            }
+            let bar_r = (height * 0.4).min(2.5);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: bar,
+                radiusX: bar_r,
+                radiusY: bar_r,
             };
-            let bar_r = (height * 0.4).min(2.0);
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: bar,
-                    radiusX: bar_r,
-                    radiusY: bar_r,
-                },
-                b.set_scratch(mix(base, pal.accent, fade)),
-            );
+            // Flat-bottomed base cap so tall bars sit grounded flush on the baseline rail.
+            let flat_base = (height > bar_r * 2.0).then(|| {
+                rect(bar.left, (bar.bottom - bar_r).max(bar.top), bar.right, bar.bottom)
+            });
+            // Single-focus hover: when hovering a past bar, softly dim Today so only the hovered bar glows full accent.
+            let accent_strength = if is_today {
+                if hovered_idx.is_some() && !active {
+                    0.38
+                } else {
+                    1.0
+                }
+            } else {
+                fade
+            };
+            if accent_strength > 0.92 {
+                b.hist_bar_accent.SetStartPoint(D2D_POINT_2F {
+                    x: 0.0,
+                    y: bar.top,
+                });
+                b.hist_bar_accent.SetEndPoint(D2D_POINT_2F {
+                    x: 0.0,
+                    y: bar.bottom,
+                });
+                b.hist_bar_accent.SetOpacity(1.0);
+                rt.FillRoundedRectangle(&rr, &b.hist_bar_accent);
+                if let Some(fb) = flat_base {
+                    rt.FillRectangle(&fb, &b.hist_bar_accent);
+                }
+            } else if accent_strength > 0.01 {
+                let col = mix(muted_top, pal.accent, accent_strength);
+                let br = b.set_scratch(col);
+                rt.FillRoundedRectangle(&rr, br);
+                if let Some(fb) = flat_base {
+                    rt.FillRectangle(&fb, br);
+                }
+            } else if day.1 == 0 {
+                rt.FillRoundedRectangle(&rr, b.set_scratch(muted_bot));
+            } else {
+                b.hist_bar_muted.SetStartPoint(D2D_POINT_2F {
+                    x: 0.0,
+                    y: bar.top,
+                });
+                b.hist_bar_muted.SetEndPoint(D2D_POINT_2F {
+                    x: 0.0,
+                    y: bar.bottom,
+                });
+                rt.FillRoundedRectangle(&rr, &b.hist_bar_muted);
+                if let Some(fb) = flat_base {
+                    rt.FillRectangle(&fb, &b.hist_bar_muted);
+                }
+            }
+        }
+        // Anchored floating micro-tooltip positioned cleanly without colliding with bars or header
+        if max > 0 {
+            if let (Some(i), Some((cx, bar_top))) = (hovered_idx, hovered_bar_top) {
+                if let Some(day) = days.get(i) {
+                    let tip = trend_label(day, i + 1 == days.len());
+                    let tw = (self.measure_text_width(&tip, &self.fmt_pill) + 14.0).clamp(58.0, 140.0);
+                    let th = 20.0;
+                    let mid_x = (left + right) * 0.5;
+                    let (tx, ty, draw_stem) = if bar_top >= top + 66.0 {
+                        let tx = (cx - tw * 0.5).clamp(left, (right - tw).max(left));
+                        (tx, bar_top - th - 6.0, true)
+                    } else if cx < mid_x {
+                        ((cx + 7.0).min(right - tw), (bar_top + 2.0).max(top + 40.0), false)
+                    } else {
+                        ((cx - tw - 7.0).max(left), (bar_top + 2.0).max(top + 40.0), false)
+                    };
+                    if draw_stem && bar_top > ty + th + 1.0 {
+                        rt.FillRectangle(
+                            &rect(cx.round() - 0.5, ty + th, cx.round() + 0.5, bar_top - 1.0),
+                            b.set_scratch(with_alpha(pal.accent, 0.55)),
+                        );
+                    }
+                    let tr = rect(tx, ty, tx + tw, ty + th);
+                    // Subtle elevation shadow beneath tooltip
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(tr.left, tr.top + 1.5, tr.right, tr.bottom + 1.5),
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        b.set_scratch(rgba_f(0.0, 0.0, 0.0, if is_light { 0.14 } else { 0.32 })),
+                    );
+                    let trr = D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    let tip_bg = if is_light {
+                        rgba_f(0.11, 0.11, 0.13, 0.96)
+                    } else {
+                        rgba_f(0.15, 0.15, 0.17, 0.97)
+                    };
+                    let tip_border = if is_light {
+                        rgba_f(0.0, 0.0, 0.0, 0.18)
+                    } else {
+                        rgba_f(1.0, 1.0, 1.0, 0.16)
+                    };
+                    let tip_fg = rgba_f(0.98, 0.98, 1.0, 1.0);
+                    rt.FillRoundedRectangle(&trr, b.set_scratch(tip_bg));
+                    rt.DrawRoundedRectangle(&trr, b.set_scratch(tip_border), 1.0, None);
+                    self.draw_text(rt, &tip, &self.fmt_pill, tr, b.set_scratch(tip_fg));
+                }
+            }
         }
         self.draw_text(
             rt,
@@ -191,14 +315,20 @@ impl D2dRenderer {
             rect(left, top + 8.0, left + 110.0, top + 31.0),
             &b.text_muted,
         );
+        // Keep Today reference in top-right (dims calmly on hover so floating tooltip holds sole focus)
         if max > 0 {
-            if let Some(day) = selected {
+            if let Some(today_day) = days.last() {
+                let today_brush = if hovered_idx.is_some() {
+                    &b.text_muted
+                } else {
+                    &b.accent_text
+                };
                 self.draw_text(
                     rt,
-                    &trend_label(day, Some(day) == days.last()),
+                    &trend_label(today_day, true),
                     &self.fmt_mono_right,
                     rect(left + 110.0, top + 8.0, right, top + 31.0),
-                    &b.accent_text,
+                    today_brush,
                 );
             }
         }
@@ -207,63 +337,78 @@ impl D2dRenderer {
                 rt,
                 &day_label(oldest),
                 &self.fmt_small,
-                rect(left, baseline + 2.0, left + 80.0, baseline + 20.0),
+                rect(left, baseline + 3.0, left + 64.0, baseline + 21.0),
                 &b.text_muted,
             );
+        }
+        // Crisp midpoint date ticks so the 30-day timeline reads effortlessly in both Dark & Light
+        for idx in [9usize, 19usize] {
+            if let Some((d, _)) = days.get(idx) {
+                let mx = left + idx as f32 * step + step * 0.5;
+                let lbl = day_label(d);
+                let lw = self.measure_text_width(&lbl, &self.fmt_small).ceil() + 4.0;
+                self.draw_text(
+                    rt,
+                    &lbl,
+                    &self.fmt_small,
+                    rect(mx - lw * 0.5, baseline + 3.0, mx + lw * 0.5, baseline + 21.0),
+                    b.set_scratch(with_alpha(pal.text_muted, 0.90)),
+                );
+            }
         }
         let today_w = self.measure_text_width("Today", &self.fmt_small).ceil();
         self.draw_text(
             rt,
             "Today",
             &self.fmt_small,
-            rect((right - today_w - 2.0).max(left + 84.0), baseline + 2.0, right, baseline + 20.0),
+            rect((right - today_w - 2.0).max(left + 84.0), baseline + 3.0, right, baseline + 21.0),
             &b.text_muted,
         );
-        rt.FillRectangle(&rect(left, top + 168.0, right, top + 169.0), &b.border);
+        rt.FillRectangle(
+            &rect(left, top + 168.0, right, top + 169.0),
+            b.set_scratch(with_alpha(pal.border, 0.7)),
+        );
 
-        let peak_label = peak
-            .filter(|d| d.1 > 0)
-            .map(|d| trend_label(d, Some(d) == days.last()))
-            .unwrap_or_else(|| "—".into());
+        let (peak_title, peak_val): (String, String) = match peak.filter(|d| d.1 > 0) {
+            Some(d) => {
+                let d_lbl = if Some(d) == days.last() {
+                    "Today".to_owned()
+                } else {
+                    day_label(&d.0)
+                };
+                (format!("Peak · {d_lbl}"), format_tokens_clean(d.1))
+            }
+            None => ("Peak Day".to_owned(), "—".to_owned()),
+        };
         // Subtle vertical stat separators for clear 3-column scan
-        for div_x in [left + 98.0, left + 198.0] {
-            rt.FillRectangle(&rect(div_x, top + 178.0, div_x + 1.0, top + 212.0), &b.border);
+        for div_x in [left + 114.0, left + 234.0] {
+            rt.FillRectangle(
+                &rect(div_x, top + 178.0, div_x + 1.0, top + 214.0),
+                b.set_scratch(with_alpha(pal.border, 0.65)),
+            );
         }
-        for (idx, (x, end, label, value)) in [
-            (left, left + 94.0, "30d Total", format_tokens(total)),
+        for (x, end, label, value) in [
+            (left, left + 108.0, "30d Total".to_owned(), format_tokens_clean(total)),
             (
-                left + 106.0,
-                left + 194.0,
-                "Daily Avg",
-                format_tokens(avg),
+                left + 124.0,
+                left + 228.0,
+                "Daily Avg".to_owned(),
+                format_tokens_clean(avg),
             ),
-            (left + 206.0, right, "Peak Day", peak_label),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let label_x = if idx == 1 && avg > 0 {
-                // Tiny dashed swatch linking the Daily Avg stat to the chart guideline
-                let dash_b = b.set_scratch(with_alpha(pal.accent, 0.78));
-                let dy = top + 183.5;
-                rt.FillRectangle(&rect(x, dy, x + 4.0, dy + 1.2), dash_b);
-                rt.FillRectangle(&rect(x + 6.0, dy, x + 10.0, dy + 1.2), dash_b);
-                x + 14.0
-            } else {
-                x
-            };
+            (left + 244.0, right, peak_title, peak_val),
+        ] {
             self.draw_text(
                 rt,
-                label,
+                &label,
                 &self.fmt_small,
-                rect(label_x, top + 175.0, end, top + 192.0),
+                rect(x, top + 174.0, end, top + 191.0),
                 &b.text_muted,
             );
             self.draw_text(
                 rt,
                 &value,
-                &self.fmt_card_title,
-                rect(x, top + 193.0, end, top + 215.0),
+                &self.fmt_stat,
+                rect(x, top + 192.0, end, top + 216.0),
                 &b.text_pri,
             );
         }
@@ -271,7 +416,7 @@ impl D2dRenderer {
         let y = top + HISTORY_CHART_H;
         self.draw_text(
             rt,
-            "TOP ACCOUNTS  ·  30 DAYS",
+            "TOP ACCOUNTS · 30 DAYS",
             &self.fmt_section,
             rect(PAD_X + 2.0, y + 7.0, right, y + 35.0),
             &b.text_muted,
@@ -289,6 +434,8 @@ impl D2dRenderer {
                 &b.text_muted,
             );
         }
+        let top_count = rows.first().map_or(1, |(_, c)| (*c).max(1));
+        let rank_tones = pal.share_bar_tones();
         for (i, (account, count)) in rows.into_iter().enumerate() {
             let ry = y + 4.0 + i as f32 * CONTRIBUTOR_H;
             if ry + CONTRIBUTOR_H <= HEADER_H {
@@ -296,6 +443,12 @@ impl D2dRenderer {
             }
             if ry >= bottom {
                 break;
+            }
+            if i > 0 {
+                rt.FillRectangle(
+                    &rect(left, ry - 1.0, right, ry),
+                    b.set_scratch(with_alpha(pal.border, 0.45)),
+                );
             }
             let row_box = rect(PAD_X + 4.0, ry, w - PAD_X - 4.0, ry + CONTRIBUTOR_H - 2.0);
             let row_action = UiAction::CopyHistoryAccount(account.account_key());
@@ -315,36 +468,46 @@ impl D2dRenderer {
                 rect: row_box,
                 action: row_action,
             });
-            let share = (count as f64 / total.max(1) as f64).min(1.0);
+            // Comparative bar scaling relative to the #1 account so rank differences read effortlessly.
+            let rel_share = (count as f64 / top_count as f64).min(1.0);
             let count_str = if row_hovered {
                 grouped_count(count)
             } else {
-                format_tokens(count)
+                format_tokens_clean(count)
             };
             let value = format!(
-                "{count_str}  ·  {}",
+                "{count_str} · {}",
                 report_text::format_share(count, total)
             );
             let split = right - self.measure_text_width(&value, &self.fmt_mono_right).ceil() - 4.0;
+            // Monochrome provider glyph for instant visual recognition
+            crate::ui::icons::draw_provider_icon(
+                rt,
+                account.id,
+                left + 7.0,
+                ry + 13.0,
+                14.0,
+                if row_hovered { &b.text_pri } else { &b.text_sec },
+            );
             self.draw_text(
                 rt,
                 account.display_name(),
                 &self.fmt_label,
-                rect(left, ry, (split - 8.0).max(left + 40.0), ry + 25.0),
+                rect(left + 20.0, ry + 1.0, (split - 8.0).max(left + 50.0), ry + 25.0),
                 &b.text_pri,
             );
             self.draw_text(
                 rt,
                 &value,
                 &self.fmt_mono_right,
-                rect(split, ry, right, ry + 25.0),
+                rect(split, ry + 1.0, right, ry + 25.0),
                 if row_hovered {
                     &b.text_pri
                 } else {
                     &b.text_sec
                 },
             );
-            let track = rect(left, ry + 28.0, right, ry + 32.5);
+            let track = rect(left, ry + 28.5, right, ry + 33.0);
             let track_r = 2.25;
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -354,7 +517,12 @@ impl D2dRenderer {
                 },
                 &b.track,
             );
-            let width = ((right - left) * share as f32).round().max(4.5);
+            let width = ((right - left) * rel_share as f32).round().max(5.0);
+            let bar_col = if row_hovered {
+                pal.accent
+            } else {
+                rank_tones[i.min(3)]
+            };
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -364,10 +532,14 @@ impl D2dRenderer {
                     radiusX: track_r,
                     radiusY: track_r,
                 },
-                &b.accent,
+                b.set_scratch(bar_col),
             );
         }
         veil_section(rt, b, pal, w, top, y + height, shown);
         (y + height + CARD_GAP - start, shown < 1.0)
     }
+}
+
+const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
 }
