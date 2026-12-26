@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-26
+
+### Fixed
+
+- **PowerToys Always On Top & FancyZones compatibility (blank/blue-box window fix)** — Stopped forcing `WS_EX_LAYERED` at 100% opacity so Direct2D's `ID2D1HwndRenderTarget` no longer turns blank/transparent under Windows 11 DWM overlays; when translucent float opacity (`< 100%`) is enabled, Hoversage now uses the officially supported GDI-backed Direct2D DC render path (`BitBlt`) and cleanly recreates its target on `WS_EX_LAYERED` transitions.
+- **Preserved external Always On Top & locked window bounds** — Passed `SWP_NOZORDER` on refresh/DPI resizes and stopped overwriting `DWMWA_BORDER_COLOR` on every refresh so Hoversage no longer unpins or fights PowerToys Always On Top; handled `WM_WINDOWPOSCHANGING` to prevent external `SetWindowPos` calls (e.g. FancyZones) from stretching Hoversage beyond its fixed 416 DIP width; added `WM_DWMCOMPOSITIONCHANGED` and `WM_SHOWWINDOW` recovery repaints.
+
 ## [0.27.0] - 2026-12-25
 
 ### Changed

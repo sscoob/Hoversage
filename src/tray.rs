@@ -11,9 +11,9 @@ use crate::ui::renderer::{
     MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP, RESIZE_BORDER_DIP,
 };
 use crate::win_util::{
-    copy_text, dip_point, dock_margin, dock_position, dpi_for_window, fit_popup, open_url,
-    query_reduced_motion, set_app_user_model_id, set_window_opacity, snap_edges, system_theme,
-    window_exe, work_area, ComGuard, SnapPreset,
+    clamp_window_size, copy_text, dip_point, dock_margin, dock_position, dpi_for_window, fit_popup,
+    open_url, query_reduced_motion, set_app_user_model_id, set_window_opacity, snap_edges,
+    system_theme, window_exe, work_area, ComGuard, SnapPreset,
 };
 use chrono::Utc;
 use std::sync::{Arc, Mutex};
@@ -65,12 +65,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCREATE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_POWERBROADCAST, WM_PRINTCLIENT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL,
+    WM_PAINT, WM_POWERBROADCAST, WM_PRINTCLIENT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
@@ -439,11 +440,13 @@ impl AppState {
     }
 
     /// Sync taskbar presence (WS_EX_APPWINDOW vs WS_EX_TOOLWINDOW) and Always-on-Top state.
-    fn sync_window_styles(&mut self, re_show_if_visible: bool) {
+    /// When `force_z_order` is false and `always_on_top` is false, preserves any external
+    /// `WS_EX_TOPMOST` set by tools like PowerToys Always On Top instead of fighting them.
+    fn sync_window_styles(&mut self, re_show_if_visible: bool, force_z_order: bool) {
         unsafe {
             let was_visible = IsWindowVisible(self.hwnd).as_bool();
             let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let mut next_ex = (cur_ex & !(WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0)) | WS_EX_LAYERED.0;
+            let mut next_ex = cur_ex & !(WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0);
             if self.config.auto_hide_on_blur {
                 next_ex |= WS_EX_TOOLWINDOW.0;
             } else {
@@ -470,16 +473,18 @@ impl AppState {
                 }
                 self.syncing_style = false;
             }
-            let z = self.z_order();
-            let _ = SetWindowPos(
-                self.hwnd,
-                z,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            if self.config.always_on_top || force_z_order {
+                let z = self.z_order();
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             self.apply_opacity();
         }
     }
@@ -494,6 +499,7 @@ impl AppState {
     }
 
     fn apply_opacity(&mut self) {
+        let want_layered = self.config.window_opacity < 100;
         let target = if self.tracking_mouse {
             100.0
         } else {
@@ -502,7 +508,10 @@ impl AppState {
         let current = self.current_opacity_pct();
         if self.reduced_motion || (target - current).abs() < 0.5 {
             self.opacity_anim = (target, target, Instant::now());
-            set_window_opacity(self.hwnd, target.round() as u8);
+            if set_window_opacity(self.hwnd, target.round() as u8, want_layered) {
+                self.renderer.discard_target();
+                self.request_repaint();
+            }
             if self.opacity_timer_on {
                 self.kill_timer(TIMER_OPACITY_ID);
                 self.opacity_timer_on = false;
@@ -516,10 +525,14 @@ impl AppState {
     }
 
     fn tick_opacity(&mut self) {
+        let want_layered = self.config.window_opacity < 100;
         let (from, to, start) = self.opacity_anim;
         let p = (start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
         let pct = from + (to - from) * ease_out_cubic(p);
-        set_window_opacity(self.hwnd, pct.round() as u8);
+        if set_window_opacity(self.hwnd, pct.round() as u8, want_layered) {
+            self.renderer.discard_target();
+            self.request_repaint();
+        }
         let active = p < 1.0 && !self.reduced_motion;
         unsafe {
             if active && !self.opacity_timer_on {
@@ -1082,10 +1095,8 @@ impl AppState {
                 }
             };
 
-            let z = self.z_order();
-            let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
-            let _ = SetWindowPos(self.hwnd, z, x, y, phys_w, phys_h, flags);
-            self.sync_dwm_style();
+            let flags = SWP_NOZORDER | if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
+            let _ = SetWindowPos(self.hwnd, None, x, y, phys_w, phys_h, flags);
         }
     }
 
@@ -1123,7 +1134,7 @@ impl AppState {
         self.intro_at = now;
         self.renderer.restart_intro();
         self.renderer.snap_scroll(0.0);
-        self.sync_window_styles(false);
+        self.sync_window_styles(false, false);
         let place = Place::Open {
             cursor: anchor_cursor,
         };
@@ -1529,7 +1540,7 @@ impl AppState {
             UiAction::ToggleAlwaysOnTop | UiAction::SettingsAlwaysOnTop => {
                 self.config.always_on_top = !self.config.always_on_top;
                 self.config.save();
-                self.sync_window_styles(false);
+                self.sync_window_styles(false, true);
                 self.show_flash(if self.config.always_on_top {
                     "Pinned on top"
                 } else {
@@ -1723,7 +1734,7 @@ impl AppState {
             UiAction::ToggleAutoHide => {
                 self.config.auto_hide_on_blur = !self.config.auto_hide_on_blur;
                 self.config.save();
-                self.sync_window_styles(true);
+                self.sync_window_styles(true, false);
                 self.show_flash(if self.config.auto_hide_on_blur {
                     "Auto-hide on click away: On"
                 } else {
@@ -1940,7 +1951,9 @@ impl AppState {
             };
 
             self.renderer.prepare_dashboard(&ui_state);
-            let render_res = if use_hwnd {
+            let is_layered =
+                (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0;
+            let render_res = if use_hwnd && !is_layered {
                 self.renderer
                     .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
                     .or_else(|_| self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
@@ -2164,17 +2177,19 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let reduced_motion = query_reduced_motion(options.force_reduced_motion);
 
-        let ex_style = WS_EX_LAYERED
-            | if config.auto_hide_on_blur {
-                WS_EX_TOOLWINDOW
-            } else {
-                WS_EX_APPWINDOW
-            }
-            | if config.always_on_top {
-                WS_EX_TOPMOST
-            } else {
-                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)
-            };
+        let ex_style = if config.window_opacity < 100 {
+            WS_EX_LAYERED
+        } else {
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)
+        } | if config.auto_hide_on_blur {
+            WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_APPWINDOW
+        } | if config.always_on_top {
+            WS_EX_TOPMOST
+        } else {
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)
+        };
 
         let init_opacity = config.window_opacity as f32;
         let mut state = Box::new(AppState {
@@ -2406,6 +2421,36 @@ unsafe fn wnd_proc_inner(
                 }
                 state.request_repaint();
             }
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING => {
+            let wp = lparam.0 as *mut WINDOWPOS;
+            if !wp.is_null() && ((*wp).flags.0 & SWP_NOSIZE.0) == 0 && !IsIconic(hwnd).as_bool() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let (cx, cy) = clamp_window_size(
+                    work_area(mon),
+                    state.dpi(),
+                    POPUP_WIDTH_DIP,
+                    MIN_POPUP_HEIGHT_DIP,
+                    MAX_POPUP_HEIGHT_DIP,
+                    (*wp).cy,
+                );
+                (*wp).cx = cx;
+                (*wp).cy = cy;
+            }
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            if wparam.0 != 0 {
+                state.request_repaint();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            state.renderer.discard_target();
+            state.sync_dwm_style();
+            state.apply_opacity();
+            state.request_repaint();
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -3143,15 +3188,14 @@ unsafe fn wnd_proc_inner(
                     (desired_h_dip * scale).round() as i32,
                     0,
                 );
-                let z = state.z_order();
                 let _ = SetWindowPos(
                     hwnd,
-                    z,
+                    None,
                     r.left.clamp(work.left, (work.right - phys_w).max(work.left)),
                     r.top.clamp(work.top, (work.bottom - phys_h).max(work.top)),
                     phys_w,
                     phys_h,
-                    SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 state.sync_dwm_style();
             } else {

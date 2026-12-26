@@ -8,8 +8,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, SetLayeredWindowAttributes, SystemParametersInfoW, LWA_ALPHA,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetWindowLongPtrW, GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA, SPI_GETCLIENTAREAANIMATION,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
 };
 
 pub const APP_USER_MODEL_ID: windows::core::PCWSTR = w!("Hoversage.DesktopApp");
@@ -181,11 +183,65 @@ pub fn window_exe(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-pub fn set_window_opacity(hwnd: HWND, percent: u8) {
+/// Sync window opacity. Only attaches `WS_EX_LAYERED` when `want_layered` is true (i.e.
+/// translucent mode `< 100%`), avoiding the Windows 11 DWM `WS_EX_LAYERED` + Direct2D swapchain
+/// blank-window glitch under PowerToys Always On Top / FancyZones.
+/// Returns `true` if `WS_EX_LAYERED` was added or removed (caller should discard its D2D target).
+pub fn set_window_opacity(hwnd: HWND, percent: u8, want_layered: bool) -> bool {
     let alpha = ((percent.clamp(25, 100) as f32 / 100.0) * 255.0).round() as u8;
+    let need_layered = want_layered || alpha < 255;
     unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_layered = (cur_ex & WS_EX_LAYERED.0) != 0;
+        let toggled = need_layered != has_layered;
+        if toggled {
+            let next_ex = if need_layered {
+                cur_ex | WS_EX_LAYERED.0
+            } else {
+                cur_ex & !WS_EX_LAYERED.0
+            };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as isize);
+        }
+        if need_layered {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        } else if toggled {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        toggled
     }
+}
+
+/// Clamp any programmatic resize (e.g. PowerToys FancyZones / Workspaces `SetWindowPos`)
+/// to Hoversage's fixed DPI-scaled width and valid vertical bounds.
+pub fn clamp_window_size(
+    work: RECT,
+    dpi: f32,
+    width_dip: f32,
+    min_h_dip: f32,
+    max_h_dip: f32,
+    proposed_h: i32,
+) -> (i32, i32) {
+    let scale = if dpi.is_finite() && dpi > 0.0 {
+        dpi / 96.0
+    } else {
+        1.0
+    };
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let fixed_w = ((width_dip * scale).round() as i32).min(work_w).max(1);
+    let min_h = ((min_h_dip * scale).round() as i32).min(work_h).max(1);
+    let max_h = (work_h - 16)
+        .min((max_h_dip * scale).round() as i32)
+        .max(min_h);
+    (fixed_w, proposed_h.clamp(min_h, max_h))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,5 +442,20 @@ mod tests {
         assert_eq!(fit_popup(work, 594, 1002, 18), (594, 404));
         assert_eq!(fit_popup(work, 900, 1002, 0), (800, 440));
         assert_eq!(fit_popup(work, 0, -5, 10_000), (1, 1));
+    }
+
+    #[test]
+    fn clamp_window_size_locks_width_and_bounds_external_resizes() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // External SetWindowPos (e.g. PowerToys FancyZones) cannot stretch width or exceed max height
+        assert_eq!(clamp_window_size(work, 96.0, 416.0, 240.0, 720.0, 950), (416, 720));
+        assert_eq!(clamp_window_size(work, 96.0, 416.0, 240.0, 720.0, 80), (416, 240));
+        assert_eq!(clamp_window_size(work, 144.0, 416.0, 240.0, 720.0, 800), (624, 800));
+        assert_eq!(clamp_window_size(work, 144.0, 416.0, 240.0, 720.0, 1500), (624, 1024));
     }
 }
