@@ -63,10 +63,26 @@ fn gh_candidates(
 
 #[cfg(windows)]
 fn find_gh_exe() -> Option<PathBuf> {
-    let home = dirs::home_dir();
-    gh_candidates(home.as_deref(), |k| env::var_os(k))
+    type GhCacheEntry = (Option<PathBuf>, Instant);
+    static GH_EXE: OnceLock<Mutex<Option<GhCacheEntry>>> = OnceLock::new();
+    let lock = GH_EXE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, at)) = guard.as_ref() {
+            let ttl = if path.is_some() { 300 } else { 600 };
+            if at.elapsed() < Duration::from_secs(ttl)
+                && path.as_ref().is_none_or(|p| p.is_file())
+            {
+                return path.clone();
+            }
+        }
+    }
+    let home = crate::win_util::home_dir();
+    let found = gh_candidates(home.as_deref(), |k| env::var_os(k))
         .into_iter()
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((found.clone(), Instant::now()));
+    found
 }
 
 #[cfg(not(windows))]
@@ -79,7 +95,7 @@ enum GhTokenCache {
     FailedAt(Instant),
 }
 
-const GH_FAIL_BACKOFF: Duration = Duration::from_secs(60);
+const GH_FAIL_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 fn gh_cache() -> &'static Mutex<Option<GhTokenCache>> {
     static CACHE: OnceLock<Mutex<Option<GhTokenCache>>> = OnceLock::new();
@@ -120,24 +136,41 @@ fn spawn_gh_token() -> Option<String> {
         let _ = stdout.take(MAX_CLI_STDOUT + 1).read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                if let Some(handle) = job {
-                    unsafe {
-                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+    let status = {
+        #[cfg(windows)]
+        let exited = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5_000) == WAIT_OBJECT_0 }
+        };
+        #[cfg(not(windows))]
+        let exited = true;
+        if exited {
+            match child.try_wait() {
+                Ok(Some(st)) => st,
+                _ => match child.wait() {
+                    Ok(st) => st,
+                    Err(_) => {
+                        if let Some(handle) = job {
+                            unsafe {
+                                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                            }
+                        }
+                        return None;
                     }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                // Do not block on `reader.join()` after timeout in case a detached grandchild held stdout.
-                return None;
+                },
             }
+        } else {
+            if let Some(handle) = job {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // Do not block on `reader.join()` after timeout in case a detached grandchild held stdout.
+            return None;
         }
     };
     if let Some(handle) = job {

@@ -210,20 +210,26 @@ fn parse_messages_jsonl(
     fallback_ts: Option<DateTime<Utc>>,
     modified: SystemTime,
 ) -> Option<HashMap<NaiveDate, u64>> {
-    let default_day = logs::local_date(fallback_ts.unwrap_or_else(|| DateTime::<Utc>::from(modified)));
+    let default_day =
+        logs::local_date(fallback_ts.unwrap_or_else(|| DateTime::<Utc>::from(modified)));
+    let days = logs::LocalDayTable::for_today(Local::now().date_naive());
     let mut daily: HashMap<NaiveDate, u64> = HashMap::new();
-    let ok = logs::scan(path, "okens", |row| {
+    let ok = logs::scan_lines_from(path, 0, "okens\"", |slice| {
+        let Ok(row) = serde_json::from_slice::<Value>(slice) else {
+            return;
+        };
         let tokens = turn_tokens(&row);
         if tokens == 0 {
             return;
         }
         let day = epoch(&row["timestamp"])
             .or_else(|| epoch(&row["created_at"]))
-            .map(logs::local_date)
+            .map(|dt| days.date_for_utc_secs(dt.timestamp()))
             .unwrap_or(default_day);
         let entry = daily.entry(day).or_default();
         *entry = entry.saturating_add(tokens);
-    });
+    })
+    .is_some();
     ok.then_some(daily)
 }
 
@@ -495,8 +501,18 @@ fn finish_local_only(s: &mut ProviderSnapshot) {
     }
 }
 
+pub(super) fn fetch_local_tokens_only(home: &Path, s: &mut ProviderSnapshot) {
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
+    let dir = vibe_dir(home, real_home);
+    let local = scan_vibe_sessions(&dir, Local::now().date_naive());
+    if local.has_any() {
+        s.local_tokens = Some(local);
+        s.status = ProviderStatus::Connected;
+    }
+}
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
     let dir = vibe_dir(home, real_home);
     let local = scan_vibe_sessions(&dir, Local::now().date_naive());
     if local.has_any() {

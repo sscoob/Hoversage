@@ -87,16 +87,41 @@ impl UsageBar {
         } else {
             // Older snapshots lack explicit window metadata. Only trust known quota labels.
             let label = self.label.split(" #").next()?.trim();
-            let label = label.rsplit(" · ").next()?.to_ascii_lowercase();
-            let hours = match (provider, label.as_str()) {
-                (ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity | ProviderId::Zai,
-                    "5h" | "5h tokens" | "5h session" | "5-hour" | "session") => 5,
-                (ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity | ProviderId::Zai,
-                    "7d" | "7-day" | "weekly" | "weekly tokens" | "7d weekly" | "7d opus" | "7d sonnet") => 168,
-                (ProviderId::Claude, "opus" | "sonnet") => 168,
-                (ProviderId::Codex, "30d" | "30d window") => 720,
-                (ProviderId::Synthetic, "subscription") => 5,
-                (ProviderId::Copilot, "premium" | "chat" | "completions") => {
+            let label = label.rsplit(" · ").next()?;
+            let eq = |s: &str| label.eq_ignore_ascii_case(s);
+            let hours = match provider {
+                ProviderId::Claude
+                | ProviderId::Codex
+                | ProviderId::Antigravity
+                | ProviderId::Zai
+                    if eq("5h")
+                        || eq("5h tokens")
+                        || eq("5h session")
+                        || eq("5-hour")
+                        || eq("session") =>
+                {
+                    5
+                }
+                ProviderId::Claude
+                | ProviderId::Codex
+                | ProviderId::Antigravity
+                | ProviderId::Zai
+                    if eq("7d")
+                        || eq("7-day")
+                        || eq("weekly")
+                        || eq("weekly tokens")
+                        || eq("7d weekly")
+                        || eq("7d opus")
+                        || eq("7d sonnet") =>
+                {
+                    168
+                }
+                ProviderId::Claude if eq("opus") || eq("sonnet") => 168,
+                ProviderId::Codex if eq("30d") || eq("30d window") => 720,
+                ProviderId::Synthetic if eq("subscription") => 5,
+                ProviderId::Copilot
+                    if eq("premium") || eq("chat") || eq("completions") =>
+                {
                     let end = self.resets_at?;
                     (end - end.checked_sub_months(chrono::Months::new(1))?).num_hours()
                 }
@@ -154,7 +179,7 @@ impl UsageBar {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct TokenSummary {
     pub today_tokens: u64,
     pub week_tokens: u64,
@@ -213,7 +238,7 @@ pub struct ProviderSnapshot {
     pub bars: Vec<UsageBar>,
     /// Last 30 local days, oldest first. Kept out of JSON reports and last_good.
     #[serde(skip)]
-    pub daily_tokens: Vec<(String, u64)>,
+    pub daily_tokens: Vec<(chrono::NaiveDate, u64)>,
     /// Optional local token telemetry summary.
     pub local_tokens: Option<TokenSummary>,
     /// Short status note or error summary (never contains secrets/tokens).
@@ -239,14 +264,33 @@ impl ProviderSnapshot {
         }
     }
 
+    /// Zero-allocation access to the stable key string (uses a stack buffer for `"id:aid"`).
+    pub fn with_key<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        let base = self.id.as_str();
+        match self.account_id.as_deref() {
+            Some(aid) if !aid.is_empty() => {
+                let total = base.len() + 1 + aid.len();
+                if total <= 128 {
+                    let mut buf = [0u8; 128];
+                    buf[..base.len()].copy_from_slice(base.as_bytes());
+                    buf[base.len()] = b':';
+                    buf[base.len() + 1..total].copy_from_slice(aid.as_bytes());
+                    // Both `base` and `aid` are valid UTF-8 and `:` is ASCII.
+                    let key = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
+                    f(key)
+                } else {
+                    f(&format!("{base}:{aid}"))
+                }
+            }
+            _ => f(base),
+        }
+    }
+
     pub fn in_keys(&self, keys: &std::collections::HashSet<String>) -> bool {
         if keys.is_empty() {
             return false;
         }
-        match self.account_id.as_deref() {
-            Some(id) if !id.is_empty() => keys.contains(&self.key()),
-            _ => keys.contains(self.id.as_str()),
-        }
+        self.with_key(|k| keys.contains(k))
     }
 
     pub fn display_name(&self) -> &str {
@@ -254,20 +298,20 @@ impl ProviderSnapshot {
     }
 
     /// Label used in alerts and summaries (keeps account distinction clear).
-    pub fn alert_label(&self) -> String {
+    pub fn alert_label(&self) -> std::borrow::Cow<'_, str> {
         self.nickname
-            .as_ref()
-            .or(self.account_label.as_ref())
-            .map(|s| s.trim())
+            .as_deref()
+            .or(self.account_label.as_deref())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.id.short_name().to_string())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Borrowed(self.id.short_name()))
     }
 
     /// Compact label for the 127-character Windows tray tooltip.
-    pub fn tooltip_label(&self) -> String {
+    pub fn tooltip_label(&self) -> std::borrow::Cow<'_, str> {
         if let Some(name) = &self.nickname {
-            return name.clone();
+            return std::borrow::Cow::Borrowed(name.as_str());
         }
         match self
             .account_label
@@ -282,15 +326,15 @@ impl ProviderSnapshot {
                 {
                     let trimmed = rest.trim();
                     if trimmed.is_empty() {
-                        "AG".to_string()
+                        std::borrow::Cow::Borrowed("AG")
                     } else {
-                        format!("AG {trimmed}")
+                        std::borrow::Cow::Owned(format!("AG {trimmed}"))
                     }
                 } else {
-                    lbl.to_string()
+                    std::borrow::Cow::Borrowed(lbl)
                 }
             }
-            None => self.id.short_name().to_string(),
+            None => std::borrow::Cow::Borrowed(self.id.short_name()),
         }
     }
 }
@@ -298,15 +342,21 @@ impl ProviderSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageReport {
     #[serde(skip)]
-    pub daily_tokens: Vec<(String, u64)>,
+    pub daily_tokens: Vec<(chrono::NaiveDate, u64)>,
     pub providers: Vec<ProviderSnapshot>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl UsageReport {
     pub fn apply_nicknames(&mut self, names: &std::collections::HashMap<String, String>) {
+        if names.is_empty() {
+            for p in &mut self.providers {
+                p.nickname = None;
+            }
+            return;
+        }
         for p in &mut self.providers {
-            p.nickname = names.get(&p.key()).cloned();
+            p.nickname = p.with_key(|k| names.get(k).cloned());
         }
     }
 
@@ -369,15 +419,29 @@ pub fn format_reset_countdown(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> S
     }
 }
 
+const PCT_STR: [&str; 101] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100",
+];
+
 /// Whole percent that never claims "100" or "0" while some quota is still used or left,
-/// e.g. 99.6 -> "99", 0.3 -> "<1".
-pub fn format_percent(v: f64) -> String {
-    match v {
-        v if v.is_nan() || v <= 0.0 => "0".into(),
-        v if v < 0.5 => "<1".into(),
-        v if v >= 100.0 => "100".into(),
-        v if v >= 99.5 => "99".into(),
-        v => format!("{:.0}", v.round()),
+/// e.g. 99.6 -> "99", 0.3 -> "<1". Zero heap allocations.
+pub fn format_percent(v: f64) -> &'static str {
+    if v.is_nan() || v <= 0.0 {
+        "0"
+    } else if v < 0.5 {
+        "<1"
+    } else if v >= 100.0 {
+        "100"
+    } else if v >= 99.5 {
+        "99"
+    } else {
+        PCT_STR[(v.round() as usize).min(99)]
     }
 }
 
@@ -385,7 +449,8 @@ pub fn format_percent(v: f64) -> String {
 pub fn format_reset_at(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     use chrono::Local;
     let at = resets_at.with_timezone(&Local);
-    let today = now.with_timezone(&Local).date_naive();
+    let offset = *at.offset();
+    let today = now.with_timezone(&offset).date_naive();
     let days = (at.date_naive() - today).num_days();
     let time = at.format("%-I:%M %p");
     match days {

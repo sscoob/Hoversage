@@ -141,14 +141,14 @@ impl IconGeometries {
                 None,
             );
         } else {
-            let bucket = (frac * 1000.0).round() as u16;
+            let bucket = (frac * 120.0).round() as u16;
             let mut cached = self.gauge_arc.borrow_mut();
             let needs_rebuild = !matches!(cached.as_ref(), Some((b, _)) if *b == bucket);
             if needs_rebuild {
                 if let Ok(path) = factory.CreatePathGeometry() {
                     if let Ok(sink) = path.Open() {
                         let start_angle = -std::f32::consts::FRAC_PI_2;
-                        let sweep = (bucket as f32 / 1000.0) * std::f32::consts::TAU;
+                        let sweep = (bucket as f32 / 120.0) * std::f32::consts::TAU;
                         let end_angle = start_angle + sweep;
                         let p0 = D2D_POINT_2F {
                             x: r * start_angle.cos(),

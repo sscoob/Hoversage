@@ -32,19 +32,6 @@ fn windows(now: DateTime<Local>) -> Option<(i64, i64, i64, i64)> {
 }
 
 fn sql(table: &str, today: i64, week: i64, month: i64, tomorrow: i64) -> String {
-    let tok_field =
-        |p: &str| format!("max(0,cast(coalesce(json_extract(data,'$.{p}'),0) as integer))");
-    let parts = format!(
-        "{}+{}+{}+{}+{}",
-        tok_field("tokens.input"),
-        tok_field("tokens.output"),
-        tok_field("tokens.reasoning"),
-        tok_field("tokens.cache.read"),
-        tok_field("tokens.cache.write"),
-    );
-    let total_tok = tok_field("tokens.total");
-    let tok_expr = format!("case when ({parts})>0 then ({parts}) else ({total_tok}) end");
-    let cost_field = "max(0.0,cast(coalesce(json_extract(data,'$.cost'),0) as real))";
     let ts_ms = "case when time_created>=1000000000000000 then time_created/1000 \
                  when time_created<1000000000000 then time_created*1000 \
                  else time_created end";
@@ -63,15 +50,28 @@ fn sql(table: &str, today: i64, week: i64, month: i64, tomorrow: i64) -> String 
     } else {
         String::new()
     };
+    // Extract `$.tokens` once per matching row and compute component sums once (avoids 13x full JSON parses).
     format!(
         "select coalesce(sum(case when t>={today} then tok end),0)||'|'||\
          coalesce(sum(case when t>={week} then tok end),0)||'|'||coalesce(sum(tok),0)||'|'||\
          count(distinct case when t>={today} and tok>0 then sid end)||'|'||\
          coalesce(sum(case when t>={week} then cost end),0) from \
-         (select ({ts_ms}) t,session_id sid,{tok_expr} tok,{cost_field} cost from {table} \
+         (select t,sid,case when parts>0 then parts else tot end tok,cost from \
+         (select t,sid,\
+         max(0,cast(coalesce(json_extract(tj,'$.input'),0) as integer))+\
+         max(0,cast(coalesce(json_extract(tj,'$.output'),0) as integer))+\
+         max(0,cast(coalesce(json_extract(tj,'$.reasoning'),0) as integer))+\
+         max(0,cast(coalesce(json_extract(tj,'$.cache.read'),0) as integer))+\
+         max(0,cast(coalesce(json_extract(tj,'$.cache.write'),0) as integer)) parts,\
+         max(0,cast(coalesce(json_extract(tj,'$.total'),0) as integer)) tot,\
+         cost from \
+         (select ({ts_ms}) t,session_id sid,\
+         json_extract(data,'$.tokens') tj,\
+         max(0.0,cast(coalesce(json_extract(data,'$.cost'),0) as real)) cost \
+         from {table} \
          where {range_hint}typeof(time_created) in ('integer','real') \
          and ({ts_ms})>={month} and ({ts_ms})<{tomorrow} \
-         and json_valid(data) and json_type(data,'$.tokens')='object')"
+         and json_valid(data) and json_type(data,'$.tokens')='object')))"
     )
 }
 
@@ -152,8 +152,35 @@ fn parse_week_spend(badge: &str) -> Option<f64> {
     (val.is_finite() && val >= 0.0).then_some(val)
 }
 
+type DbStamp = (
+    u64,
+    std::time::SystemTime,
+    Option<(u64, std::time::SystemTime)>,
+    chrono::NaiveDate,
+);
+
+#[derive(Clone)]
+struct CachedDbUsage {
+    stamp: DbStamp,
+    tokens: Option<TokenSummary>,
+    badge: Option<String>,
+    note: Option<String>,
+}
+
+static DB_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, CachedDbUsage>>> = OnceLock::new();
+
+fn db_stamp(db: &Path, today: chrono::NaiveDate) -> Option<DbStamp> {
+    let m = std::fs::metadata(db).ok()?;
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = std::fs::metadata(std::path::PathBuf::from(wal_os))
+        .ok()
+        .and_then(|wm| Some((wm.len(), wm.modified().ok()?)));
+    Some((m.len(), m.modified().ok()?, wal, today))
+}
+
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
-    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
     let db = data_dir(home, real_home).join(app).join(format!("{app}.db"));
     if !db.is_file() {
         if app == "kilo" && real_home {
@@ -161,18 +188,46 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         }
         return Ok(());
     }
-    let (today, week, month, tomorrow) = windows(Local::now()).ok_or(INVALID)?;
-    if let Err(err) =
-        query_usage_with(s, |t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))
-    {
-        if app == "kilo"
-            && real_home
-            && roo::fetch_extension("kilocode.kilo-code", "Kilo", s).is_ok()
-            && s.status == ProviderStatus::Connected
-        {
-            return Ok(());
+    let now_local = Local::now();
+    let stamp = db_stamp(&db, now_local.date_naive());
+    let mut hit_cache = false;
+    if let Some(ref st) = stamp {
+        let lock = DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&db).filter(|c| c.stamp == *st) {
+            s.local_tokens = cached.tokens;
+            s.badge = cached.badge.clone();
+            s.note = cached.note.clone();
+            s.status = ProviderStatus::Connected;
+            hit_cache = true;
         }
-        return Err(err);
+    }
+    if !hit_cache {
+        let (today, week, month, tomorrow) = windows(now_local).ok_or(INVALID)?;
+        if let Err(err) =
+            query_usage_with(s, |t| sqlite::query_one(&db, &sql(t, today, week, month, tomorrow)))
+        {
+            if app == "kilo"
+                && real_home
+                && roo::fetch_extension("kilocode.kilo-code", "Kilo", s).is_ok()
+                && s.status == ProviderStatus::Connected
+            {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if let Some(st) = stamp {
+            let lock = DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            lock.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                db.clone(),
+                CachedDbUsage {
+                    stamp: st,
+                    tokens: s.local_tokens,
+                    badge: s.badge.clone(),
+                    note: s.note.clone(),
+                },
+            );
+        }
     }
     if app == "kilo" && real_home {
         let mut ext = snapshot(ProviderId::Kilo);

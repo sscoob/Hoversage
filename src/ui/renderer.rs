@@ -35,10 +35,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
@@ -455,6 +455,91 @@ impl BrushSet {
     }
 }
 
+struct CachedLayout {
+    layout: IDWriteTextLayout,
+    w_q: u32,
+    h_q: u32,
+}
+
+#[derive(Default)]
+struct TextLayoutCache {
+    cur: HashMap<usize, HashMap<String, CachedLayout>>,
+    prev: HashMap<usize, HashMap<String, CachedLayout>>,
+    cur_len: usize,
+}
+
+impl TextLayoutCache {
+    const MAX_PER_GEN: usize = 384;
+
+    unsafe fn get_or_create(
+        &mut self,
+        dw: &IDWriteFactory,
+        utf16_buf: &mut Vec<u16>,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let fmt_key = fmt.as_raw() as usize;
+        let w_q = (max_w * 4.0).round().clamp(0.0, u32::MAX as f32) as u32;
+        let h_q = (max_h * 4.0).round().clamp(0.0, u32::MAX as f32) as u32;
+        if let Some(entry) = self.cur.get_mut(&fmt_key).and_then(|m| m.get_mut(text)) {
+            if entry.w_q != w_q {
+                let _ = entry.layout.SetMaxWidth(max_w);
+                entry.w_q = w_q;
+            }
+            if entry.h_q != h_q {
+                let _ = entry.layout.SetMaxHeight(max_h);
+                entry.h_q = h_q;
+            }
+            return Some(entry.layout.clone());
+        }
+        if let Some(mut entry) = self.prev.get_mut(&fmt_key).and_then(|m| m.remove(text)) {
+            if entry.w_q != w_q {
+                let _ = entry.layout.SetMaxWidth(max_w);
+                entry.w_q = w_q;
+            }
+            if entry.h_q != h_q {
+                let _ = entry.layout.SetMaxHeight(max_h);
+                entry.h_q = h_q;
+            }
+            let out = entry.layout.clone();
+            self.insert(fmt_key, text.to_owned(), entry);
+            return Some(out);
+        }
+        utf16_buf.clear();
+        utf16_buf.extend(text.encode_utf16());
+        let layout = dw.CreateTextLayout(utf16_buf, fmt, max_w, max_h).ok()?;
+        let out = layout.clone();
+        self.insert(
+            fmt_key,
+            text.to_owned(),
+            CachedLayout { layout, w_q, h_q },
+        );
+        Some(out)
+    }
+
+    fn insert(&mut self, fmt_key: usize, text: String, entry: CachedLayout) {
+        if self.cur_len >= Self::MAX_PER_GEN {
+            self.prev = std::mem::take(&mut self.cur);
+            self.cur_len = 0;
+        }
+        let bucket = self
+            .cur
+            .entry(fmt_key)
+            .or_insert_with(|| HashMap::with_capacity(48));
+        if bucket.insert(text, entry).is_none() {
+            self.cur_len += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cur.clear();
+        self.prev.clear();
+        self.cur_len = 0;
+    }
+}
+
 pub struct D2dRenderer {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
@@ -462,12 +547,16 @@ pub struct D2dRenderer {
     dash_stroke: Option<ID2D1StrokeStyle>,
     hwnd_target: Option<(HWND, ID2D1HwndRenderTarget)>,
     target: Option<ID2D1DCRenderTarget>,
+    last_dpi: f32,
     brushes: Option<BrushSet>,
     surface: Option<OffscreenSurface>,
     anim: RefCell<AnimState>,
     dashboard_order: Option<Vec<usize>>,
     dashboard_today_tokens: Option<u64>,
+    dashboard_header_stats: Option<(Option<f64>, usize)>,
     width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    width_cache_prev: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    layout_cache: RefCell<TextLayoutCache>,
     tail_cache: RefCell<Option<(String, u32, usize, f32)>>,
     utf16_buf: RefCell<Vec<u16>>,
     // Text formats
@@ -778,12 +867,16 @@ impl D2dRenderer {
                 dash_stroke,
                 hwnd_target: None,
                 target: None,
+                last_dpi: 0.0,
                 brushes: None,
                 surface: None,
                 anim: RefCell::new(AnimState::default()),
                 dashboard_order: None,
                 dashboard_today_tokens: None,
+                dashboard_header_stats: None,
                 width_cache: RefCell::new(HashMap::with_capacity(12)),
+                width_cache_prev: RefCell::new(HashMap::new()),
+                layout_cache: RefCell::new(TextLayoutCache::default()),
                 tail_cache: RefCell::new(None),
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_brand,
@@ -808,6 +901,8 @@ impl D2dRenderer {
         self.hwnd_target = None;
         self.target = None;
         self.surface = None;
+        self.last_dpi = 0.0;
+        self.layout_cache.borrow_mut().clear();
     }
 
     /// Replay entrance animations (bars grow from zero) next time the window shows.
@@ -867,6 +962,7 @@ impl D2dRenderer {
                 rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                 self.hwnd_target = Some((hwnd, rt));
+                self.last_dpi = dpi;
             }
         }
         let rt = self.hwnd_target.as_ref().unwrap().1.clone();
@@ -878,7 +974,10 @@ impl D2dRenderer {
                     height: phys_h,
                 })?;
             }
-            rt.SetDpi(dpi, dpi);
+            if (self.last_dpi - dpi).abs() > 0.01 {
+                rt.SetDpi(dpi, dpi);
+                self.last_dpi = dpi;
+            }
         }
         Ok((rt, needs_create))
     }
@@ -904,11 +1003,15 @@ impl D2dRenderer {
                 rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                 self.target = Some(rt);
+                self.last_dpi = dpi;
             }
         }
         let rt = self.target.as_ref().unwrap().clone();
-        unsafe {
-            rt.SetDpi(dpi, dpi);
+        if (self.last_dpi - dpi).abs() > 0.01 {
+            unsafe {
+                rt.SetDpi(dpi, dpi);
+            }
+            self.last_dpi = dpi;
         }
         Ok((rt, needs_create))
     }
@@ -955,11 +1058,42 @@ impl D2dRenderer {
                 .fold(0u64, u64::saturating_add);
             self.dashboard_today_tokens = Some(today);
         }
+        if self.dashboard_header_stats.is_none() {
+            let mut peak_used: Option<f64> = None;
+            let mut connected = 0usize;
+            for p in &state.report.providers {
+                if state.config.is_snapshot_hidden(p) {
+                    continue;
+                }
+                if matches!(
+                    p.status,
+                    ProviderStatus::Connected | ProviderStatus::RateLimited
+                ) {
+                    connected += 1;
+                }
+                if matches!(
+                    p.status,
+                    ProviderStatus::Connected
+                        | ProviderStatus::RateLimited
+                        | ProviderStatus::Stale
+                ) {
+                    for bar in &p.bars {
+                        if bar.used_percent.is_finite() {
+                            peak_used = Some(
+                                peak_used.map_or(bar.used_percent, |c| c.max(bar.used_percent)),
+                            );
+                        }
+                    }
+                }
+            }
+            self.dashboard_header_stats = Some((peak_used, connected));
+        }
     }
 
     pub(crate) fn invalidate_dashboard(&mut self) {
         self.dashboard_order = None;
         self.dashboard_today_tokens = None;
+        self.dashboard_header_stats = None;
     }
 
     fn filtered<'a, 'cfg>(
@@ -994,7 +1128,7 @@ impl D2dRenderer {
     }
 
     fn dashboard_height_dip(
-        daily_tokens: &[(String, u64)],
+        daily_tokens: &[(chrono::NaiveDate, u64)],
         visible: &[&ProviderSnapshot],
         config: &AppConfig,
         show_filter: bool,
@@ -1562,7 +1696,7 @@ impl D2dRenderer {
         let flash_animating = state.flash.is_some_and(|(_, elapsed)| {
             elapsed < 0.18 || (elapsed >= flash_fade_out_at && elapsed < FLASH_DURATION_SECS)
         });
-        let next_wake_ms = if state.reduced_motion {
+        let flash_wake_ms = if state.reduced_motion {
             None
         } else {
             state.flash.and_then(|(_, elapsed)| {
@@ -1579,18 +1713,75 @@ impl D2dRenderer {
                 || state.open_t < 0.22
                 || sync_pulse_active
                 || flash_animating);
-        let ambient = !state.reduced_motion
-            && (state.is_refreshing
-                || (state.view == ViewMode::Dashboard
-                    && !visible.is_empty()
-                    && (state.config.ambient_motion
-                        || (state.open_t < 2.4
-                            && visible.iter().any(|p| {
-                                matches!(
-                                    p.status,
-                                    ProviderStatus::Connected | ProviderStatus::RateLimited
-                                )
-                            })))));
+
+        // Smart ambient motion: keep active frame cadence ONLY while syncing, during initial open,
+        // when urgent/critical bars or status halos pulse, or during an active 0.95s sheen sweep.
+        // Between sheen sweeps on calm dashboards, sleep until the next sweep via `next_wake_ms`
+        // instead of burning continuous repaints on identical frames.
+        let mut ambient = false;
+        let mut ambient_wake_ms: Option<u32> = None;
+        if !state.reduced_motion {
+            if state.is_refreshing {
+                ambient = true;
+            } else if state.view == ViewMode::Dashboard && !visible.is_empty() {
+                let has_connected = visible.iter().any(|p| {
+                    matches!(
+                        p.status,
+                        ProviderStatus::Connected | ProviderStatus::RateLimited
+                    )
+                });
+                if state.open_t < 2.4 && has_connected {
+                    ambient = true;
+                } else if state.config.ambient_motion {
+                    let now = Utc::now();
+                    let mut needs_continuous = !state.config.show_provider_icons && has_connected;
+                    let mut min_wait_secs = f32::INFINITY;
+                    let cycle = 8.5f32;
+                    for (idx, p) in visible.iter().enumerate() {
+                        if state.config.is_snapshot_collapsed(p)
+                            || !card_bounds.iter().any(|(_, k)| *k == p.account_key())
+                        {
+                            continue;
+                        }
+                        for (bar_idx, bar) in p.bars.iter().enumerate() {
+                            if bar.used_percent >= 95.0 {
+                                needs_continuous = true;
+                                break;
+                            }
+                            if bar.used_percent >= 80.0
+                                && bar.resets_at.is_some_and(|r| {
+                                    let secs = (r - now).num_seconds();
+                                    secs > 0 && secs <= 1800
+                                })
+                            {
+                                needs_continuous = true;
+                                break;
+                            }
+                            let rem = (state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
+                                .rem_euclid(cycle);
+                            if rem <= 0.92 {
+                                needs_continuous = true;
+                                break;
+                            }
+                            min_wait_secs = min_wait_secs.min(cycle - rem);
+                        }
+                        if needs_continuous {
+                            break;
+                        }
+                    }
+                    if needs_continuous {
+                        ambient = true;
+                    } else if min_wait_secs.is_finite() {
+                        ambient_wake_ms =
+                            Some((min_wait_secs * 1000.0).ceil().clamp(84.0, 8500.0) as u32);
+                    }
+                }
+            }
+        }
+        let next_wake_ms = match (flash_wake_ms, ambient_wake_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let caret_blink = !state.reduced_motion
             && (state.filter_active || matches!(state.rename, Some((_, false))));
         Ok(RenderOutcome {
@@ -1616,33 +1807,38 @@ impl D2dRenderer {
     ) {
         let cy = HEADER_H * 0.5;
         let logo_cx = PAD_X + 9.0;
-        let mut peak_used: Option<f64> = None;
-        let mut connected = 0usize;
-        for p in &state.report.providers {
-            if state.config.is_snapshot_hidden(p) {
-                continue;
-            }
-            if matches!(
-                p.status,
-                ProviderStatus::Connected | ProviderStatus::RateLimited
-            ) {
-                connected += 1;
-            }
-            if matches!(
-                p.status,
-                ProviderStatus::Connected
-                    | ProviderStatus::RateLimited
-                    | ProviderStatus::Stale
-            ) {
-                for bar in &p.bars {
-                    if bar.used_percent.is_finite() {
-                        peak_used = Some(
-                            peak_used.map_or(bar.used_percent, |c| c.max(bar.used_percent)),
-                        );
+        let (peak_used, connected) = if let Some(cached) = self.dashboard_header_stats {
+            cached
+        } else {
+            let mut peak_used: Option<f64> = None;
+            let mut connected = 0usize;
+            for p in &state.report.providers {
+                if state.config.is_snapshot_hidden(p) {
+                    continue;
+                }
+                if matches!(
+                    p.status,
+                    ProviderStatus::Connected | ProviderStatus::RateLimited
+                ) {
+                    connected += 1;
+                }
+                if matches!(
+                    p.status,
+                    ProviderStatus::Connected
+                        | ProviderStatus::RateLimited
+                        | ProviderStatus::Stale
+                ) {
+                    for bar in &p.bars {
+                        if bar.used_percent.is_finite() {
+                            peak_used = Some(
+                                peak_used.map_or(bar.used_percent, |c| c.max(bar.used_percent)),
+                            );
+                        }
                     }
                 }
             }
-        }
+            (peak_used, connected)
+        };
         let gauge_target = peak_used
             .map(|p| (p / 100.0).clamp(0.16, 1.0) as f32)
             .unwrap_or(0.72);
@@ -3615,10 +3811,10 @@ impl D2dRenderer {
                                     0.28,
                                 )
                             } else if state.config.ambient_motion && !state.reduced_motion {
-                                let cycle = 5.4;
-                                let phase = ((state.time + idx as f32 * 0.45 + bar_idx as f32 * 0.22)
+                                let cycle = 8.5;
+                                let phase = ((state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
                                     .rem_euclid(cycle))
-                                    / 0.95;
+                                    / 0.90;
                                 (
                                     (0.0..=1.0)
                                         .contains(&phase)
@@ -3629,27 +3825,31 @@ impl D2dRenderer {
                                 (None, 0.0)
                             };
                             if let Some(sweep) = sweep_pos {
-                                let shine = b.set_scratch(D2D1_COLOR_F {
-                                    r: 1.0,
-                                    g: 1.0,
-                                    b: 1.0,
-                                    a: sweep_alpha,
-                                });
-                                rt.PushAxisAlignedClip(&fill_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: inner_l + sweep,
-                                            top: bar_top,
-                                            right: inner_l + sweep + 36.0,
-                                            bottom: bar_bot,
+                                // Horizontally clamp to `fill_rect` directly instead of PushAxisAlignedClip
+                                // to avoid splitting Direct2D GPU draw batches per animated bar.
+                                let shine_l = (inner_l + sweep).max(fill_rect.left);
+                                let shine_r = (inner_l + sweep + 36.0).min(fill_rect.right);
+                                if shine_r > shine_l + 0.5 {
+                                    let shine = b.set_scratch(D2D1_COLOR_F {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: sweep_alpha,
+                                    });
+                                    rt.FillRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT {
+                                            rect: D2D_RECT_F {
+                                                left: shine_l,
+                                                top: bar_top,
+                                                right: shine_r,
+                                                bottom: bar_bot,
+                                            },
+                                            radiusX: rad,
+                                            radiusY: rad,
                                         },
-                                        radiusX: rad,
-                                        radiusY: rad,
-                                    },
-                                    shine,
-                                );
-                                rt.PopAxisAlignedClip();
+                                        shine,
+                                    );
+                                }
                             }
                         }
                         if let Some(pace) = bar.pace_position(provider.id, now, state.config.percent_display) {
@@ -4140,17 +4340,30 @@ impl D2dRenderer {
         rect: D2D_RECT_F,
         brush: &ID2D1SolidColorBrush,
     ) {
-        let mut wide = self.utf16_buf.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        rt.DrawText(
-            &wide,
-            fmt,
-            &rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+        if text.is_empty() {
+            return;
+        }
+        let max_w = (rect.right - rect.left).max(0.0);
+        let max_h = (rect.bottom - rect.top).max(0.0);
+        if max_w <= 0.0 || max_h <= 0.0 {
+            return;
+        }
+        let layout = {
+            let mut cache = self.layout_cache.borrow_mut();
+            let mut wide = self.utf16_buf.borrow_mut();
+            cache.get_or_create(&self.dwrite_factory, &mut wide, fmt, text, max_w, max_h)
+        };
+        if let Some(layout) = layout {
+            rt.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
     }
 
     unsafe fn measure_text_width_uncached(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
@@ -4230,11 +4443,28 @@ impl D2dRenderer {
         {
             return hit;
         }
+        if let Some(hit) = self
+            .width_cache_prev
+            .borrow_mut()
+            .get_mut(&fmt_key)
+            .and_then(|m| m.remove(text))
+        {
+            let mut cache = self.width_cache.borrow_mut();
+            let total: usize = cache.values().map(HashMap::len).sum();
+            if total >= 512 {
+                *self.width_cache_prev.borrow_mut() = std::mem::take(&mut *cache);
+            }
+            cache
+                .entry(fmt_key)
+                .or_insert_with(|| HashMap::with_capacity(64))
+                .insert(text.to_owned(), hit);
+            return hit;
+        }
         let width = self.measure_text_width_uncached(text, fmt);
         let mut cache = self.width_cache.borrow_mut();
         let total: usize = cache.values().map(HashMap::len).sum();
         if total >= 512 {
-            cache.clear();
+            *self.width_cache_prev.borrow_mut() = std::mem::take(&mut *cache);
         }
         cache
             .entry(fmt_key)
@@ -4497,12 +4727,12 @@ fn inline_trend_rects(row: D2D_RECT_F, text_width: f32, bars: [f32; 7]) -> Optio
     }))
 }
 
-fn week(days: &[(String, u64)]) -> &[(String, u64)] {
+fn week(days: &[(chrono::NaiveDate, u64)]) -> &[(chrono::NaiveDate, u64)] {
     &days[days.len().saturating_sub(7)..]
 }
 
-fn sparkline(days: &[(String, u64)]) -> Option<[f32; 7]> {
-    let week: &[(String, u64); 7] = week(days).try_into().ok()?;
+fn sparkline(days: &[(chrono::NaiveDate, u64)]) -> Option<[f32; 7]> {
+    let week: &[(chrono::NaiveDate, u64); 7] = week(days).try_into().ok()?;
     let peak = week.iter().map(|(_, v)| *v).max()?;
     (peak > 0).then(|| {
         std::array::from_fn(|i| {
@@ -4560,7 +4790,7 @@ fn total_tokens_breakdown(
             let tok = p.local_tokens.as_ref()?;
             let amount = tokens_for_period(tok, period);
             (amount > 0).then(|| TokenShareSegment {
-                label: p.tooltip_label(),
+                label: p.tooltip_label().into_owned(),
                 tokens: amount,
             })
         })
@@ -4680,7 +4910,7 @@ fn format_share_legend(breakdown: &TotalTokensBreakdown, fits: impl Fn(&str) -> 
                 out.push_str(&seg.label);
             }
             out.push(' ');
-            out.push_str(&format_percent(pct));
+            out.push_str(format_percent(pct));
             out.push('%');
         }
         out
@@ -4882,6 +5112,82 @@ fn is_hovered(pt: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn bench_render_dc(
+    renderer: &mut D2dRenderer,
+    phys_w: u32,
+    phys_h: u32,
+    dpi: f32,
+    iters: usize,
+    mut make_state: impl FnMut(usize) -> UiState<'static>,
+) -> Vec<u128> {
+    let surface = unsafe { OffscreenSurface::new(HDC::default(), phys_w, phys_h) }.unwrap();
+    // Warmup 5 frames
+    for i in 0..5 {
+        let st = make_state(i);
+        let _ = renderer.render(surface.mem_dc, phys_w, phys_h, dpi, &st).unwrap();
+    }
+    let mut times = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let st = make_state(i + 5);
+        let t0 = Instant::now();
+        let out = renderer.render(surface.mem_dc, phys_w, phys_h, dpi, &st).unwrap();
+        let dt = t0.elapsed().as_micros();
+        std::hint::black_box(out.hit_zones.len());
+        times.push(dt);
+    }
+    times
+}
+
+#[cfg(test)]
+pub(crate) fn bench_render_hwnd(
+    renderer: &mut D2dRenderer,
+    phys_w: u32,
+    phys_h: u32,
+    dpi: f32,
+    iters: usize,
+    mut make_state: impl FnMut(usize) -> UiState<'static>,
+) -> Vec<u128> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("HoversageBench"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            phys_w as i32,
+            phys_h as i32,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    for i in 0..5 {
+        let st = make_state(i);
+        let _ = renderer.render_hwnd(hwnd, phys_w, phys_h, dpi, &st).unwrap();
+    }
+    let mut times = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let st = make_state(i + 5);
+        let t0 = Instant::now();
+        let out = renderer.render_hwnd(hwnd, phys_w, phys_h, dpi, &st).unwrap();
+        let dt = t0.elapsed().as_micros();
+        std::hint::black_box(out.hit_zones.len());
+        times.push(dt);
+    }
+    renderer.discard_target();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    times
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5070,7 +5376,7 @@ mod tests {
                 resets_at: None,
                 detail: None,
             }],
-            daily_tokens: vec![("2026-12-21".into(), 123)],
+            daily_tokens: vec![(chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 123)],
             local_tokens: Some(TokenSummary {
                 today_tokens: 123,
                 ..Default::default()
@@ -5925,14 +6231,10 @@ mod tests {
 
     #[test]
     fn trend_readout_matches_bar_and_excludes_gaps() {
-        assert_eq!(
-            trend_label(&("2026-12-17".into(), 142_300_000), false),
-            "Dec 17 · 142.3M"
-        );
-        assert_eq!(
-            trend_label(&("2026-12-19".into(), 68_900_000), true),
-            "Today · 68.9M"
-        );
+        let d17 = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let d19 = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        assert_eq!(trend_label(&(d17, 142_300_000), false), "Dec 17 · 142.3M");
+        assert_eq!(trend_label(&(d19, 68_900_000), true), "Today · 68.9M");
         let bars = trend_rects(20., 80., [2., 4., 8., 4., 16., 2., 12.]);
         let hit = |x, y| bars.iter().position(|&r| is_hovered(Some((x, y)), r));
         for i in 0..7 {
@@ -5945,12 +6247,13 @@ mod tests {
 
     #[test]
     fn trend_bars_have_a_baseline_floor_and_scaled_peak() {
-        let days = [0, 1, 50, 25, 100, 0, 75].map(|v| (String::new(), v));
+        let d0 = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let days = [0, 1, 50, 25, 100, 0, 75].map(|v| (d0, v));
         assert_eq!(
             sparkline(&days),
             Some([2.0, 4.0, 8.0, 4.0, 16.0, 2.0, 12.0])
         );
-        assert_eq!(sparkline(&[0; 7].map(|v| (String::new(), v))), None);
+        assert_eq!(sparkline(&[0; 7].map(|v| (d0, v))), None);
     }
 
     #[test]
@@ -6032,7 +6335,12 @@ mod tests {
         let mut renderer = D2dRenderer::new().unwrap();
         let mut report = UsageReport::empty();
         report.daily_tokens = (1..=30)
-            .map(|d| (format!("2026-12-{d:02}"), (d * 13 % 31) * 12_345_678))
+            .map(|d| {
+                (
+                    chrono::NaiveDate::from_ymd_opt(2026, 12, d as u32).unwrap(),
+                    (d * 13 % 31) * 12_345_678,
+                )
+            })
             .collect();
         let entries = [
             (ProviderId::GeminiCli, "Gemini CLI"),
@@ -6059,7 +6367,7 @@ mod tests {
                 daily_tokens: report
                     .daily_tokens
                     .iter()
-                    .map(|(d, n)| (d.clone(), n * (i as u64 + 1) / 28))
+                    .map(|&(d, n)| (d, n * (i as u64 + 1) / 28))
                     .collect(),
                 local_tokens: None,
                 fetched_at: report.updated_at,
@@ -6211,7 +6519,12 @@ mod tests {
             daily_tokens: [1, 2, 0, 0, 0, 5, 10]
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| (format!("2026-12-{}", 13 + i), v * 10_000_000))
+                .map(|(i, v)| {
+                    (
+                        chrono::NaiveDate::from_ymd_opt(2026, 12, 13 + i as u32).unwrap(),
+                        v * 10_000_000,
+                    )
+                })
                 .collect(),
             updated_at: now,
         };

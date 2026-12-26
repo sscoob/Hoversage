@@ -1,5 +1,4 @@
 use super::*;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
 // Cursor's dashboard session cookie combines the user's ID and the local app JWT.
 fn user_id(token: &str) -> Option<String> {
@@ -18,7 +17,7 @@ fn user_id(token: &str) -> Option<String> {
     if hdr.is_empty() || mid.is_empty() || sig.is_empty() {
         return None;
     }
-    let payload = URL_SAFE_NO_PAD.decode(mid).ok()?;
+    let payload = decode_base64url(mid)?;
     let claims: Value = serde_json::from_slice(&payload).ok()?;
     let id = claims["sub"].as_str()?.rsplit('|').next()?;
     (!id.is_empty()
@@ -28,26 +27,90 @@ fn user_id(token: &str) -> Option<String> {
     .then(|| id.to_owned())
 }
 
+struct CachedCursorAuth {
+    token: String,
+    user_id: String,
+    fetched: Instant,
+}
+
+static CURSOR_AUTH_CACHE: OnceLock<Mutex<Option<CachedCursorAuth>>> = OnceLock::new();
+
+fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, String)>> {
+    let lock = CURSOR_AUTH_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_reload {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            if hit.fetched.elapsed() < Duration::from_secs(15 * 60) {
+                return Ok(Some((hit.token.clone(), hit.user_id.clone())));
+            }
+        }
+    }
+    let raw_token = sqlite::query_one(
+        db,
+        "SELECT coalesce((SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'), '')",
+    )
+    .ok_or("Cursor usage database unavailable")?;
+    if raw_token.trim().is_empty() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Ok(None);
+    }
+    let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
+    let id = user_id(token).ok_or("Invalid Cursor session")?;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCursorAuth {
+        token: token.to_owned(),
+        user_id: id.clone(),
+        fetched: Instant::now(),
+    });
+    Ok(Some((token.to_owned(), id)))
+}
+
 pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
-    let Some(root) = dirs::config_dir() else {
+    let Some(root) = crate::win_util::config_dir() else {
         return Ok(());
     };
     let db = root.join("Cursor/User/globalStorage/state.vscdb");
     if !db.is_file() {
         return Ok(());
     }
-    let raw_token = sqlite::query_one(
-        &db,
-        "SELECT coalesce((SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'), '')",
-    )
-    .ok_or("Cursor usage database unavailable")?;
-    if raw_token.trim().is_empty() {
+    let Some((mut token, mut id)) = load_cursor_auth(&db, false)? else {
         return Ok(());
+    };
+    let call_summary = |token: &str, id: &str| {
+        let cookie = format!("WorkosCursorSessionToken={id}%3A%3A{token}");
+        balance::bounded_response(
+            a.get("https://cursor.com/api/usage-summary")
+                .set("Cookie", &cookie)
+                .set(
+                    "User-Agent",
+                    concat!("Hoversage/", env!("CARGO_PKG_VERSION")),
+                )
+                .set("Accept", "application/json")
+                .call(),
+        )
+    };
+    let mut summary_res = call_summary(&token, &id);
+    if matches!(summary_res, Err("Account access denied")) {
+        // Retry once with a freshly loaded token from state.vscdb in case Cursor rotated it.
+        if let Ok(Some((fresh_tok, fresh_id))) = load_cursor_auth(&db, true) {
+            if fresh_tok != token {
+                token = fresh_tok;
+                id = fresh_id;
+                summary_res = call_summary(&token, &id);
+            }
+        }
     }
-    let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
-    let id = user_id(token).ok_or("Invalid Cursor session")?;
+    let summary = summary_res.map_err(|e| {
+        if e == "Account access denied" {
+            if let Some(lock) = CURSOR_AUTH_CACHE.get() {
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            EXPIRED
+        } else {
+            e
+        }
+    })?;
     let cookie = format!("WorkosCursorSessionToken={id}%3A%3A{token}");
-    let get = |req: ureq::Request| {
+    let get = |req: http::Request| {
         balance::bounded_response(
             req.set("Cookie", &cookie)
                 .set(
@@ -58,13 +121,6 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
                 .call(),
         )
     };
-    let summary = get(a.get("https://cursor.com/api/usage-summary")).map_err(|e| {
-        if e == "Account access denied" {
-            EXPIRED
-        } else {
-            e
-        }
-    })?;
     parse_summary(s, &summary);
     if !s.bars.iter().any(|b| b.label != "On-demand") && summary["isUnlimited"] != true {
         let legacy = get(a.get("https://cursor.com/api/usage").query("user", &id));
@@ -212,16 +268,11 @@ mod tests {
 
     #[test]
     fn accepts_only_cookie_safe_subjects_and_tokens() {
-        let jwt = |id| {
-            format!(
-                "h.{}.s",
-                URL_SAFE_NO_PAD.encode(json!({"sub":id}).to_string())
-            )
-        };
+        let jwt = |id| format!("h.{}.s", encode_base64url(json!({"sub":id}).to_string()));
         assert_eq!(user_id(&jwt("auth0|user_123")).as_deref(), Some("user_123"));
         assert!(user_id(&jwt("a;b")).is_none());
         assert!(user_id(&(jwt("abc") + ";")).is_none());
-        assert!(user_id(&format!("h.{}", URL_SAFE_NO_PAD.encode(json!({"sub":"u"}).to_string()))).is_none());
+        assert!(user_id(&format!("h.{}", encode_base64url(json!({"sub":"u"}).to_string()))).is_none());
         assert!(user_id(&format!("{}.x", jwt("u"))).is_none());
     }
 

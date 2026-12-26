@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 pub fn shortcut_path() -> Option<PathBuf> {
     Some(
-        dirs::config_dir()?
+        crate::win_util::config_dir()?
             .join("Microsoft")
             .join("Windows")
             .join("Start Menu")
@@ -99,19 +99,19 @@ pub fn is_cargo_target_exe(exe: &Path) -> bool {
 }
 
 /// If a Start Menu shortcut already exists and points at an older location, keep it following
-/// the running exe (unless running from a cargo build directory).
-pub fn sync_if_installed() {
+/// the running exe (unless running from a cargo build directory). Returns whether installed.
+pub fn sync_if_installed() -> bool {
     let Some(lnk) = shortcut_path() else {
-        return;
+        return false;
     };
     if !lnk.is_file() {
-        return;
+        return false;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return true;
     };
     if is_cargo_target_exe(&exe) {
-        return;
+        return true;
     }
     let stale = match read_target(&lnk) {
         Some(target) => !target
@@ -122,6 +122,7 @@ pub fn sync_if_installed() {
     if stale {
         let _ = create_for_exe(&exe);
     }
+    true
 }
 
 #[cfg(test)]

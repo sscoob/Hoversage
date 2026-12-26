@@ -1,5 +1,7 @@
 use super::*;
-use chrono::{Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -9,30 +11,241 @@ const MAX_HTTP_BODY: u64 = 2 * 1024 * 1024;
 type BackoffMap = HashMap<String, (Option<Instant>, u32)>;
 static BACKOFF: OnceLock<Mutex<BackoffMap>> = OnceLock::new();
 
-#[derive(Default, Clone)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct CodexWindow {
+    used_percent: f64,
+    window_seconds: Option<u64>,
+    resets_at_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct CodexRateLimits {
+    primary: Option<CodexWindow>,
+    secondary: Option<CodexWindow>,
+}
+
+impl CodexRateLimits {
+    fn to_value(self) -> Value {
+        let mk = |w: Option<CodexWindow>| -> Value {
+            let Some(w) = w else {
+                return Value::Null;
+            };
+            let mut m = serde_json::Map::new();
+            m.insert("used_percent".into(), serde_json::json!(w.used_percent));
+            if let Some(s) = w.window_seconds {
+                m.insert("limit_window_seconds".into(), serde_json::json!(s));
+            }
+            if let Some(r) = w.resets_at_secs {
+                m.insert("resets_at".into(), serde_json::json!(r));
+            }
+            Value::Object(m)
+        };
+        serde_json::json!({
+            "primary": mk(self.primary),
+            "secondary": mk(self.secondary),
+        })
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct FileSession {
     daily_tokens: HashMap<NaiveDate, u64>,
     active_days: HashSet<NaiveDate>,
-    latest: Option<(DateTime<Utc>, Value)>,
+    latest: Option<(i64, CodexRateLimits)>,
+    #[serde(default)]
+    max_total: u64,
 }
 
 static SESSION_CACHE: logs::LogCache<FileSession> = logs::LogCache::new();
 
-fn parse_codex_log(path: &Path) -> Option<FileSession> {
-    let mut session = Session::default();
-    let ok = logs::scan(path, "\"token_count\"", |v| session.record(&v));
-    ok.then_some(session.data)
+pub(super) fn persist_scan_cache() {
+    SESSION_CACHE.persist_disk_if_dirty("codex_v1");
 }
 
-fn scan_codex_logs(
+#[derive(Deserialize)]
+struct CodexRow<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    payload: Option<CodexPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    rate_limits: Option<RawCodexLimits>,
+    info: Option<RawCodexInfo>,
+}
+
+#[derive(Deserialize)]
+struct RawCodexLimits {
+    primary: Option<RawCodexWindow>,
+    secondary: Option<RawCodexWindow>,
+}
+
+#[derive(Deserialize)]
+struct RawCodexWindow {
+    used_percent: Option<f64>,
+    limit_window_seconds: Option<u64>,
+    window_minutes: Option<u64>,
+    resets_at: Option<serde_json::Value>,
+    reset_at: Option<serde_json::Value>,
+}
+
+impl RawCodexWindow {
+    fn into_window(self) -> Option<CodexWindow> {
+        let pct = self.used_percent.filter(|n| n.is_finite())?;
+        let secs = self
+            .limit_window_seconds
+            .or_else(|| self.window_minutes?.checked_mul(60))
+            .filter(|&n| n > 0);
+        let reset = self
+            .resets_at
+            .as_ref()
+            .and_then(|v| epoch(v).or_else(|| date(v)))
+            .or_else(|| self.reset_at.as_ref().and_then(|v| epoch(v).or_else(|| date(v))))
+            .map(|dt| dt.timestamp());
+        Some(CodexWindow {
+            used_percent: pct,
+            window_seconds: secs,
+            resets_at_secs: reset,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawCodexInfo {
+    total_token_usage: Option<RawCodexUsage>,
+}
+
+#[derive(Deserialize)]
+struct RawCodexUsage {
+    total_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+fn record_codex_row(data: &mut FileSession, row: CodexRow<'_>, days: &logs::LocalDayTable) {
+    if row.kind.as_deref() != Some("event_msg") {
+        return;
+    }
+    let Some(p) = row.payload else {
+        return;
+    };
+    if p.kind.as_deref() != Some("token_count") {
+        return;
+    }
+    let Some(ts_str) = row.timestamp.as_deref() else {
+        return;
+    };
+    let Some(ts_secs) = logs::parse_rfc3339_utc_secs(ts_str) else {
+        return;
+    };
+    if let Some(rl) = p.rate_limits {
+        let primary = rl.primary.and_then(RawCodexWindow::into_window);
+        let secondary = rl.secondary.and_then(RawCodexWindow::into_window);
+        if (primary.is_some() || secondary.is_some())
+            && data.latest.is_none_or(|(prev, _)| ts_secs >= prev)
+        {
+            data.latest = Some((ts_secs, CodexRateLimits { primary, secondary }));
+        }
+    }
+    if let Some(usage) = p.info.and_then(|i| i.total_token_usage) {
+        let total = usage.total_tokens.or_else(|| {
+            let sum = usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.output_tokens.unwrap_or(0));
+            (sum > 0).then_some(sum)
+        });
+        if let Some(total) = total {
+            let delta = total.saturating_sub(data.max_total);
+            data.max_total = data.max_total.max(total);
+            if delta > 0 {
+                let day = days.date_for_utc_secs(ts_secs);
+                let entry = data.daily_tokens.entry(day).or_default();
+                *entry = entry.saturating_add(delta);
+                data.active_days.insert(day);
+            }
+        }
+    }
+}
+
+fn update_codex_log(
+    path: &Path,
+    start_offset: u64,
+    data: &mut FileSession,
+    days: &logs::LocalDayTable,
+) -> Option<u64> {
+    logs::scan_lines_from(path, start_offset, "\"token_count\"", |slice| {
+        if let Ok(row) = serde_json::from_slice::<CodexRow<'_>>(slice) {
+            record_codex_row(data, row, days);
+        }
+    })
+}
+
+/// Prune `sessions/YYYY/MM/DD` directories older than 31 days by folder name before descending.
+fn prune_old_date_dir(path: &Path, cutoff: NaiveDate) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(year) = name.parse::<i32>() {
+            return year < cutoff.year();
+        }
+    } else if name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit()) {
+        let Ok(val) = name.parse::<u32>() else {
+            return false;
+        };
+        let Some(parent_name) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        else {
+            return false;
+        };
+        // YYYY/MM
+        if parent_name.len() == 4 && parent_name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(year) = parent_name.parse::<i32>() {
+                return (year, val) < (cutoff.year(), cutoff.month());
+            }
+        }
+        // YYYY/MM/DD
+        if parent_name.len() == 2 && parent_name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(gp) = path
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                if let (Ok(y), Ok(m)) = (gp.parse::<i32>(), parent_name.parse::<u32>()) {
+                    if let Some(d) = NaiveDate::from_ymd_opt(y, m, val) {
+                        return d < cutoff;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn scan_codex_logs(
     root: &Path,
     today: NaiveDate,
 ) -> (TokenSummary, Option<(DateTime<Utc>, Value)>) {
-    // Codex stores sessions under YYYY/MM/DD/*.jsonl; cap traversal depth to avoid runaway walks.
-    let all_sessions = SESSION_CACHE.collect(&[root.to_path_buf()], 6, |_| true, parse_codex_log);
+    let cutoff = today - chrono::Duration::days(31);
+    let days = logs::LocalDayTable::for_today(today);
+    // Codex stores sessions under YYYY/MM/DD/*.jsonl; prune old date folders & cap depth.
+    let all_sessions = SESSION_CACHE.collect_incremental(
+        Some("codex_v1"),
+        &[root.to_path_buf()],
+        6,
+        |dir, _| prune_old_date_dir(dir, cutoff),
+        |_| true,
+        |path, offset, state| update_codex_log(path, offset, state, &days),
+    );
 
     let mut summary = TokenSummary::default();
-    let mut fallback: Option<(DateTime<Utc>, Value)> = None;
+    let mut fallback: Option<(i64, CodexRateLimits)> = None;
     for data in &all_sessions {
         for (&day, &tokens) in &data.daily_tokens {
             logs::add_date(&mut summary, today, day, tokens);
@@ -42,13 +255,80 @@ fn scan_codex_logs(
         }
         if let Some(latest) = data
             .latest
-            .as_ref()
-            .filter(|(ts, _)| fallback.as_ref().is_none_or(|(last, _)| ts > last))
+            .filter(|&(ts, _)| fallback.is_none_or(|(last, _)| ts > last))
         {
-            fallback = Some(latest.clone());
+            fallback = Some(latest);
         }
     }
-    (summary, fallback)
+    let fallback_val = fallback.and_then(|(ts, limits)| {
+        DateTime::from_timestamp(ts, 0).map(|dt| (dt, limits.to_value()))
+    });
+    (summary, fallback_val)
+}
+
+pub(super) fn fetch_local_tokens_only(
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Vec<(ProviderSnapshot, bool)> {
+    let (profiles, primary_name) =
+        t3::discover_profiles_with_primary(home, &["codex"], &["codex"], "codex");
+    let mut targets = t3::account_targets(
+        ProviderId::Codex,
+        home.join(".codex"),
+        profiles.into_iter(),
+        skip_accounts,
+        aliases,
+        codex_auth_dir,
+        |dir| {
+            let data = t3::read_stable_json(&dir.join("auth.json"))?;
+            string(data.pointer("/tokens/access_token")?).map(str::to_owned)
+        },
+    );
+    if targets.len() > 1 {
+        if let Some((default, _)) = targets.first_mut() {
+            if default.account_id.is_none() && default.account_label.is_none() {
+                if let Some(label) = primary_name {
+                    default.name = label.clone();
+                    default.account_label = Some(label);
+                }
+            }
+        }
+    }
+    let today = Local::now().date_naive();
+    if targets.len() <= 1 {
+        return targets
+            .into_iter()
+            .map(|(mut row, path)| {
+                if let Some(dir) = path {
+                    let (tok, _) = scan_codex_logs(&dir.join("sessions"), today);
+                    if tok.has_any() {
+                        row.local_tokens = Some(tok);
+                        row.status = ProviderStatus::Connected;
+                    }
+                }
+                (row, false)
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(mut row, path)| {
+                scope.spawn(move || {
+                    if let Some(dir) = path {
+                        let (tok, _) = scan_codex_logs(&dir.join("sessions"), today);
+                        if tok.has_any() {
+                            row.local_tokens = Some(tok);
+                            row.status = ProviderStatus::Connected;
+                        }
+                    }
+                    (row, false)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 fn codex_auth_dir(profile_dir: &Path) -> Option<PathBuf> {
@@ -105,13 +385,12 @@ fn parse_retry_after_at(raw: &str, now: DateTime<Utc>) -> Option<u64> {
 }
 
 fn codex_response(
-    r: std::result::Result<ureq::Response, ureq::Error>,
+    r: std::result::Result<http::Response, http::Error>,
     now: DateTime<Utc>,
 ) -> std::result::Result<Value, (&'static str, Option<u64>)> {
-    use std::io::Read;
     let r = r.map_err(|err| match err {
-        ureq::Error::Status(401 | 403, _) => ("Account access denied", None),
-        ureq::Error::Status(429, resp) => (
+        http::Error::Status(401 | 403, _) => ("Account access denied", None),
+        http::Error::Status(429, resp) => (
             "Too many requests",
             resp.header("retry-after")
                 .and_then(|v| parse_retry_after_at(v, now)),
@@ -121,23 +400,16 @@ fn codex_response(
     if !(200..300).contains(&r.status()) {
         return Err(("Usage service unavailable", None));
     }
-    let mut body = Vec::new();
-    r.into_reader()
-        .take(MAX_HTTP_BODY + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| (INVALID, None))?;
+    let body = r.body();
     if body.len() as u64 > MAX_HTTP_BODY {
         return Err((INVALID, None));
     }
-    serde_json::from_slice(&body).map_err(|_| (INVALID, None))
+    serde_json::from_slice(body).map_err(|_| (INVALID, None))
 }
 
 fn jwt_account_id(jwt: &str) -> Option<String> {
-    use base64::Engine;
     let payload = jwt.split('.').nth(1)?.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
+    let bytes = decode_base64url(payload)?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
     string(&claims["https://api.openai.com/auth"]["chatgpt_account_id"]).map(str::to_owned)
 }
@@ -189,8 +461,7 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
     let mut token = initial_token.to_owned();
     let mut account = resolve_account_id(&creds);
     let today = Local::now().date_naive();
-    let (summary, fallback) = scan_codex_logs(&codex_dir.join("sessions"), today);
-    s.local_tokens = Some(summary);
+    let sessions_dir = codex_dir.join("sessions");
 
     let key = s.key();
     let backoff_lock = BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
@@ -202,21 +473,34 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
             .is_some_and(|until| Instant::now() < until)
     };
 
+    let (summary, fallback, raw_resp) = if rate_limited {
+        let (summary, fallback) = scan_codex_logs(&sessions_dir, today);
+        (summary, fallback, Err(("Too many requests", None)))
+    } else {
+        // Overlap local JSONL log scan with the HTTPS usage request.
+        std::thread::scope(|scope| {
+            let log_handle = scope.spawn(|| scan_codex_logs(&sessions_dir, today));
+            let now = Utc::now();
+            let mut resp = call_wham_usage(a, &token, account.as_deref(), now);
+            if matches!(resp, Err(("Account access denied", _))) {
+                if let Some((fresh_tok, fresh_acct)) = refreshed_codex_creds(&auth_path, &token) {
+                    token = fresh_tok;
+                    account = fresh_acct;
+                    resp = call_wham_usage(a, &token, account.as_deref(), Utc::now());
+                }
+            }
+            let (summary, fallback) = log_handle.join().unwrap_or_default();
+            (summary, fallback, resp)
+        })
+    };
+    s.local_tokens = Some(summary);
+
     let api_result = if rate_limited {
         Err("Too many requests")
     } else {
-        let now = Utc::now();
-        let mut resp = call_wham_usage(a, &token, account.as_deref(), now);
-        if matches!(resp, Err(("Account access denied", _))) {
-            if let Some((fresh_tok, fresh_acct)) = refreshed_codex_creds(&auth_path, &token) {
-                token = fresh_tok;
-                account = fresh_acct;
-                resp = call_wham_usage(a, &token, account.as_deref(), Utc::now());
-            }
-        }
         {
             let mut backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match &resp {
+            match &raw_resp {
                 Err(("Too many requests", retry_after)) => {
                     let strikes = backoff.get(&key).map_or(0, |(_, n)| *n);
                     let exp_secs = (300u64 << strikes.min(3)).min(1800);
@@ -234,10 +518,25 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
                 }
             }
         }
-        resp.map_err(|(e, _)| e).and_then(|v| {
-            let monthly = account
-                .as_deref()
-                .and_then(|acc| fetch_monthly(a, &token, acc));
+        raw_resp.map_err(|(e, _)| e).and_then(|v| {
+            // Personal plans (Free/Plus/Pro/Go) do not have enterprise monthly credit pools;
+            // skip the redundant sequential HTTPS RTT to chatgpt.com.
+            let is_personal = string(&v["plan_type"]).is_some_and(|p| {
+                let p = p.trim();
+                p.eq_ignore_ascii_case("free")
+                    || p.eq_ignore_ascii_case("plus")
+                    || p.eq_ignore_ascii_case("pro")
+                    || p.eq_ignore_ascii_case("pro_lite")
+                    || p.eq_ignore_ascii_case("prolite")
+                    || p.eq_ignore_ascii_case("go")
+            });
+            let monthly = if is_personal {
+                None
+            } else {
+                account
+                    .as_deref()
+                    .and_then(|acc| fetch_monthly(a, &token, acc))
+            };
             parse(&v, false, monthly, s)
         })
     };
@@ -302,51 +601,18 @@ fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()
         }
     }
 }
+#[cfg(test)]
 #[derive(Default)]
 struct Session {
-    max: u64,
     data: FileSession,
 }
+#[cfg(test)]
 impl Session {
     fn record(&mut self, v: &Value) {
-        let p = &v["payload"];
-        if v["type"] != "event_msg" || p["type"] != "token_count" {
-            return;
-        }
-        let Some(ts) = date(&v["timestamp"]) else {
-            return;
-        };
-        if ["primary", "secondary"]
-            .iter()
-            .any(|k| number(&p["rate_limits"][k]["used_percent"]).is_some())
-            && self
-                .data
-                .latest
-                .as_ref()
-                .is_none_or(|(previous, _)| ts >= *previous)
-        {
-            self.data.latest = Some((ts, p["rate_limits"].clone()));
-        }
-        let total_usage = &p["info"]["total_token_usage"];
-        let total = total_usage["total_tokens"].as_u64().or_else(|| {
-            total_usage
-                .as_object()
-                .map(|_| {
-                    total_usage["input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .saturating_add(total_usage["output_tokens"].as_u64().unwrap_or(0))
-                })
-                .filter(|&sum| sum > 0)
-        });
-        if let Some(total) = total {
-            let delta = total.saturating_sub(self.max);
-            self.max = self.max.max(total);
-            if delta > 0 {
-                let day = logs::local_date(ts);
-                let entry = self.data.daily_tokens.entry(day).or_default();
-                *entry = entry.saturating_add(delta);
-                self.data.active_days.insert(day);
+        if let Ok(bytes) = serde_json::to_vec(v) {
+            if let Ok(parsed) = serde_json::from_slice::<CodexRow<'_>>(&bytes) {
+                let days = logs::LocalDayTable::new(Local::now().date_naive());
+                record_codex_row(&mut self.data, parsed, &days);
             }
         }
     }
@@ -502,9 +768,9 @@ mod tests {
             (15, 25, true)
         );
         let mut s = snapshot(ProviderId::Codex);
-        let (recorded_at, limits) = session.data.latest.unwrap();
-        assert_eq!(recorded_at, now);
-        parse(&limits, true, None, &mut s).unwrap();
+        let (recorded_secs, limits) = session.data.latest.unwrap();
+        assert_eq!(recorded_secs, now.timestamp());
+        parse(&limits.to_value(), true, None, &mut s).unwrap();
         assert_eq!(s.status, ProviderStatus::Stale);
         assert_eq!(s.bars[0].label, "1h Window");
         assert_eq!(s.bars[0].window_seconds, Some(3600));
@@ -513,8 +779,7 @@ mod tests {
 
     #[test]
     fn jwt_account_id_and_reset_time_fallbacks() {
-        use base64::Engine;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        let payload = encode_base64url(
             r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-from-jwt"}}"#,
         );
         let jwt = format!("hdr.{payload}.sig");
@@ -565,7 +830,7 @@ mod tests {
 
         assert!(fetch_monthly(agent(), "tok", "").is_none());
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
-        let huge = ureq::Response::new(200, "OK", &big).unwrap();
+        let huge = http::Response::new(200, "OK", &big).unwrap();
         assert_eq!(codex_response(Ok(huge), now), Err((INVALID, None)));
     }
 

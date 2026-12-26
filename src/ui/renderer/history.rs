@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn token_sum(days: &[(String, u64)]) -> u64 {
+pub(super) fn token_sum(days: &[(chrono::NaiveDate, u64)]) -> u64 {
     days.iter()
         .fold(0u64, |total, day| total.saturating_add(day.1))
 }
@@ -40,19 +40,24 @@ pub(super) fn grouped_count(n: u64) -> String {
     text
 }
 
-pub(super) fn day_label(date: &str) -> String {
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .map(|d| d.format("%b %-d").to_string())
-        .unwrap_or_else(|_| date.to_owned())
+pub(super) fn day_label(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS
+        .get(date.month0() as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!("{mon} {}", date.day())
 }
 
-pub(super) fn trend_label((date, count): &(String, u64), today: bool) -> String {
-    let day = if today {
-        "Today".to_owned()
+pub(super) fn trend_label(&(date, count): &(chrono::NaiveDate, u64), today: bool) -> String {
+    if today {
+        format!("Today · {}", format_tokens_clean(count))
     } else {
-        day_label(date)
-    };
-    format!("{day} · {}", format_tokens_clean(*count))
+        format!("{} · {}", day_label(date), format_tokens_clean(count))
+    }
 }
 
 impl D2dRenderer {
@@ -332,7 +337,7 @@ impl D2dRenderer {
                 );
             }
         }
-        if let Some((oldest, _)) = days.first() {
+        if let Some(&(oldest, _)) = days.first() {
             self.draw_text(
                 rt,
                 &day_label(oldest),
@@ -343,7 +348,7 @@ impl D2dRenderer {
         }
         // Crisp midpoint date ticks so the 30-day timeline reads effortlessly in both Dark & Light
         for idx in [9usize, 19usize] {
-            if let Some((d, _)) = days.get(idx) {
+            if let Some(&(d, _)) = days.get(idx) {
                 let mx = left + idx as f32 * step + step * 0.5;
                 let lbl = day_label(d);
                 let lw = self.measure_text_width(&lbl, &self.fmt_small).ceil() + 4.0;
@@ -369,16 +374,16 @@ impl D2dRenderer {
             b.set_scratch(with_alpha(pal.border, 0.7)),
         );
 
-        let (peak_title, peak_val): (String, String) = match peak.filter(|d| d.1 > 0) {
+        let (peak_title, peak_val): (Cow<'_, str>, Cow<'_, str>) = match peak.filter(|d| d.1 > 0) {
             Some(d) => {
-                let d_lbl = if Some(d) == days.last() {
-                    "Today".to_owned()
+                let title = if Some(d) == days.last() {
+                    Cow::Borrowed("Peak · Today")
                 } else {
-                    day_label(&d.0)
+                    Cow::Owned(format!("Peak · {}", day_label(d.0)))
                 };
-                (format!("Peak · {d_lbl}"), format_tokens_clean(d.1))
+                (title, Cow::Owned(format_tokens_clean(d.1)))
             }
-            None => ("Peak Day".to_owned(), "—".to_owned()),
+            None => (Cow::Borrowed("Peak Day"), Cow::Borrowed("—")),
         };
         // Subtle vertical stat separators for clear 3-column scan
         for div_x in [left + 114.0, left + 234.0] {
@@ -388,12 +393,12 @@ impl D2dRenderer {
             );
         }
         for (x, end, label, value) in [
-            (left, left + 108.0, "30d Total".to_owned(), format_tokens_clean(total)),
+            (left, left + 108.0, Cow::Borrowed("30d Total"), Cow::Owned(format_tokens_clean(total))),
             (
                 left + 124.0,
                 left + 228.0,
-                "Daily Avg".to_owned(),
-                format_tokens_clean(avg),
+                Cow::Borrowed("Daily Avg"),
+                Cow::Owned(format_tokens_clean(avg)),
             ),
             (left + 244.0, right, peak_title, peak_val),
         ] {

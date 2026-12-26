@@ -58,7 +58,7 @@ pub enum PercentDisplay {
     Remaining,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentColor {
     #[default]
@@ -212,11 +212,35 @@ fn deserialize_provider_set<'de, D>(deserializer: D) -> Result<HashSet<ProviderI
 where
     D: Deserializer<'de>,
 {
-    let raw = Vec::<serde_json::Value>::deserialize(deserializer).unwrap_or_default();
-    Ok(raw
-        .into_iter()
-        .filter_map(|v| serde_json::from_value::<ProviderId>(v).ok())
-        .collect())
+    // Fast zero-DOM sequence visitor: decodes known string IDs and skips unknown/corrupt entries.
+    struct FastProviderVisitor;
+    impl<'de> serde::de::Visitor<'de> for FastProviderVisitor {
+        type Value = HashSet<ProviderId>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of provider identifiers")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Entry {
+                Known(ProviderId),
+                Other(serde::de::IgnoredAny),
+            }
+            let mut out = HashSet::new();
+            while let Some(item) = seq.next_element::<Entry>()? {
+                if let Entry::Known(id) = item {
+                    out.insert(id);
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer
+        .deserialize_seq(FastProviderVisitor)
+        .or_else(|_| Ok(HashSet::new()))
 }
 
 pub const NICKNAME_LIMIT: usize = 40;
@@ -453,7 +477,11 @@ impl AppConfig {
     }
 
     pub fn config_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("Hoversage").join("config.json"))
+        static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            crate::win_util::config_dir().map(|d| d.join("Hoversage").join("config.json"))
+        })
+        .clone()
     }
 
     pub fn load() -> Self {
@@ -471,23 +499,36 @@ impl AppConfig {
     }
 
     pub(crate) fn from_json_str(raw: &str) -> Self {
-        let mut cfg = match serde_json::from_str::<serde_json::Value>(raw) {
-            Ok(serde_json::Value::Object(map)) => {
-                let mut has_preset = map.contains_key("hotkey_preset");
-                let mut has_legacy = map.contains_key("global_hotkey");
-                let mut cfg = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone()))
-                    .unwrap_or_else(|_| {
-                        Self::recover_partial_map(map, &mut has_preset, &mut has_legacy)
-                            .unwrap_or_default()
-                    });
-                if !has_preset && !cfg.global_hotkey {
-                    cfg.hotkey_preset = HotkeyPreset::Off;
-                } else if has_preset && !has_legacy {
-                    cfg.global_hotkey = cfg.hotkey_preset != HotkeyPreset::Off;
+        let mut cfg = if let Ok(mut parsed) = serde_json::from_str::<Self>(raw) {
+            // Fast path succeeded with zero Value DOM allocation. Only inspect legacy hotkey keys
+            // if `global_hotkey` and `hotkey_preset` disagree (legacy config migration).
+            if parsed.global_hotkey != (parsed.hotkey_preset != HotkeyPreset::Off) {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
+                    let has_preset = map.contains_key("hotkey_preset");
+                    let has_legacy = map.contains_key("global_hotkey");
+                    if !has_preset && !parsed.global_hotkey {
+                        parsed.hotkey_preset = HotkeyPreset::Off;
+                    } else if has_preset && !has_legacy {
+                        parsed.global_hotkey = parsed.hotkey_preset != HotkeyPreset::Off;
+                    }
                 }
-                cfg
             }
-            _ => Self::default(),
+            parsed
+        } else if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(raw)
+        {
+            let mut has_preset = map.contains_key("hotkey_preset");
+            let mut has_legacy = map.contains_key("global_hotkey");
+            let mut parsed = Self::recover_partial_map(map, &mut has_preset, &mut has_legacy)
+                .unwrap_or_default();
+            if !has_preset && !parsed.global_hotkey {
+                parsed.hotkey_preset = HotkeyPreset::Off;
+            } else if has_preset && !has_legacy {
+                parsed.global_hotkey = parsed.hotkey_preset != HotkeyPreset::Off;
+            }
+            parsed
+        } else {
+            Self::default()
         };
         cfg.sanitize();
         cfg
@@ -539,6 +580,32 @@ impl AppConfig {
             return false;
         };
         serde_json::to_vec_pretty(self).is_ok_and(|bytes| write_atomic(&path, &bytes).is_ok())
+    }
+
+    /// Offload non-blocking config persistence to a single coalescing background writer thread
+    /// so interactive toggles, opacity steps, and window drags never stall the Win32 UI thread.
+    pub fn save_async(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let mailbox = async_save_mailbox();
+        let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some((path, bytes));
+        mailbox.1.notify_one();
+    }
+
+    /// Synchronously drain any pending async config write (called on WM_DESTROY / WM_ENDSESSION).
+    pub fn flush_pending_saves() {
+        let Some(mailbox) = ASYNC_SAVE_MAILBOX.get() else {
+            return;
+        };
+        let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.pending.is_some() || guard.writing {
+            guard = mailbox.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Settings cycle: System, Dark, Light.
@@ -601,8 +668,13 @@ impl AppConfig {
         self.window_opacity = LEVELS[next];
     }
 
-    pub fn opacity_label(&self) -> String {
-        format!("{}%", normalize_opacity(self.window_opacity))
+    pub fn opacity_label(&self) -> &'static str {
+        match normalize_opacity(self.window_opacity) {
+            75 => "75%",
+            85 => "85%",
+            92 => "92%",
+            _ => "100%",
+        }
     }
 
     pub fn effective_hotkey_preset(&self) -> HotkeyPreset {
@@ -639,6 +711,54 @@ pub fn normalize_opacity(v: u8) -> u8 {
         89..=96 => 92,
         _ => 100,
     }
+}
+
+struct AsyncSaveState {
+    pending: Option<(PathBuf, Vec<u8>)>,
+    writing: bool,
+}
+
+static ASYNC_SAVE_MAILBOX: std::sync::OnceLock<(
+    std::sync::Mutex<AsyncSaveState>,
+    std::sync::Condvar,
+)> = std::sync::OnceLock::new();
+
+fn async_save_mailbox() -> &'static (std::sync::Mutex<AsyncSaveState>, std::sync::Condvar) {
+    ASYNC_SAVE_MAILBOX.get_or_init(|| {
+        let pair = (
+            std::sync::Mutex::new(AsyncSaveState {
+                pending: None,
+                writing: false,
+            }),
+            std::sync::Condvar::new(),
+        );
+        let _ = std::thread::Builder::new()
+            .name("hs-cfg-save".into())
+            .spawn(|| {
+                let Some(mailbox) = ASYNC_SAVE_MAILBOX.get() else {
+                    return;
+                };
+                loop {
+                    let job = {
+                        let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.pending.is_none() {
+                            guard = mailbox.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.writing = true;
+                        guard.pending.take()
+                    };
+                    if let Some((path, bytes)) = job {
+                        let _ = write_atomic(&path, &bytes);
+                    }
+                    let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.writing = false;
+                    if guard.pending.is_none() {
+                        mailbox.1.notify_all();
+                    }
+                }
+            });
+        pair
+    })
 }
 
 #[cfg(test)]

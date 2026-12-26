@@ -21,7 +21,7 @@ pub struct IconFrame {
 }
 
 /// Quantized visual identity of a tray icon frame to avoid redundant GDI/IPC redraws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IconFrameKey {
     fill_step: u8,
     tone: u8,
@@ -69,20 +69,15 @@ pub fn fill_for(peak_used_percent: Option<f64>) -> f32 {
         .unwrap_or(0.72)
 }
 
-/// Build a crisp anti-aliased 32x32 BGRA tray icon in memory with zero heap allocations.
+/// Build a crisp anti-aliased 32x32 BGRA tray icon directly into a GDI DIB with zero heap allocations.
 pub fn create_tray_icon(frame: IconFrame) -> Option<HICON> {
-    const SIZE: i32 = 32;
-    let mut pixels = [0u8; (SIZE * SIZE * 4) as usize];
-    render_pixels(SIZE, frame, &mut pixels);
-    let mask_bits = [0u8; ((SIZE * SIZE) / 8) as usize];
-    build_hicon(SIZE, &pixels, &mask_bits)
+    render_to_hicon(32, frame)
 }
 
-/// Build a window icon (for Taskbar & Alt+Tab) at `size` (e.g. 16 or 48).
+/// Build a window icon (for Taskbar & Alt+Tab) at `size` (e.g. 16 or 48) with zero heap allocations.
 pub fn create_window_icon(size: i32, accent: AccentColor, peak: Option<f64>) -> Option<HICON> {
     let size = size.clamp(16, 64);
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
-    render_pixels(
+    render_to_hicon(
         size,
         IconFrame {
             fill: fill_for(peak),
@@ -91,15 +86,81 @@ pub fn create_window_icon(size: i32, accent: AccentColor, peak: Option<f64>) -> 
             glow: 0.0,
             accent,
         },
-        &mut pixels,
-    );
-    let mask_row_bytes = ((size as u32).div_ceil(32) * 4) as usize;
-    let mask_bits = vec![0u8; mask_row_bytes * size as usize];
-    build_hicon(size, &pixels, &mask_bits)
+    )
 }
 
-fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
+/// Zero-copy analytic SDF rasterizer writing directly into `CreateDIBSection`'s memory buffer.
+fn render_to_hicon(size: i32, frame: IconFrame) -> Option<HICON> {
+    if !(1..=64).contains(&size) {
+        return None;
+    }
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color_bmp: HBITMAP =
+            match CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+                _ => return None,
+            };
+
+        let pixel_len = (size as usize) * (size as usize) * 4;
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_len);
+        render_pixels_sdf(size, frame, pixels);
+
+        // Reuse a cached 32x32 monochrome zero mask (CreateIconIndirect copies bitmap bits).
+        let (mask_bmp, owns_mask) = if size == 32 {
+            static MASK32: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let raw = *MASK32.get_or_init(|| {
+                let zero = [0u8; 128];
+                let bmp = CreateBitmap(32, 32, 1, 1, Some(zero.as_ptr() as *const _));
+                bmp.0 as usize
+            });
+            (HBITMAP(raw as *mut core::ffi::c_void), false)
+        } else {
+            let zero = [0u8; 512]; // Enough for up to 64x64 1bpp mask (8 * 64 = 512 B).
+            (CreateBitmap(size, size, 1, 1, Some(zero.as_ptr() as *const _)), true)
+        };
+        if mask_bmp.is_invalid() {
+            let _ = DeleteObject(color_bmp);
+            return None;
+        }
+
+        let icon_info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = CreateIconIndirect(&icon_info)
+            .ok()
+            .filter(|h| !h.is_invalid());
+        let _ = DeleteObject(color_bmp);
+        if owns_mask {
+            let _ = DeleteObject(mask_bmp);
+        }
+        hicon
+    }
+}
+
+/// Analytic signed-distance anti-aliased rasterizer (1 sample/pixel instead of 16x supersampling).
+fn render_pixels_sdf(size: i32, frame: IconFrame, pixels: &mut [u8]) {
     let scale = size as f32 / 32.0;
+    let inv_scale = 1.0 / scale;
+    let aa = inv_scale; // 1 physical pixel transition width in 32x32 logical units
+    let half_aa = 0.5 * aa;
+    let inv_aa = scale;
     let cx = (size as f32 - 1.0) * 0.5;
     let cy = (size as f32 - 1.0) * 0.5;
 
@@ -119,118 +180,110 @@ fn render_pixels(size: i32, frame: IconFrame, pixels: &mut [u8]) {
         0.0
     };
     let spin = frame.spin.filter(|s| s.is_finite());
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let dot_r = 3.1 + 1.2 * glow;
-    let dot_r2 = dot_r * dot_r;
-    let half_pad = 0.5 / scale;
-    let diag_pad = half_pad * std::f32::consts::SQRT_2;
 
-    // 4x4 supersampling for razor-sharp anti-aliased icons on HiDPI taskbars
+    // Precompute border & track colors once per icon.
+    let br_r = 56.0 + (ar - 56.0) * glow;
+    let br_g = 56.0 + (ag - 56.0) * glow;
+    let br_b = 64.0 + (ab - 64.0) * glow;
+    let inv_tau = 1.0 / std::f32::consts::TAU;
+
+    let sq_outer_hi = 5.5 + half_aa;
+    let sq_border_lo = 4.4 - half_aa;
+    let ring_in_lo = 7.0 - half_aa;
+    let ring_out_hi = 10.4 + half_aa;
+    let dot_hi = dot_r + half_aa;
+
     for y in 0..size {
+        let py = (y as f32 - cy) * inv_scale;
+        let apy = py.abs();
+        let row_off = (y * size) as usize;
+        if apy > 15.0 + half_aa {
+            let start = row_off * 4;
+            pixels[start..start + (size as usize) * 4].fill(0);
+            continue;
+        }
+        let by = (apy - 9.5).max(0.0);
+        let by2 = by * by;
+        let py2 = py * py;
+
         for x in 0..size {
-            // Fast bounding rejection: skip pixels clearly outside the 30x30 squircle.
-            let cpx = (x as f32 - cx) / scale;
-            let cpy = (y as f32 - cy) / scale;
-            if cpx.abs() > 15.8 || cpy.abs() > 15.8 {
+            let idx = (row_off + x as usize) * 4;
+            let px = (x as f32 - cx) * inv_scale;
+            let apx = px.abs();
+            if apx > 15.0 + half_aa {
+                pixels[idx..idx + 4].fill(0);
+                continue;
+            }
+            let bx = (apx - 9.5).max(0.0);
+            let sq2 = bx * bx + by2;
+            if sq2 >= sq_outer_hi * sq_outer_hi {
+                pixels[idx..idx + 4].fill(0);
                 continue;
             }
 
-            // Fast-path solid interior pixels strictly away from every geometric boundary.
-            let dist = (cpx * cpx + cpy * cpy).sqrt();
-            if dist + diag_pad < dot_r {
-                let idx = ((y * size + x) * 4) as usize;
-                pixels[idx] = 250;
-                pixels[idx + 1] = 248;
-                pixels[idx + 2] = 248;
-                pixels[idx + 3] = 255;
-                continue;
-            }
-            let bx_max = (cpx.abs() + half_pad - 9.5).max(0.0);
-            let by_max = (cpy.abs() + half_pad - 9.5).max(0.0);
-            if bx_max * bx_max + by_max * by_max < 19.36
-                && ((dist - diag_pad > dot_r && dist + diag_pad < 7.0) || dist - diag_pad > 10.4)
-            {
-                let idx = ((y * size + x) * 4) as usize;
-                pixels[idx] = 18;
-                pixels[idx + 1] = 15;
-                pixels[idx + 2] = 15;
-                pixels[idx + 3] = 255;
-                continue;
-            }
+            let mut cr = 15.0f32;
+            let mut cg = 15.0f32;
+            let mut cb = 18.0f32;
 
-            let mut r_acc = 0.0f32;
-            let mut g_acc = 0.0f32;
-            let mut b_acc = 0.0f32;
-            let mut a_acc = 0.0f32;
+            let sq = if sq2 > 0.0 { sq2.sqrt() } else { 0.0 };
+            let alpha = ((sq_outer_hi - sq) * inv_aa).clamp(0.0, 1.0);
 
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = (x as f32 + (sx as f32 + 0.5) * 0.25 - 0.5 - cx) / scale;
-                    let py = (y as f32 + (sy as f32 + 0.5) * 0.25 - 0.5 - cy) / scale;
+            if sq > sq_border_lo {
+                let bt = ((sq - sq_border_lo) * inv_aa).clamp(0.0, 1.0);
+                cr += (br_r - cr) * bt;
+                cg += (br_g - cg) * bt;
+                cb += (br_b - cb) * bt;
+            } else {
+                let dist2 = px * px + py2;
+                if dist2 <= dot_hi * dot_hi {
+                    let dist = dist2.sqrt();
+                    let dt = ((dot_hi - dist) * inv_aa).clamp(0.0, 1.0);
+                    cr += (248.0 - cr) * dt;
+                    cg += (248.0 - cg) * dt;
+                    cb += (250.0 - cb) * dt;
+                } else if dist2 >= ring_in_lo * ring_in_lo && dist2 <= ring_out_hi * ring_out_hi {
+                    let dist = dist2.sqrt();
+                    let rt_in = ((dist - ring_in_lo) * inv_aa).clamp(0.0, 1.0);
+                    let rt_out = ((ring_out_hi - dist) * inv_aa).clamp(0.0, 1.0);
+                    let ring_t = rt_in * rt_out;
 
-                    let bx = (px.abs() - 9.5).max(0.0);
-                    let by = (py.abs() - 9.5).max(0.0);
-                    let sq2 = bx * bx + by * by;
-                    if sq2 > 30.25 {
-                        // 5.5^2 = 30.25
-                        continue;
+                    let mut angle = py.atan2(px) + std::f32::consts::FRAC_PI_2;
+                    if angle < 0.0 {
+                        angle += std::f32::consts::TAU;
                     }
-
-                    let mut cr = 15.0;
-                    let mut cg = 15.0;
-                    let mut cb = 18.0;
-
-                    if sq2 >= 19.36 {
-                        // 4.4^2 = 19.36: subtle border (lights up in accent on hover)
-                        cr = lerp(56.0, ar, glow);
-                        cg = lerp(56.0, ag, glow);
-                        cb = lerp(64.0, ab, glow);
+                    let frac = angle * inv_tau;
+                    let arc_aa = (aa / (dist * std::f32::consts::TAU)).max(0.002);
+                    let mut k = if fill_frac >= 0.999 {
+                        1.0
+                    } else if fill_frac <= 0.001 {
+                        0.0
                     } else {
-                        let dist2 = px * px + py * py;
-                        if (49.0..=108.16).contains(&dist2) {
-                            // Circular gauge track (radius 7.0..10.4)
-                            let mut angle = py.atan2(px) + std::f32::consts::FRAC_PI_2;
-                            if angle < 0.0 {
-                                angle += std::f32::consts::TAU;
-                            }
-                            let frac = angle / std::f32::consts::TAU;
-                            let mut k = if frac <= fill_frac { 1.0 } else { 0.0 };
-                            if let Some(phase) = spin {
-                                let behind = (phase - frac).rem_euclid(1.0);
-                                k = k * 0.35 + (1.0 - behind / 0.3).max(0.0) * 0.65;
-                            }
-                            cr = lerp(58.0, ar, k);
-                            cg = lerp(58.0, ag, k);
-                            cb = lerp(66.0, ab, k);
-                        } else if dist2 <= dot_r2 {
-                            // Crisp white center dot
-                            cr = 248.0;
-                            cg = 248.0;
-                            cb = 250.0;
-                        }
+                        ((fill_frac + 0.5 * arc_aa - frac) / arc_aa).clamp(0.0, 1.0)
+                    };
+                    if let Some(phase) = spin {
+                        let behind = (phase - frac).rem_euclid(1.0);
+                        k = k * 0.35 + (1.0 - behind / 0.3).max(0.0) * 0.65;
                     }
-
-                    r_acc += cr;
-                    g_acc += cg;
-                    b_acc += cb;
-                    a_acc += 1.0;
+                    let rr = 58.0 + (ar - 58.0) * k;
+                    let rg = 58.0 + (ag - 58.0) * k;
+                    let rb = 66.0 + (ab - 66.0) * k;
+                    cr += (rr - cr) * ring_t;
+                    cg += (rg - cg) * ring_t;
+                    cb += (rb - cb) * ring_t;
                 }
             }
 
-            if a_acc > 0.0 {
-                let inv = 1.0 / 16.0;
-                let idx = ((y * size + x) * 4) as usize;
-                let alpha = (a_acc * inv).clamp(0.0, 1.0);
-                // Top-down DIB uses premultiplied-compatible BGRA bytes
-                pixels[idx] = (b_acc * inv).clamp(0.0, 255.0) as u8;
-                pixels[idx + 1] = (g_acc * inv).clamp(0.0, 255.0) as u8;
-                pixels[idx + 2] = (r_acc * inv).clamp(0.0, 255.0) as u8;
-                pixels[idx + 3] = (alpha * 255.0).clamp(0.0, 255.0) as u8;
-            }
+            // Premultiplied BGRA bytes for 32-bit top-down GDI DIB icon
+            pixels[idx] = (cb * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = (cg * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = (cr * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = (alpha * 255.0).clamp(0.0, 255.0) as u8;
         }
     }
 }
 
+#[cfg(test)]
 fn build_hicon(size: i32, pixels: &[u8], mask_bits: &[u8]) -> Option<HICON> {
     if size <= 0 {
         return None;

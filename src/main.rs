@@ -3,6 +3,7 @@
 mod autostart;
 mod config;
 mod history;
+mod http;
 mod icon;
 mod providers;
 mod report_text;
@@ -11,6 +12,8 @@ mod tray;
 mod types;
 mod ui;
 mod win_util;
+#[cfg(test)]
+mod perf_bench;
 
 use chrono::Utc;
 use std::io::{self, IsTerminal, Write};
@@ -292,11 +295,48 @@ GENERAL:
 
 fn fetch_cli_report(cli: &CliArgs) -> types::UsageReport {
     let cfg = config::AppConfig::load();
-    let report = providers::fetch_all(
-        &cfg.hidden_providers,
-        &cfg.hidden_accounts,
-        &cfg.hidden_profile_aliases,
-    );
+    // `--history` and standalone `--tokens` only use local token telemetry (zero network/subprocesses).
+    let local_only = cli.history
+        || (cli.tokens && !cli.summary && !cli.resets && !cli.json && !cli.csv && !cli.hot);
+    let report = if local_only || cli.provider.is_some() {
+        let ids = if !cli.history {
+            if let Some(q) = cli.provider.as_deref() {
+                providers::matching_provider_ids(
+                    q,
+                    &cfg.hidden_providers,
+                    &cfg.account_nicknames,
+                    local_only,
+                )
+            } else {
+                providers::LOCAL_TOKEN_PROVIDERS
+                    .iter()
+                    .copied()
+                    .filter(|id| !cfg.hidden_providers.contains(id))
+                    .collect()
+            }
+        } else {
+            providers::LOCAL_TOKEN_PROVIDERS
+                .iter()
+                .copied()
+                .filter(|id| !cfg.hidden_providers.contains(id))
+                .collect()
+        };
+        // Only record today's combined peak when all unhidden local-token providers were probed.
+        let record_history = cli.history || cli.provider.is_none();
+        providers::fetch_selected(
+            &ids,
+            &cfg.hidden_accounts,
+            &cfg.hidden_profile_aliases,
+            local_only,
+            record_history,
+        )
+    } else {
+        providers::fetch_all(
+            &cfg.hidden_providers,
+            &cfg.hidden_accounts,
+            &cfg.hidden_profile_aliases,
+        )
+    };
     filter_cli_report(report, cli, &cfg)
 }
 
@@ -315,10 +355,14 @@ fn filter_cli_report(
         report.providers.retain(report_text::is_attention_needed);
     }
     if let Some(query) = cli.provider.as_deref() {
-        report_text::filter_report_by_provider(&report, query)
-    } else {
-        report
+        let q = query.trim().to_lowercase();
+        if !q.is_empty() {
+            report
+                .providers
+                .retain(|p| report_text::matches_provider(p, &q));
+        }
     }
+    report
 }
 
 fn write_cli_report(
@@ -739,7 +783,9 @@ mod tests {
         assert!(CliArgs::parse(["--history", "--days"]).is_err());
         assert!(CliArgs::parse(["--days=7"]).is_err());
         let mut report = types::UsageReport::empty();
-        report.daily_tokens = (1..=30).map(|d| (format!("2026-11-{d:02}"), d)).collect();
+        report.daily_tokens = (1..=30)
+            .map(|d| (chrono::NaiveDate::from_ymd_opt(2026, 11, d as u32).unwrap(), d))
+            .collect();
         for (arg, n) in [("0", 1), ("10", 10), ("30", 30), ("999", 30)] {
             let cli = CliArgs::parse(["--history", "--days", arg]).unwrap();
             assert_eq!(

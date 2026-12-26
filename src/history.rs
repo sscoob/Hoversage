@@ -2,15 +2,34 @@ use crate::config::{write_atomic, AppConfig};
 use crate::types::ProviderSnapshot;
 use chrono::{Days, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
 
 type DaysMap = BTreeMap<NaiveDate, u64>;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct History {
     days: DaysMap,
     #[serde(default)]
     accounts: BTreeMap<String, DaysMap>,
+}
+
+struct CachedHistory {
+    path: PathBuf,
+    stamp: Option<(u64, SystemTime)>,
+    history: History,
+}
+
+static HISTORY_CACHE: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
 fn record_peak(days: &mut DaysMap, today: NaiveDate, value: u64) -> bool {
@@ -46,40 +65,104 @@ impl History {
         // Allow up to 30 days ahead so stale refreshes older than the 30-day window are still
         // ignored, while pruning far-future clock skew so it cannot permanently lock out history.
         let max_allowed = today.checked_add_days(Days::new(30)).unwrap_or(today);
+        // Compute newest valid date in a single pass before pruning.
+        let newest = self
+            .days
+            .keys()
+            .rev()
+            .find(|&&d| d <= max_allowed)
+            .copied()
+            .map_or(today, |d| d.max(today).min(max_allowed));
+        let recent = |day: NaiveDate| day <= max_allowed && (newest - day).num_days() < 30;
         let mut changed = false;
         for days in std::iter::once(&mut self.days).chain(self.accounts.values_mut()) {
             let before = days.len();
-            days.retain(|&day, _| day <= max_allowed);
+            days.retain(|&day, _| recent(day));
             changed |= before != days.len();
         }
-        // A refresh from before midnight can acquire the lock after a newer one.
-        let newest = self
-            .days
-            .last_key_value()
-            .map_or(today, |(&day, _)| day.max(today).min(max_allowed));
-        let recent = |day: NaiveDate| (newest - day).num_days() < 30;
-        for days in std::iter::once(&mut self.days).chain(self.accounts.values_mut()) {
-            let before = days.len();
-            days.retain(|day, _| recent(*day));
-            changed |= before != days.len();
-        }
+        let acct_before = self.accounts.len();
         self.accounts.retain(|_, days| !days.is_empty());
+        changed |= acct_before != self.accounts.len();
         if recent(today) {
             changed |= record_peak(&mut self.days, today, total);
             for (key, count) in accounts {
-                changed |=
-                    record_peak(self.accounts.entry(key.clone()).or_default(), today, *count);
+                if let Some(days) = self.accounts.get_mut(key) {
+                    changed |= record_peak(days, today, *count);
+                } else {
+                    let mut days = DaysMap::new();
+                    days.insert(today, *count);
+                    self.accounts.insert(key.clone(), days);
+                    changed = true;
+                }
             }
         }
         changed
     }
 
-    fn last_n_days(days: &DaysMap, today: NaiveDate, n: usize) -> Vec<(String, u64)> {
-        (0..n)
-            .rev()
-            .filter_map(|i| today.checked_sub_days(Days::new(i as u64)))
-            .map(|day| (day.to_string(), days.get(&day).copied().unwrap_or(0)))
-            .collect()
+    fn would_change(&self, today: NaiveDate, total: u64, accounts: &[(String, u64)]) -> bool {
+        let max_allowed = today.checked_add_days(Days::new(30)).unwrap_or(today);
+        if self.days.last_key_value().is_some_and(|(&d, _)| d > max_allowed) {
+            return true;
+        }
+        let newest = self
+            .days
+            .last_key_value()
+            .map_or(today, |(&d, _)| d.max(today).min(max_allowed));
+        if self
+            .days
+            .first_key_value()
+            .is_some_and(|(&d, _)| (newest - d).num_days() >= 30)
+        {
+            return true;
+        }
+        if (newest - today).num_days() >= 30 {
+            return false;
+        }
+        if self.days.get(&today).is_none_or(|&old| old < total) {
+            return true;
+        }
+        for (key, count) in accounts {
+            if self
+                .accounts
+                .get(key)
+                .and_then(|d| d.get(&today))
+                .is_none_or(|&old| old < *count)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn last_n_days(days: &DaysMap, today: NaiveDate, n: usize) -> Vec<(NaiveDate, u64)> {
+        let mut out = Vec::with_capacity(n);
+        for i in (0..n).rev() {
+            if let Some(day) = today.checked_sub_days(Days::new(i as u64)) {
+                out.push((day, days.get(&day).copied().unwrap_or(0)));
+            }
+        }
+        out
+    }
+
+    fn load_cached(path: &Path) -> io::Result<Self> {
+        let stamp = file_stamp(path);
+        let lock = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
+        if let Some(ref st) = stamp {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.as_ref() {
+                if hit.path == path && hit.stamp.as_ref() == Some(st) {
+                    return Ok(hit.history.clone());
+                }
+            }
+        }
+        let history = Self::load(path)?;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedHistory {
+            path: path.to_path_buf(),
+            stamp,
+            history: history.clone(),
+        });
+        Ok(history)
     }
 
     fn update(
@@ -88,6 +171,21 @@ impl History {
         total: u64,
         accounts: &[(String, u64)],
     ) -> io::Result<Self> {
+        // Fast path: if file metadata is unchanged and incoming peaks don't exceed cached peaks,
+        // skip opening/locking/parsing/writing completely.
+        let pre_stamp = file_stamp(path);
+        let cache_lock = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
+        if let Some(ref st) = pre_stamp {
+            let guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.as_ref() {
+                if hit.path == path
+                    && hit.stamp.as_ref() == Some(st)
+                    && !hit.history.would_change(today, total, accounts)
+                {
+                    return Ok(hit.history.clone());
+                }
+            }
+        }
         // Lock a stable sibling: the data file itself is replaced on each write.
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
@@ -103,6 +201,12 @@ impl History {
         if history.record_today(today, total, accounts) {
             write_atomic(path, &serde_json::to_vec(&history)?)?;
         }
+        let post_stamp = file_stamp(path);
+        *cache_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedHistory {
+            path: path.to_path_buf(),
+            stamp: post_stamp,
+            history: history.clone(),
+        });
         Ok(history)
     }
 }
@@ -112,7 +216,7 @@ pub fn populate(
     today: NaiveDate,
     providers: &mut [ProviderSnapshot],
     record: bool,
-) -> Vec<(String, u64)> {
+) -> Vec<(NaiveDate, u64)> {
     let path = AppConfig::config_path().map(|p| p.with_file_name("daily_tokens.json"));
     populate_at(path.as_deref(), today, providers, record)
 }
@@ -122,12 +226,17 @@ fn populate_at(
     today: NaiveDate,
     providers: &mut [ProviderSnapshot],
     record: bool,
-) -> Vec<(String, u64)> {
-    let samples: Vec<_> = providers
-        .iter()
-        .filter(|p| record && p.fetched_at.with_timezone(&chrono::Local).date_naive() == today)
-        .filter_map(|p| Some((p.key(), p.local_tokens.as_ref()?.today_tokens)))
-        .collect();
+) -> Vec<(NaiveDate, u64)> {
+    let local_offset = *chrono::Local::now().offset();
+    let samples: Vec<_> = if record {
+        providers
+            .iter()
+            .filter(|p| p.fetched_at.with_timezone(&local_offset).date_naive() == today)
+            .filter_map(|p| Some((p.key(), p.local_tokens.as_ref()?.today_tokens)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let total = samples
         .iter()
         .fold(0u64, |sum, (_, count)| sum.saturating_add(*count));
@@ -137,7 +246,7 @@ fn populate_at(
             if record {
                 History::update(p, today, total, &samples)
             } else {
-                History::load(p)
+                History::load_cached(p)
             }
         })
         .unwrap_or_else(|err| {
@@ -149,9 +258,8 @@ fn populate_at(
             history
         });
     for provider in providers {
-        provider.daily_tokens = history
-            .accounts
-            .get(&provider.key())
+        provider.daily_tokens = provider
+            .with_key(|k| history.accounts.get(k))
             .map(|days| History::last_n_days(days, today, 30))
             .unwrap_or_default();
     }
@@ -163,7 +271,7 @@ fn populate_at(
 pub fn recent(
     report: &crate::types::UsageReport,
     n: usize,
-) -> std::borrow::Cow<'_, [(String, u64)]> {
+) -> std::borrow::Cow<'_, [(NaiveDate, u64)]> {
     let days = &report.daily_tokens;
     if days.len() >= n {
         return (&days[days.len() - n..]).into();
@@ -199,9 +307,9 @@ mod tests {
         assert_eq!(
             History::last_n_days(&h.days, day, 3),
             [
-                ("2024-02-28".into(), 10),
-                ("2024-02-29".into(), 0),
-                ("2024-03-01".into(), 11)
+                (NaiveDate::from_ymd_opt(2024, 2, 28).unwrap(), 10),
+                (NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(), 0),
+                (NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(), 11)
             ]
         );
     }

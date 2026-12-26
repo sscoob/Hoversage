@@ -95,7 +95,7 @@ const TIMER_OPACITY_ID: usize = 7;
 const HOTKEY_TOGGLE_ID: i32 = 1;
 
 const RELEASES_URL: &str = "https://github.com/sscoob/Hoversage/releases/latest";
-const ICON_FRAME_MS: u32 = 68;
+const ICON_FRAME_MS: u32 = 90;
 
 /// Where to place the window when sizing it.
 #[derive(Clone, Copy)]
@@ -320,7 +320,9 @@ fn snooze_minutes_left(until: &mut Option<Instant>, now: Instant) -> Option<u64>
 
 struct AppState {
     hwnd: HWND,
-    renderer: D2dRenderer,
+    renderer: Option<D2dRenderer>,
+    cached_dpi: f32,
+    window_active: bool,
     config: AppConfig,
     alerts_snoozed_until: Option<Instant>,
     report: UsageReport,
@@ -336,6 +338,7 @@ struct AppState {
     content_height: f32,
     viewport_height: f32,
     hover_point: Option<(f32, f32)>,
+    last_hover_action: Option<UiAction>,
     pressed_action: Option<UiAction>,
     focused_action: Option<UiAction>,
     hot_only: bool,
@@ -357,6 +360,7 @@ struct AppState {
     sizing_start_h_dip: Option<f32>,
     tray_icon: Option<HICON>,
     last_tray_icon_frame: Option<IconFrameKey>,
+    tray_icon_cache: std::collections::HashMap<IconFrameKey, HICON>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
     last_win_icon_key: Option<(crate::config::AccentColor, u8, u8)>,
@@ -386,7 +390,53 @@ struct AppState {
 
 impl AppState {
     fn dpi(&self) -> f32 {
-        dpi_for_window(self.hwnd)
+        if self.cached_dpi.is_finite() && self.cached_dpi > 0.0 {
+            self.cached_dpi
+        } else {
+            dpi_for_window(self.hwnd)
+        }
+    }
+
+    fn refresh_dpi(&mut self) -> f32 {
+        self.cached_dpi = dpi_for_window(self.hwnd);
+        self.cached_dpi
+    }
+
+    fn ensure_renderer(&mut self) -> Option<&mut D2dRenderer> {
+        if self.renderer.is_none() {
+            match D2dRenderer::new() {
+                Ok(r) => self.renderer = Some(r),
+                Err(err) => {
+                    eprintln!("Direct2D init failed: {err}");
+                    return None;
+                }
+            }
+        }
+        self.renderer.as_mut()
+    }
+
+    fn discard_renderer_target(&mut self) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.discard_target();
+        }
+    }
+
+    fn invalidate_dashboard(&mut self) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.invalidate_dashboard();
+        }
+    }
+
+    fn snap_scroll(&mut self, y: f32) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.snap_scroll(y);
+        }
+    }
+
+    fn clear_hover(&mut self) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.clear_hover();
+        }
     }
 
     fn z_order(&self) -> HWND {
@@ -509,7 +559,7 @@ impl AppState {
         if self.reduced_motion || (target - current).abs() < 0.5 {
             self.opacity_anim = (target, target, Instant::now());
             if set_window_opacity(self.hwnd, target.round() as u8, want_layered) {
-                self.renderer.discard_target();
+                self.discard_renderer_target();
                 self.request_repaint();
             }
             if self.opacity_timer_on {
@@ -530,7 +580,7 @@ impl AppState {
         let p = (start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
         let pct = from + (to - from) * ease_out_cubic(p);
         if set_window_opacity(self.hwnd, pct.round() as u8, want_layered) {
-            self.renderer.discard_target();
+            self.discard_renderer_target();
             self.request_repaint();
         }
         let active = p < 1.0 && !self.reduced_motion;
@@ -545,6 +595,10 @@ impl AppState {
     }
 
     fn sync_window_icons(&mut self) {
+        // Skip rasterizing Taskbar/Alt+Tab icons while tucked in `--tray` or in tool-window mode.
+        if self.config.auto_hide_on_blur || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return;
+        }
         let peak = self.peak_usage_percent();
         let tier = match peak {
             Some(p) if p >= 95.0 => 2,
@@ -605,7 +659,7 @@ impl AppState {
 
     fn cycle_hotkey_preset(&mut self) {
         let next = self.config.cycle_hotkey_preset();
-        self.config.save();
+        self.config.save_async();
         if self.sync_hotkey(true) {
             self.show_toast(format!("Global Hotkey: {}", next.label()), false);
         } else {
@@ -852,17 +906,31 @@ impl AppState {
         if !icon_changed && !include_tip {
             return;
         }
-        let old_icon = if icon_changed {
-            let new_icon = create_tray_icon(frame);
-            if new_icon.is_some() {
+        if icon_changed {
+            let cached = self.tray_icon_cache.get(&frame_key).copied().or_else(|| {
+                let created = create_tray_icon(frame)?;
+                if self.tray_icon_cache.len() >= 24 {
+                    let active_icon = self.tray_icon;
+                    let old_entries: Vec<_> = self.tray_icon_cache.drain().collect();
+                    unsafe {
+                        for (_, ic) in old_entries {
+                            if Some(ic) != active_icon {
+                                let _ = DestroyIcon(ic);
+                            }
+                        }
+                    }
+                    if let (Some(k), Some(ic)) = (self.last_tray_icon_frame, active_icon) {
+                        self.tray_icon_cache.insert(k, ic);
+                    }
+                }
+                self.tray_icon_cache.insert(frame_key, created);
+                Some(created)
+            });
+            if let Some(ic) = cached {
                 self.last_tray_icon_frame = Some(frame_key);
-                std::mem::replace(&mut self.tray_icon, new_icon)
-            } else {
-                None
+                self.tray_icon = Some(ic);
             }
-        } else {
-            None
-        };
+        }
 
         let mut flags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(0);
         if needs_add || include_tip {
@@ -903,9 +971,6 @@ impl AppState {
             if ok {
                 self.tray_added = true;
             }
-            if let Some(old) = old_icon {
-                let _ = DestroyIcon(old);
-            }
         }
     }
 
@@ -921,8 +986,18 @@ impl AppState {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 self.tray_added = false;
             }
-            if let Some(ic) = self.tray_icon.take() {
+            let current = self.tray_icon.take();
+            let mut destroyed_current = false;
+            for (_, ic) in self.tray_icon_cache.drain() {
+                if Some(ic) == current {
+                    destroyed_current = true;
+                }
                 let _ = DestroyIcon(ic);
+            }
+            if let Some(ic) = current {
+                if !destroyed_current {
+                    let _ = DestroyIcon(ic);
+                }
             }
             self.last_tray_icon_frame = None;
             if let Some(ic) = self.win_icon_big.take() {
@@ -938,11 +1013,17 @@ impl AppState {
     }
 
     fn trigger_refresh(&mut self, manual: bool) {
+        self.trigger_refresh_inner(manual, manual);
+    }
+
+    fn trigger_refresh_inner(&mut self, manual: bool, queue_if_busy: bool) {
         if manual {
             providers::clear_transient_backoffs();
         }
         if self.refresh.is_refreshing {
-            self.refresh.refresh_queued = true;
+            if queue_if_busy {
+                self.refresh.refresh_queued = true;
+            }
             return;
         }
         let shared = Arc::clone(&self.shared_result);
@@ -984,7 +1065,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let Some(update) = update else { return };
-        self.renderer.invalidate_dashboard();
+        self.invalidate_dashboard();
         if let Some(crossed) = self.refresh.apply(update, &mut self.report, &self.config) {
             self.last_sync_at = Some(Instant::now());
             self.alert(&crossed);
@@ -1132,15 +1213,18 @@ impl AppState {
         let now = Instant::now();
         self.shown_at = now;
         self.intro_at = now;
-        self.renderer.restart_intro();
-        self.renderer.snap_scroll(0.0);
+        self.window_active = true;
+        if let Some(r) = self.renderer.as_mut() {
+            r.restart_intro();
+            r.snap_scroll(0.0);
+        }
         self.sync_window_styles(false, false);
         let place = Place::Open {
             cursor: anchor_cursor,
         };
-        let prev_dpi = self.dpi();
+        let prev_dpi = self.refresh_dpi();
         self.position_and_resize(place, true);
-        if (self.dpi() - prev_dpi).abs() > 0.5 {
+        if (self.refresh_dpi() - prev_dpi).abs() > 0.5 {
             self.position_and_resize(place, false);
         }
         unsafe {
@@ -1148,6 +1232,7 @@ impl AppState {
             let _ = SetForegroundWindow(self.hwnd);
             SetTimer(self.hwnd, TIMER_TICK_ID, 30_000, None);
         }
+        self.sync_window_icons();
         self.apply_opacity();
         self.request_repaint();
     }
@@ -1157,11 +1242,13 @@ impl AppState {
             return;
         }
         self.hiding = true;
+        self.window_active = false;
         self.tracking_mouse = false;
         self.client_leave_armed = false;
         self.nc_leave_armed = false;
         self.was_minimized = false;
         self.hover_point = None;
+        self.last_hover_action = None;
         self.pressed_action = None;
         unsafe {
             if GetCapture() == self.hwnd {
@@ -1184,8 +1271,8 @@ impl AppState {
             self.kill_timer(TIMER_OPACITY_ID);
             self.opacity_timer_on = false;
         }
-        // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny (~4 MB)
-        self.renderer.discard_target();
+        // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny
+        self.discard_renderer_target();
         self.hiding = false;
     }
 
@@ -1252,10 +1339,10 @@ impl AppState {
         self.config.popup_pos = None;
         self.config.popup_docked_top = false;
         self.config.custom_height_dip = None;
-        self.config.save();
-        let prev_dpi = self.dpi();
+        self.config.save_async();
+        let prev_dpi = self.refresh_dpi();
         self.position_and_resize(Place::Open { cursor: false }, false);
-        if (self.dpi() - prev_dpi).abs() > 0.5 {
+        if (self.refresh_dpi() - prev_dpi).abs() > 0.5 {
             self.position_and_resize(Place::Open { cursor: false }, false);
         }
         self.show_flash("Reset window position & size");
@@ -1268,7 +1355,7 @@ impl AppState {
             self.config.popup_pos = Some((r.left, r.bottom));
             self.config.popup_docked_top =
                 matches!(preset, SnapPreset::TopLeft | SnapPreset::TopRight);
-            self.config.save();
+            self.config.save_async();
         }
         self.show_flash(label);
     }
@@ -1376,11 +1463,11 @@ impl AppState {
     }
 
     fn update_filter(&mut self) {
-        self.renderer.invalidate_dashboard();
+        self.invalidate_dashboard();
         self.focused_action = None;
         self.scroll_y = 0.0;
-        self.renderer.snap_scroll(0.0);
-        self.renderer.clear_hover();
+        self.snap_scroll(0.0);
+        self.clear_hover();
         self.position_and_resize(Place::Keep, false);
         self.request_repaint();
     }
@@ -1404,14 +1491,14 @@ impl AppState {
                 && self.scroll_y < max_scroll - 0.5
             {
                 self.scroll_by(step);
-                self.renderer.snap_scroll(self.scroll_y);
+                self.snap_scroll(self.scroll_y);
                 self.pending_focus_scroll = Some(false);
                 self.request_repaint();
                 return;
             }
             if reverse && current == Some(self.body_zones.start) && self.scroll_y > 0.5 {
                 self.scroll_by(-step);
-                self.renderer.snap_scroll(self.scroll_y);
+                self.snap_scroll(self.scroll_y);
                 self.pending_focus_scroll = Some(true);
                 self.request_repaint();
                 return;
@@ -1451,8 +1538,8 @@ impl AppState {
         self.focused_action = None;
         self.view = view;
         self.scroll_y = 0.0;
-        self.renderer.snap_scroll(0.0);
-        self.renderer.clear_hover();
+        self.snap_scroll(0.0);
+        self.clear_hover();
         self.intro_at = Instant::now();
         self.position_and_resize(Place::Keep, false);
         self.request_repaint();
@@ -1478,7 +1565,7 @@ impl AppState {
                 return;
             }
             self.config = config;
-            self.renderer.invalidate_dashboard();
+            self.invalidate_dashboard();
             self.report.apply_nicknames(&self.config.account_nicknames);
             self.add_or_update_tray(false);
             let message = if nickname.is_some() {
@@ -1489,7 +1576,7 @@ impl AppState {
             self.show_toast(message, false);
         }
         self.scroll_y = edit.previous_scroll;
-        self.renderer.snap_scroll(self.scroll_y);
+        self.snap_scroll(self.scroll_y);
         self.hit_zones.clear();
         self.card_bounds.clear();
         self.position_and_resize(Place::Keep, false);
@@ -1498,7 +1585,7 @@ impl AppState {
 
     fn handle_action(&mut self, action: UiAction) {
         // All sort, visibility, pin and period changes go through this entry point.
-        self.renderer.invalidate_dashboard();
+        self.invalidate_dashboard();
         match action {
             UiAction::OpenHistory => {
                 if self.view == ViewMode::History {
@@ -1539,7 +1626,7 @@ impl AppState {
             }
             UiAction::ToggleAlwaysOnTop | UiAction::SettingsAlwaysOnTop => {
                 self.config.always_on_top = !self.config.always_on_top;
-                self.config.save();
+                self.config.save_async();
                 self.sync_window_styles(false, true);
                 self.show_flash(if self.config.always_on_top {
                     "Pinned on top"
@@ -1553,19 +1640,19 @@ impl AppState {
                     ThemeMode::Dark => ThemeMode::Light,
                     ThemeMode::Light => ThemeMode::Dark,
                 };
-                self.config.save();
+                self.config.save_async();
                 self.sync_dwm_style();
                 self.request_repaint();
             }
             UiAction::CycleTheme => {
                 self.config.cycle_theme(system_theme());
-                self.config.save();
+                self.config.save_async();
                 self.sync_dwm_style();
                 self.request_repaint();
             }
             UiAction::CycleAccent => {
                 self.config.accent = self.config.accent.cycle();
-                self.config.save();
+                self.config.save_async();
                 self.add_or_update_tray(false);
                 self.show_flash(format!("Accent: {}", self.config.accent.label()));
             }
@@ -1598,14 +1685,14 @@ impl AppState {
                     PercentDisplay::Used => PercentDisplay::Remaining,
                     PercentDisplay::Remaining => PercentDisplay::Used,
                 };
-                self.config.save();
+                self.config.save_async();
                 self.add_or_update_tray(false);
                 self.request_repaint();
             }
             UiAction::SetTokenPeriod(period) => {
                 if self.config.token_period != period {
                     self.config.token_period = period;
-                    self.config.save();
+                    self.config.save_async();
                     self.position_and_resize(Place::Keep, false);
                     self.show_flash(format!("Tokens: {}", period.label()));
                 }
@@ -1615,7 +1702,7 @@ impl AppState {
             }
             UiAction::ToggleProviderIcons => {
                 self.config.show_provider_icons = !self.config.show_provider_icons;
-                self.config.save();
+                self.config.save_async();
                 self.request_repaint();
             }
             UiAction::ToggleFavorite(akey) => {
@@ -1644,21 +1731,21 @@ impl AppState {
                     let message = format!("{verb} {}", p.alert_label());
                     if let Some(before) = anchor {
                         self.scroll_by(offset(&self.config) - before);
-                        self.renderer.snap_scroll(self.scroll_y);
+                        self.snap_scroll(self.scroll_y);
                     }
-                    self.config.save();
+                    self.config.save_async();
                     self.show_toast(message, false);
                 }
             }
             UiAction::ToggleShowTotalTokens => {
                 self.config.show_total_tokens = !self.config.show_total_tokens;
-                self.config.save();
+                self.config.save_async();
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
             UiAction::ToggleAmbientMotion => {
                 self.config.ambient_motion = !self.config.ambient_motion;
-                self.config.save();
+                self.config.save_async();
                 self.show_flash(if self.config.ambient_motion {
                     "Ambient motion: On"
                 } else {
@@ -1667,12 +1754,12 @@ impl AppState {
             }
             UiAction::CycleSortOrder => {
                 self.config.sort_order = self.config.sort_order.cycle();
-                self.config.save();
+                self.config.save_async();
                 self.show_flash(format!("Order: {}", self.config.sort_order.label()));
             }
             UiAction::CycleRefreshInterval => {
                 self.config.cycle_refresh_interval();
-                self.config.save();
+                self.config.save_async();
                 self.reset_refresh_timer();
                 self.request_repaint();
             }
@@ -1702,13 +1789,13 @@ impl AppState {
             }
             UiAction::ToggleShowDisconnected => {
                 self.config.show_disconnected = !self.config.show_disconnected;
-                self.config.save();
+                self.config.save_async();
                 self.position_and_resize(Place::Keep, false);
                 self.request_repaint();
             }
             UiAction::CycleAlertPreset => {
                 self.config.alert_preset = self.config.alert_preset.cycle();
-                self.config.save();
+                self.config.save_async();
                 self.request_repaint();
             }
             UiAction::ToggleHotOnly | UiAction::EmptyShowAll => {
@@ -1728,12 +1815,12 @@ impl AppState {
             }
             UiAction::ToggleLimitAlerts => {
                 self.config.limit_alerts = !self.config.limit_alerts;
-                self.config.save();
+                self.config.save_async();
                 self.request_repaint();
             }
             UiAction::ToggleAutoHide => {
                 self.config.auto_hide_on_blur = !self.config.auto_hide_on_blur;
-                self.config.save();
+                self.config.save_async();
                 self.sync_window_styles(true, false);
                 self.show_flash(if self.config.auto_hide_on_blur {
                     "Auto-hide on click away: On"
@@ -1743,7 +1830,7 @@ impl AppState {
             }
             UiAction::ToggleCompactMode => {
                 self.config.compact_mode = !self.config.compact_mode;
-                self.config.save();
+                self.config.save_async();
                 self.position_and_resize(Place::Keep, false);
                 self.show_flash(if self.config.compact_mode {
                     "Compact mode: On"
@@ -1753,7 +1840,7 @@ impl AppState {
             }
             UiAction::CycleOpacity => {
                 self.config.cycle_opacity();
-                self.config.save();
+                self.config.save_async();
                 self.apply_opacity();
                 self.show_flash(format!("Opacity: {}", self.config.opacity_label()));
             }
@@ -1780,9 +1867,9 @@ impl AppState {
                 } else {
                     self.config.hidden_providers.insert(pid);
                 }
-                self.config.save();
+                self.config.save_async();
                 if needs_fetch {
-                    self.trigger_refresh(false);
+                    self.trigger_refresh_inner(false, true);
                 }
                 self.add_or_update_tray(false);
                 self.position_and_resize(Place::Keep, false);
@@ -1795,8 +1882,8 @@ impl AppState {
                     self.config.hidden_providers.clear();
                     self.config.hidden_accounts.clear();
                     self.config.hidden_profile_aliases.clear();
-                    self.config.save();
-                    self.trigger_refresh(false);
+                    self.config.save_async();
+                    self.trigger_refresh_inner(false, true);
                     self.add_or_update_tray(false);
                     self.position_and_resize(Place::Keep, false);
                     self.show_flash("All providers visible");
@@ -1812,8 +1899,6 @@ impl AppState {
                     let name = snap.display_name().to_owned();
                     let mut unhid = false;
                     if self.config.hidden_providers.contains(&pid) {
-                        // Unhiding a specific account when the whole provider was hidden:
-                        // unhide provider and hide only the sibling accounts.
                         self.config.hidden_providers.remove(&pid);
                         for sibling in self.report.providers.iter().filter(|p| p.id == pid) {
                             let sk = sibling.key();
@@ -1828,9 +1913,9 @@ impl AppState {
                     } else {
                         self.config.hide_account(snap);
                     }
-                    self.config.save();
+                    self.config.save_async();
                     if unhid && (was_not_detected || is_stale) {
-                        self.trigger_refresh(false);
+                        self.trigger_refresh_inner(false, true);
                     }
                     if !unhid && self.view == ViewMode::Dashboard {
                         self.show_toast(format!("Hidden {name} — re-enable in Settings"), false);
@@ -1846,7 +1931,7 @@ impl AppState {
                     if !self.config.collapsed_providers.remove(&key) {
                         self.config.collapsed_providers.insert(key);
                     }
-                    self.config.save();
+                    self.config.save_async();
                     self.position_and_resize(Place::Keep, false);
                     self.request_repaint();
                 }
@@ -1862,7 +1947,7 @@ impl AppState {
                 self.filter_active = false;
                 self.suppress_next_filter_char = false;
                 self.scroll_y = 0.0;
-                self.renderer.snap_scroll(0.0);
+                self.snap_scroll(0.0);
                 self.hit_zones.clear();
                 self.card_bounds.clear();
                 self.position_and_resize(Place::Keep, false);
@@ -1924,6 +2009,10 @@ impl AppState {
             let phys_h = (rc.bottom - rc.top).max(1) as u32;
             let dpi = self.dpi();
 
+            // Lazy Direct2D initialization so `--tray` mode never loads d2d1.dll / dwrite.dll until opened.
+            if self.ensure_renderer().is_none() {
+                return;
+            }
             let ui_state = UiState {
                 report: &self.report,
                 config: &self.config,
@@ -1950,15 +2039,16 @@ impl AppState {
                     .map(|(text, at)| (text.as_str(), at.elapsed().as_secs_f32())),
             };
 
-            self.renderer.prepare_dashboard(&ui_state);
+            let renderer = self.renderer.as_mut().unwrap();
+            renderer.prepare_dashboard(&ui_state);
             let is_layered =
                 (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0;
             let render_res = if use_hwnd && !is_layered {
-                self.renderer
+                renderer
                     .render_hwnd(self.hwnd, phys_w, phys_h, dpi, &ui_state)
-                    .or_else(|_| self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
+                    .or_else(|_| renderer.render(hdc, phys_w, phys_h, dpi, &ui_state))
             } else {
-                self.renderer.render(hdc, phys_w, phys_h, dpi, &ui_state)
+                renderer.render(hdc, phys_w, phys_h, dpi, &ui_state)
             };
 
             if let Ok(outcome) = render_res {
@@ -1986,16 +2076,22 @@ impl AppState {
                     }
                 }
                 let visible = self.is_visible_unminimized();
+                // Pause idle ambient repaints completely when unfocused & not hovered/syncing
+                // so desktop mode burns ~0.0% idle CPU in the background.
+                let allow_ambient =
+                    self.window_active || self.tracking_mouse || self.refresh.is_refreshing;
                 let ms = if !visible {
                     0
                 } else if outcome.animating {
-                    10
-                } else if outcome.ambient {
-                    40
+                    16
+                } else if outcome.ambient && allow_ambient {
+                    84
                 } else if outcome.caret_blink {
                     outcome.next_wake_ms.map_or(500, |w| w.min(500))
-                } else {
+                } else if allow_ambient || self.flash.is_some() {
                     outcome.next_wake_ms.unwrap_or(0)
+                } else {
+                    0
                 };
                 self.set_anim_interval(ms);
             } else {
@@ -2019,34 +2115,47 @@ impl AppState {
 /// Gracefully ask any running Hoversage instance to quit (removing its tray icon cleanly).
 /// Returns true if a running instance was found and exited (or none was running).
 pub fn request_quit() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
     unsafe {
         let replace_msg = RegisterWindowMessageW(REPLACE_MSG_NAME);
-        let mut found_any = false;
+        let mut pids = Vec::new();
         let mut prev = HWND::default();
         while let Ok(existing) = FindWindowExW(None, prev, CLASS_NAME, None) {
             if existing.0.is_null() {
                 break;
             }
-            found_any = true;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(existing, Some(&mut pid));
+            if pid != 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
             if replace_msg != 0 {
                 let _ = PostMessageW(existing, replace_msg, WPARAM(0), LPARAM(0));
             }
             prev = existing;
         }
-        if !found_any {
+        if pids.is_empty() {
             return true;
         }
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if FindWindowW(CLASS_NAME, None)
-                .ok()
-                .filter(|h| !h.0.is_null())
-                .is_none()
-            {
-                return true;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for pid in pids {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(3000) as u32;
+            if rem_ms == 0 {
+                break;
+            }
+            if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(proc_h, rem_ms) == WAIT_OBJECT_0;
+                let _ = CloseHandle(proc_h);
             }
         }
-        false
+        FindWindowW(CLASS_NAME, None)
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .is_none()
     }
 }
 
@@ -2162,14 +2271,13 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             ));
         }
 
-        let renderer = D2dRenderer::new().map_err(|e| format!("Direct2D init failed: {e}"))?;
+        // Defer Direct2D / DirectWrite init until the window is actually opened (`--tray` stays ultra-light).
         let config = AppConfig::load();
-        if !options.keep_open {
-            autostart::sync_path();
-            shortcut::sync_if_installed();
-        }
-        let autostart_enabled = autostart::is_enabled();
-        let shortcut_enabled = shortcut::is_installed();
+        let (autostart_enabled, shortcut_enabled) = if !options.keep_open {
+            (autostart::sync_path(), shortcut::sync_if_installed())
+        } else {
+            (autostart::is_enabled(), shortcut::is_installed())
+        };
         let mut report =
             providers::cached_report(&config.hidden_providers, &config.hidden_accounts)
                 .unwrap_or_else(UsageReport::empty);
@@ -2194,7 +2302,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         let init_opacity = config.window_opacity as f32;
         let mut state = Box::new(AppState {
             hwnd: HWND::default(),
-            renderer,
+            renderer: None,
+            cached_dpi: 96.0,
+            window_active: false,
             config,
             report,
             alerts_snoozed_until: None,
@@ -2210,6 +2320,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             content_height: 0.0,
             viewport_height: 200.0,
             hover_point: None,
+            last_hover_action: None,
             pressed_action: None,
             focused_action: None,
             hot_only: false,
@@ -2231,6 +2342,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             sizing_start_h_dip: None,
             tray_icon: None,
             last_tray_icon_frame: None,
+            tray_icon_cache: std::collections::HashMap::new(),
             win_icon_big: None,
             win_icon_small: None,
             last_win_icon_key: None,
@@ -2275,6 +2387,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         {
             let app = &mut *state_ptr;
             app.hwnd = hwnd;
+            app.refresh_dpi();
             app.resolve_theme();
             app.sync_dwm_style();
             app.apply_opacity();
@@ -2392,17 +2505,20 @@ unsafe fn wnd_proc_inner(
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
+                AppConfig::flush_pending_saves();
                 state.remove_tray();
             }
             LRESULT(0)
         }
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
+                state.window_active = false;
                 state.tracking_mouse = false;
                 state.client_leave_armed = false;
                 state.nc_leave_armed = false;
                 state.was_minimized = true;
                 state.hover_point = None;
+                state.last_hover_action = None;
                 state.pressed_action = None;
                 state.kill_timer(TIMER_TICK_ID);
                 if state.opacity_timer_on {
@@ -2410,7 +2526,7 @@ unsafe fn wnd_proc_inner(
                     state.opacity_timer_on = false;
                 }
                 state.set_anim_interval(0);
-                state.renderer.discard_target();
+                state.discard_renderer_target();
             } else {
                 let restored = std::mem::take(&mut state.was_minimized);
                 if IsWindowVisible(hwnd).as_bool() {
@@ -2447,7 +2563,7 @@ unsafe fn wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DWMCOMPOSITIONCHANGED => {
-            state.renderer.discard_target();
+            state.discard_renderer_target();
             state.sync_dwm_style();
             state.apply_opacity();
             state.request_repaint();
@@ -2553,7 +2669,11 @@ unsafe fn wnd_proc_inner(
                     state.request_repaint();
                 }
                 TIMER_OPACITY_ID => state.tick_opacity(),
-                TIMER_TICK_ID if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() => {
+                TIMER_TICK_ID
+                    if state.view == ViewMode::Dashboard
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool() =>
+                {
                     state.request_repaint();
                 }
                 _ => {}
@@ -2627,6 +2747,7 @@ unsafe fn wnd_proc_inner(
             }
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
+                state.window_active = false;
                 state.last_deactivated_at = Some(Instant::now());
                 state.pressed_action = None;
                 if GetCapture() == hwnd {
@@ -2639,7 +2760,9 @@ unsafe fn wnd_proc_inner(
                     state.request_repaint();
                 }
             } else {
+                state.window_active = true;
                 state.last_deactivated_at = None;
+                state.request_repaint();
             }
             LRESULT(0)
         }
@@ -2845,13 +2968,13 @@ unsafe fn wnd_proc_inner(
                 }
                 k if k == VK_OEM_4.0 && !ctrl && first => {
                     state.config.step_opacity(false);
-                    state.config.save();
+                    state.config.save_async();
                     state.apply_opacity();
                     state.show_flash(format!("Opacity: {}", state.config.opacity_label()));
                 }
                 k if k == VK_OEM_6.0 && !ctrl && first => {
                     state.config.step_opacity(true);
-                    state.config.save();
+                    state.config.save_async();
                     state.apply_opacity();
                     state.show_flash(format!("Opacity: {}", state.config.opacity_label()));
                 }
@@ -2903,9 +3026,17 @@ unsafe fn wnd_proc_inner(
                 state.tracking_mouse = true;
                 state.apply_opacity();
             }
-            // Narrow trend bars need exact pointer transitions. Ignore stationary messages.
             if moved {
-                state.request_repaint();
+                let hover_act = state.hit_test_action(pt.0, pt.1).map(|(_, a)| a);
+                let act_changed = state.last_hover_action != hover_act;
+                state.last_hover_action = hover_act;
+                let in_body = pt.1 >= HEADER_H
+                    && pt.1 <= HEADER_H + state.viewport_height;
+                let needs_fine = in_body
+                    && matches!(state.view, ViewMode::Dashboard | ViewMode::History);
+                if act_changed || needs_fine {
+                    state.request_repaint();
+                }
             }
             LRESULT(0)
         }
@@ -2924,6 +3055,7 @@ unsafe fn wnd_proc_inner(
             if !still_in_window {
                 state.tracking_mouse = false;
                 state.hover_point = None;
+                state.last_hover_action = None;
                 state.apply_opacity();
                 state.request_repaint();
             }
@@ -2937,7 +3069,7 @@ unsafe fn wnd_proc_inner(
             let _ = ScreenToClient(hwnd, &mut pt);
             let scale = state.dpi() / 96.0;
             let dip = (pt.x as f32 / scale, pt.y as f32 / scale);
-            let moved = state.hover_point.replace(dip) != Some(dip);
+            let prev = state.hover_point.replace(dip);
             if !state.nc_leave_armed {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2953,7 +3085,13 @@ unsafe fn wnd_proc_inner(
                 state.tracking_mouse = true;
                 state.apply_opacity();
             }
-            if moved {
+            let hover_act = state.hit_test_action(dip.0, dip.1).map(|(_, a)| a);
+            let act_changed = state.last_hover_action != hover_act;
+            state.last_hover_action = hover_act;
+            let near_bottom = |p: Option<(f32, f32)>| {
+                p.is_some_and(|(_, y)| y >= HEADER_H + state.viewport_height + 10.0)
+            };
+            if act_changed || near_bottom(prev) != near_bottom(Some(dip)) {
                 state.request_repaint();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2973,6 +3111,7 @@ unsafe fn wnd_proc_inner(
             if !still_in_window {
                 state.tracking_mouse = false;
                 state.hover_point = None;
+                state.last_hover_action = None;
                 state.apply_opacity();
                 state.request_repaint();
             }
@@ -3109,8 +3248,7 @@ unsafe fn wnd_proc_inner(
                 if y >= h_dip - RESIZE_BORDER_DIP {
                     return LRESULT(HTBOTTOM as isize);
                 }
-                let on_button = state.hit_test_action(x, y).is_some();
-                if y < HEADER_H && !on_button {
+                if y < HEADER_H && state.hit_test_action(x, y).is_none() {
                     return LRESULT(HTCAPTION as isize);
                 }
             }
@@ -3155,7 +3293,7 @@ unsafe fn wnd_proc_inner(
                     state.config.custom_height_dip =
                         Some(h_dip.clamp(MIN_POPUP_HEIGHT_DIP, MAX_POPUP_HEIGHT_DIP));
                 }
-                state.config.save();
+                state.config.save_async();
             }
             LRESULT(0)
         }
@@ -3169,6 +3307,11 @@ unsafe fn wnd_proc_inner(
         WM_DPICHANGED => {
             state.sizing_start_h_dip = None;
             let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                state.cached_dpi = new_dpi;
+            } else {
+                state.refresh_dpi();
+            }
             let suggested = lparam.0 as *const RECT;
             if new_dpi > 0.0 && !suggested.is_null() {
                 let r = *suggested;
@@ -3220,6 +3363,7 @@ unsafe fn wnd_proc_inner(
             ] {
                 state.kill_timer(id);
             }
+            AppConfig::flush_pending_saves();
             state.remove_tray();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);

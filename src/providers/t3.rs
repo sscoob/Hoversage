@@ -123,32 +123,58 @@ pub(super) fn probe_targets(
     targets: Vec<Target>,
     fetch: impl Fn(&Path, &mut ProviderSnapshot) -> Result<()> + Sync,
 ) -> Vec<(ProviderSnapshot, bool)> {
-    std::thread::scope(|scope| {
-        let fetch = &fetch;
-        let jobs: Vec<_> = targets
-            .into_iter()
-            .map(|(mut row, path)| {
-                let fallback = row.clone();
-                let handle = scope.spawn(move || {
-                    let Some(path) = path else {
-                        return (row, false);
-                    };
-                    let result = fetch(&path, &mut row);
-                    finish_probe(row, result)
-                });
-                (fallback, handle)
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|(mut fallback, job)| {
-                job.join().unwrap_or_else(|_| {
-                    fallback.status = ProviderStatus::Error;
-                    fallback.note = Some("Provider check failed".into());
-                    (fallback, false)
+    let mut out: Vec<Option<(ProviderSnapshot, bool)>> = vec![None; targets.len()];
+    let mut active = Vec::new();
+    for (idx, (row, path)) in targets.into_iter().enumerate() {
+        if let Some(p) = path {
+            active.push((idx, row, p));
+        } else {
+            out[idx] = Some((row, false));
+        }
+    }
+    if active.len() == 1 {
+        let (idx, mut row, path) = active.pop().unwrap();
+        let mut fallback = row.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let result = fetch(&path, &mut row);
+            finish_probe(row, result)
+        }))
+        .unwrap_or_else(|_| {
+            fallback.status = ProviderStatus::Error;
+            fallback.note = Some("Provider check failed".into());
+            (fallback, false)
+        });
+        out[idx] = Some(res);
+    } else if !active.is_empty() {
+        let done: Vec<(usize, (ProviderSnapshot, bool))> = std::thread::scope(|scope| {
+            let fetch = &fetch;
+            let jobs: Vec<_> = active
+                .into_iter()
+                .map(|(idx, mut row, path)| {
+                    let fallback = row.clone();
+                    let handle = scope.spawn(move || {
+                        let result = fetch(&path, &mut row);
+                        finish_probe(row, result)
+                    });
+                    (idx, fallback, handle)
                 })
-            })
-            .collect()
-    })
+                .collect();
+            jobs.into_iter()
+                .map(|(idx, mut fallback, job)| {
+                    let res = job.join().unwrap_or_else(|_| {
+                        fallback.status = ProviderStatus::Error;
+                        fallback.note = Some("Provider check failed".into());
+                        (fallback, false)
+                    });
+                    (idx, res)
+                })
+                .collect()
+        });
+        for (idx, res) in done {
+            out[idx] = Some(res);
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -268,42 +294,94 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
+struct ParsedInstanceEntry {
+    driver: String,
+    hash: String,
+    meta: InstanceMeta,
+}
+
+struct SettingsCache {
+    path: PathBuf,
+    stamp: Option<(u64, std::time::SystemTime)>,
+    entries: Vec<ParsedInstanceEntry>,
+}
+
+static SETTINGS_CACHE: OnceLock<Mutex<Option<SettingsCache>>> = OnceLock::new();
+
+fn load_all_instance_entries(home: &Path) -> Vec<ParsedInstanceEntry> {
+    let settings_path = home.join(".t3/userdata/settings.json");
+    let stamp = fs::metadata(&settings_path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let lock = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            if hit.path == settings_path && hit.stamp == stamp {
+                return hit.entries.clone();
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    if let Some(settings) = read(&settings_path) {
+        if let Some(instances) = settings["providerInstances"].as_object() {
+            for (key, val) in instances {
+                if key.trim().is_empty() {
+                    continue;
+                }
+                let Some(driver) = string(&val["driver"]) else {
+                    continue;
+                };
+                let display_name = string(&val["displayName"]).map(|s| s.trim().to_owned());
+                let enabled = val["enabled"].as_bool().unwrap_or(true);
+                let home_path = val
+                    .pointer("/config/homePath")
+                    .or_else(|| val.pointer("/config/configDir"))
+                    .or_else(|| val.pointer("/homePath"))
+                    .and_then(string)
+                    .and_then(|raw| resolve_home_path(home, raw));
+                let hash = sha256_hex(key.as_bytes());
+                entries.push(ParsedInstanceEntry {
+                    driver: driver.to_owned(),
+                    hash,
+                    meta: InstanceMeta {
+                        key: key.clone(),
+                        display_name,
+                        enabled,
+                        home_path,
+                    },
+                });
+            }
+        }
+    }
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsCache {
+        path: settings_path,
+        stamp,
+        entries: entries.clone(),
+    });
+    entries
+}
+
+/// Check if any enabled T3 profile for `driver_names` has a key or display name matching `q_lower`.
+pub(super) fn has_profile_matching_query(home: &Path, driver_names: &[&str], q_lower: &str) -> bool {
+    load_all_instance_entries(home).into_iter().any(|e| {
+        e.meta.enabled
+            && driver_names.contains(&e.driver.as_str())
+            && (e.meta.key.to_lowercase().contains(q_lower)
+                || e.meta
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(q_lower)))
+    })
+}
+
 fn load_instance_meta(home: &Path, driver_names: &[&str]) -> HashMap<String, InstanceMeta> {
     let mut by_hash = HashMap::new();
-    let Some(settings) = read(&home.join(".t3/userdata/settings.json")) else {
-        return by_hash;
-    };
-    let Some(instances) = settings["providerInstances"].as_object() else {
-        return by_hash;
-    };
-    for (key, val) in instances {
-        if key.trim().is_empty() {
-            continue;
+    for entry in load_all_instance_entries(home) {
+        if driver_names.contains(&entry.driver.as_str()) {
+            by_hash.insert(entry.hash, entry.meta);
         }
-        let Some(driver) = string(&val["driver"]) else {
-            continue;
-        };
-        if !driver_names.contains(&driver) {
-            continue;
-        }
-        let display_name = string(&val["displayName"]).map(|s| s.trim().to_owned());
-        let enabled = val["enabled"].as_bool().unwrap_or(true);
-        let home_path = val
-            .pointer("/config/homePath")
-            .or_else(|| val.pointer("/config/configDir"))
-            .or_else(|| val.pointer("/homePath"))
-            .and_then(string)
-            .and_then(|raw| resolve_home_path(home, raw));
-        let hash = sha256_hex(key.as_bytes());
-        by_hash.insert(
-            hash,
-            InstanceMeta {
-                key: key.clone(),
-                display_name,
-                enabled,
-                home_path,
-            },
-        );
     }
     by_hash
 }

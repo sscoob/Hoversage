@@ -1,6 +1,6 @@
 use super::*;
 use chrono::{Local, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,7 +15,7 @@ use std::{os::windows::process::CommandExt, process::Command};
 
 const MAX_HTTP_BODY: u64 = 2 * 1024 * 1024;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct TranscriptCounts {
     daily_tokens: HashMap<NaiveDate, u64>,
     active_days: HashSet<NaiveDate>,
@@ -23,51 +23,131 @@ struct TranscriptCounts {
 
 static TRANSCRIPT_CACHE: logs::LogCache<TranscriptCounts> = logs::LogCache::new();
 
-fn parse_transcript(path: &Path) -> Option<TranscriptCounts> {
-    let mut counts = TranscriptCounts::default();
-    let ok = logs::scan(path, "_tokens\"", |row| {
-        let Some(ts) = epoch(&row["created_at"]).or_else(|| epoch(&row["timestamp"])) else {
+pub(super) fn persist_scan_cache() {
+    TRANSCRIPT_CACHE.persist_disk_if_dirty("antigravity_v1");
+}
+
+#[derive(Deserialize)]
+struct TranscriptRow {
+    created_at: Option<Value>,
+    timestamp: Option<Value>,
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    thinking_tokens: Option<u64>,
+}
+
+fn update_transcript(
+    path: &Path,
+    start_offset: u64,
+    counts: &mut TranscriptCounts,
+    days: &logs::LocalDayTable,
+) -> Option<u64> {
+    logs::scan_lines_from(path, start_offset, "_tokens\"", |slice| {
+        let Ok(row) = serde_json::from_slice::<TranscriptRow>(slice) else {
             return;
         };
-        let total = [
-            "input_tokens",
-            "cache_read_tokens",
-            "cache_creation_tokens",
-            "output_tokens",
-            "thinking_tokens",
-        ]
-        .iter()
-        .filter_map(|k| row[k].as_u64())
-        .fold(0u64, u64::saturating_add);
+        let total = row
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(row.cache_read_tokens.unwrap_or(0))
+            .saturating_add(row.cache_creation_tokens.unwrap_or(0))
+            .saturating_add(row.output_tokens.unwrap_or(0))
+            .saturating_add(row.thinking_tokens.unwrap_or(0));
         if total == 0 {
             return;
         }
-        let day = logs::local_date(ts);
+        let ts = row
+            .created_at
+            .as_ref()
+            .and_then(epoch)
+            .or_else(|| row.timestamp.as_ref().and_then(epoch));
+        let Some(ts) = ts else {
+            return;
+        };
+        let day = days.date_for_utc_secs(ts.timestamp());
         let entry = counts.daily_tokens.entry(day).or_default();
         *entry = entry.saturating_add(total);
         counts.active_days.insert(day);
-    });
-    ok.then_some(counts)
+    })
 }
 
-fn has_nonempty_file(path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-}
-
-fn is_selected_transcript(path: &Path) -> bool {
-    match path.file_name().and_then(|n| n.to_str()) {
-        Some("transcript.jsonl") => {
-            has_nonempty_file(path) || !path.with_file_name("transcript_full.jsonl").is_file()
+/// Direct O(conversations) discovery of `<brain>/<conv-id>/.system_generated/logs/transcript*.jsonl`,
+/// avoiding walking tens of thousands of unrelated files in `scratch/`, `.user_uploaded/`, etc.
+fn collect_transcript_stamps(roots: &[PathBuf]) -> Vec<logs::FileStamp> {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(31 * 86400))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut seen_roots = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let mut stamps = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
         }
-        Some("transcript_full.jsonl") => {
-            !has_nonempty_file(&path.with_file_name("transcript.jsonl"))
+        if roots.len() > 1 {
+            if let Ok(canon) = fs::canonicalize(root) {
+                if !seen_roots.insert(canon) {
+                    continue;
+                }
+            }
         }
-        _ => false,
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let conv = entry.path();
+            if !(kind.is_dir() || (kind.is_symlink() && conv.is_dir())) {
+                continue;
+            }
+            let logs_dir = conv.join(".system_generated").join("logs");
+            let primary = logs_dir.join("transcript.jsonl");
+            let chosen = match fs::metadata(&primary) {
+                Ok(m) if m.is_file() && m.len() > 0 => Some((primary, m)),
+                Ok(m) if m.is_file() => {
+                    let full = logs_dir.join("transcript_full.jsonl");
+                    match fs::metadata(&full) {
+                        Ok(fm) if fm.is_file() => Some((full, fm)),
+                        _ => Some((primary, m)),
+                    }
+                }
+                _ => {
+                    let full = logs_dir.join("transcript_full.jsonl");
+                    fs::metadata(&full)
+                        .ok()
+                        .filter(|fm| fm.is_file())
+                        .map(|fm| (full, fm))
+                }
+            };
+            if let Some((path, meta)) = chosen {
+                if let Ok(modified) = meta.modified() {
+                    if modified >= cutoff && seen_paths.insert(path.clone()) {
+                        stamps.push(logs::FileStamp {
+                            path,
+                            len: meta.len(),
+                            modified,
+                        });
+                    }
+                }
+            }
+        }
     }
+    stamps
 }
 
 fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
-    let all_counts = TRANSCRIPT_CACHE.collect(roots, 4, is_selected_transcript, parse_transcript);
+    let days = logs::LocalDayTable::for_today(today);
+    let stamps = collect_transcript_stamps(roots);
+    let all_counts = TRANSCRIPT_CACHE.collect_stamps_incremental(
+        Some("antigravity_v1"),
+        roots,
+        stamps,
+        |path, offset, state| update_transcript(path, offset, state, &days),
+    );
     if all_counts.is_empty() {
         return TokenSummary::default();
     }
@@ -83,25 +163,96 @@ fn scan_antigravity_logs(roots: &[PathBuf], today: NaiveDate) -> TokenSummary {
     summary
 }
 
-fn capped_response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
-    use std::io::Read;
+pub(super) fn fetch_local_tokens_only(
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+) -> Vec<(ProviderSnapshot, bool)> {
+    let today = Local::now().date_naive();
+    let profiles: Vec<_> = t3::discover_profiles(home, "antigravity", &["antigravity"], "antigravity")
+        .into_iter()
+        .filter(|p| skip_accounts.contains(&format!("antigravity:{}", p.id)) || has_profile_auth(&p.dir))
+        .collect();
+    if profiles.is_empty() {
+        let mut s = snapshot(ProviderId::Antigravity);
+        if !skip_accounts.contains(&s.key()) && home.is_dir() {
+            let tok = scan_antigravity_logs(&[home.join(".gemini/antigravity/brain")], today);
+            if tok.has_any() {
+                s.local_tokens = Some(tok);
+                s.status = ProviderStatus::Connected;
+            }
+        }
+        return vec![(s, false)];
+    }
+    let multi = profiles.len() > 1;
+    let items: Vec<_> = profiles
+        .into_iter()
+        .enumerate()
+        .map(|(idx, profile)| {
+            let label = profile.display_name.clone().unwrap_or_else(|| {
+                if multi {
+                    format!("Antigravity #{}", idx + 1)
+                } else {
+                    ProviderId::Antigravity.display_name().to_string()
+                }
+            });
+            let s = snapshot_account(ProviderId::Antigravity, profile.id.clone(), label);
+            let roots = (!skip_accounts.contains(&s.key()))
+                .then(|| profile_brain_roots(home, &profile));
+            (s, roots)
+        })
+        .collect();
+    if items.len() <= 1 {
+        return items
+            .into_iter()
+            .map(|(mut s, roots)| {
+                if let Some(roots) = roots {
+                    let tok = scan_antigravity_logs(&roots, today);
+                    if tok.has_any() {
+                        s.local_tokens = Some(tok);
+                        s.status = ProviderStatus::Connected;
+                    }
+                }
+                (s, false)
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .map(|(mut s, roots)| {
+                scope.spawn(move || {
+                    if let Some(roots) = roots {
+                        let tok = scan_antigravity_logs(&roots, today);
+                        if tok.has_any() {
+                            s.local_tokens = Some(tok);
+                            s.status = ProviderStatus::Connected;
+                        }
+                    }
+                    (s, false)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    })
+}
+
+fn capped_response(r: std::result::Result<http::Response, http::Error>) -> Result<Value> {
     let r = r.map_err(|err| match err {
-        ureq::Error::Status(401 | 403, _) => "Account access denied",
-        ureq::Error::Status(429, _) => "Too many requests",
+        http::Error::Status(401 | 403, _) => "Account access denied",
+        http::Error::Status(429, _) => "Too many requests",
         _ => "Usage service unavailable",
     })?;
     if !(200..300).contains(&r.status()) {
         return Err("Usage service unavailable");
     }
-    let mut body = Vec::new();
-    r.into_reader()
-        .take(MAX_HTTP_BODY + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| INVALID)?;
+    let body = r.body();
     if body.len() as u64 > MAX_HTTP_BODY {
         return Err(INVALID);
     }
-    serde_json::from_slice(&body).map_err(|_| INVALID)
+    serde_json::from_slice(body).map_err(|_| INVALID)
 }
 
 #[derive(Deserialize, PartialEq, Eq, Hash, Clone)]
@@ -159,7 +310,7 @@ fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(St
         ("grant_type", "refresh_token"),
     ]);
     let data = match resp {
-        Err(ureq::Error::Status(400 | 401 | 403, _)) => {
+        Err(http::Error::Status(400 | 401 | 403, _)) => {
             cache_lock.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
             return Err(EXPIRED);
         }
@@ -204,7 +355,7 @@ fn google_with_oauth(a: &Agent, c: Config, s: &mut ProviderSnapshot) -> Result<(
     }
 }
 fn last_bars_file() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"))
+    crate::win_util::config_dir().map(|d| d.join("Hoversage").join("antigravity_last.json"))
 }
 
 fn load_last_bars(v: &Value) -> HashMap<String, Vec<UsageBar>> {
@@ -322,53 +473,66 @@ pub(super) fn fetch_all(
 
     let multi = profiles.len() > 1;
     let mut any_bars_changed = false;
-    let netstat_cache: OnceLock<Option<String>> = OnceLock::new();
-    let results: Vec<(ProviderSnapshot, bool, bool)> = std::thread::scope(|scope| {
-        let netstat_cache = &netstat_cache;
-        let jobs: Vec<_> = profiles
-            .into_iter()
-            .enumerate()
-            .map(|(idx, profile)| {
-                let label = profile.display_name.clone().unwrap_or_else(|| {
-                    if multi {
-                        format!("Antigravity #{}", idx + 1)
-                    } else {
-                        ProviderId::Antigravity.display_name().to_string()
-                    }
-                });
-                let id = profile.id.clone();
-                let mut s = snapshot_account(ProviderId::Antigravity, id.clone(), label.clone());
-                let skipped = skip_accounts.contains(&s.key());
-                let handle = scope.spawn(move || {
-                    if skipped {
-                        return (s, false, false);
-                    }
-                    let result = fetch_t3_profile(a, home, &profile, netstat_cache, &mut s);
-                    let (final_res, changed) = merge_last_bars(&mut s, result);
-                    let (shown, fresh) = finish_probe(s, final_res);
-                    (shown, fresh, changed)
-                });
-                (id, label, handle)
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|(id, label, j)| match j.join() {
-                Ok(res) => res,
-                Err(_) => {
-                    let mut s = snapshot_account(ProviderId::Antigravity, id, label);
-                    s.status = ProviderStatus::Error;
-                    s.note = Some("Usage probe failed".into());
-                    (s, false, false)
-                }
-            })
-            .collect()
-    });
-
-    let mut out = Vec::with_capacity(results.len());
-    for (shown, fresh, changed) in results {
-        any_bars_changed |= changed;
-        out.push((shown, fresh));
+    let listener_cache: OnceLock<Option<Vec<(u32, u16)>>> = OnceLock::new();
+    let mut out = Vec::with_capacity(profiles.len());
+    let mut active_profiles = Vec::new();
+    for (idx, profile) in profiles.into_iter().enumerate() {
+        let label = profile.display_name.clone().unwrap_or_else(|| {
+            if multi {
+                format!("Antigravity #{}", idx + 1)
+            } else {
+                ProviderId::Antigravity.display_name().to_string()
+            }
+        });
+        let id = profile.id.clone();
+        let s = snapshot_account(ProviderId::Antigravity, id.clone(), label.clone());
+        if skip_accounts.contains(&s.key()) {
+            out.push((idx, (s, false)));
+        } else {
+            active_profiles.push((idx, id, label, profile, s));
+        }
     }
+
+    if active_profiles.len() == 1 {
+        let (idx, _, _, profile, mut s) = active_profiles.pop().unwrap();
+        let result = fetch_t3_profile(a, home, &profile, &listener_cache, &mut s);
+        let (final_res, changed) = merge_last_bars(&mut s, result);
+        any_bars_changed |= changed;
+        out.push((idx, finish_probe(s, final_res)));
+    } else if !active_profiles.is_empty() {
+        let results: Vec<(usize, ProviderSnapshot, bool, bool)> = std::thread::scope(|scope| {
+            let listener_cache = &listener_cache;
+            let jobs: Vec<_> = active_profiles
+                .into_iter()
+                .map(|(idx, id, label, profile, mut s)| {
+                    let handle = scope.spawn(move || {
+                        let result = fetch_t3_profile(a, home, &profile, listener_cache, &mut s);
+                        let (final_res, changed) = merge_last_bars(&mut s, result);
+                        let (shown, fresh) = finish_probe(s, final_res);
+                        (idx, shown, fresh, changed)
+                    });
+                    (idx, id, label, handle)
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|(idx, id, label, j)| match j.join() {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let mut s = snapshot_account(ProviderId::Antigravity, id, label);
+                        s.status = ProviderStatus::Error;
+                        s.note = Some("Usage probe failed".into());
+                        (idx, s, false, false)
+                    }
+                })
+                .collect()
+        });
+        for (idx, shown, fresh, changed) in results {
+            any_bars_changed |= changed;
+            out.push((idx, (shown, fresh)));
+        }
+    }
+    out.sort_by_key(|(idx, _)| *idx);
+    let out: Vec<_> = out.into_iter().map(|(_, item)| item).collect();
     if any_bars_changed {
         persist_last_bars();
     }
@@ -391,7 +555,7 @@ fn fetch_t3_profile(
     a: &Agent,
     home: &Path,
     profile: &t3::T3Profile,
-    netstat_cache: &OnceLock<Option<String>>,
+    listener_cache: &OnceLock<Option<Vec<(u32, u16)>>>,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
     let brain_roots = profile_brain_roots(home, profile);
@@ -405,7 +569,7 @@ fn fetch_t3_profile(
         a,
         &profile.dir.join("antigravity-acp/daemon"),
         expected.as_deref(),
-        netstat_cache,
+        listener_cache,
         s,
     )
     .is_some()
@@ -414,7 +578,7 @@ fn fetch_t3_profile(
     }
     if profile.is_primary {
         if let Some(email) = expected.as_deref() {
-            if desktop_quota(a, home, Some(email), netstat_cache, s).is_some() {
+            if desktop_quota(a, home, Some(email), listener_cache, s).is_some() {
                 return Ok(());
             }
         }
@@ -440,8 +604,8 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     if tok.has_any() {
         s.local_tokens = Some(tok);
     }
-    let netstat_cache: OnceLock<Option<String>> = OnceLock::new();
-    if desktop_quota(a, home, None, &netstat_cache, s).is_some()
+    let listener_cache: OnceLock<Option<Vec<(u32, u16)>>> = OnceLock::new();
+    if desktop_quota(a, home, None, &listener_cache, s).is_some()
         || headless_standalone_quota(a, home, s).is_some()
     {
         Ok(())
@@ -514,22 +678,13 @@ struct Hub {
     csrf_token: String,
 }
 
-fn netstat() -> Option<String> {
-    let netstat = Path::new(&std::env::var_os("SystemRoot")?).join("System32/netstat.exe");
-    let output = Command::new(netstat)
-        .args(["-ano", "-p", "TCP"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+fn tcp_listeners() -> Option<Vec<(u32, u16)>> {
+    crate::win_util::loopback_tcp_listeners()
 }
 
 fn jwt_email(jwt: &str) -> Option<String> {
-    use base64::Engine;
     let payload = jwt.split('.').nth(1)?.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
+    let bytes = decode_base64url(payload)?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
     string(&claims["email"]).map(|e| e.trim().to_owned())
 }
@@ -656,7 +811,7 @@ fn daemon_quota(
     a: &Agent,
     daemon_dir: &Path,
     expected_email: Option<&str>,
-    netstat_cache: &OnceLock<Option<String>>,
+    listener_cache: &OnceLock<Option<Vec<(u32, u16)>>>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
     let dir = fs::read_dir(daemon_dir).ok()?;
@@ -669,7 +824,7 @@ fn daemon_quota(
     }
     // Closed hubs/CLIs leave discovery files behind. Only send the credential
     // to the loopback listener still owned by that file's process.
-    let listeners = netstat_cache.get_or_init(netstat).as_deref()?;
+    let listeners = listener_cache.get_or_init(tcp_listeners).as_deref()?;
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     for file in files {
         let Some(hub) = read(&file.path()).and_then(|v| serde_json::from_value::<Hub>(v).ok())
@@ -681,7 +836,10 @@ fn daemon_quota(
         }
         let addr = format!("127.0.0.1:{}", hub.http_port);
         let csrf = (!hub.csrf_token.is_empty()).then_some(hub.csrf_token.as_str());
-        if owns_listener(listeners, &addr, hub.pid) && ls_quota(a, &addr, csrf, expected_email, s)
+        if listeners
+            .iter()
+            .any(|&(pid, port)| pid == hub.pid && port == hub.http_port)
+            && ls_quota(a, &addr, csrf, expected_email, s)
         {
             return Some(());
         }
@@ -693,20 +851,36 @@ fn desktop_quota(
     a: &Agent,
     home: &Path,
     expected_email: Option<&str>,
-    netstat_cache: &OnceLock<Option<String>>,
+    listener_cache: &OnceLock<Option<Vec<(u32, u16)>>>,
     s: &mut ProviderSnapshot,
 ) -> Option<()> {
     daemon_quota(
         a,
         &home.join(".gemini/antigravity/daemon"),
         expected_email,
-        netstat_cache,
+        listener_cache,
         s,
     )
 }
 
-/// Newest Antigravity CLI (`agy`), as installed by T3 Code or on PATH.
+/// Newest Antigravity CLI (`agy`), as installed by T3 Code or on PATH (cached with TTL).
 fn agy_exe(home: &Path) -> Option<std::path::PathBuf> {
+    type AgyCacheEntry = (PathBuf, Option<PathBuf>, Instant);
+    static AGY_CACHE: OnceLock<Mutex<Option<AgyCacheEntry>>> = OnceLock::new();
+    let lock = AGY_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_home, cached_path, at)) = guard.as_ref() {
+            if cached_home == home {
+                let ttl = if cached_path.is_some() { 300 } else { 180 };
+                if at.elapsed() < Duration::from_secs(ttl)
+                    && cached_path.as_ref().is_none_or(|p| p.is_file())
+                {
+                    return cached_path.clone();
+                }
+            }
+        }
+    }
     let mut found: Vec<_> = fs::read_dir(home.join(".t3/tools/antigravity-acp/win32-x64/versions"))
         .into_iter()
         .flatten()
@@ -715,14 +889,17 @@ fn agy_exe(home: &Path) -> Option<std::path::PathBuf> {
         .filter(|p| p.is_file())
         .collect();
     found.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
-    found.into_iter().next().or_else(|| {
+    let resolved = found.into_iter().next().or_else(|| {
         std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths)
                 .filter(|d| d.is_absolute())
                 .map(|d| d.join("agy.exe"))
                 .find(|p| p.is_file())
         })
-    })
+    });
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((home.to_path_buf(), resolved.clone(), Instant::now()));
+    resolved
 }
 
 /// Antigravity's own Google sign-in, which `agy` reads from Credential Manager.
@@ -886,9 +1063,11 @@ fn spawn_agy_quota(
     let mut own_hub_file: Option<PathBuf> = None;
     let mut found = None;
     let start = std::time::Instant::now();
-    let mut last_netstat: Option<std::time::Instant> = None;
+    let mut last_probe: Option<std::time::Instant> = None;
+    let mut poll_ms = 50u64;
     while start.elapsed() < Duration::from_secs(25) {
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(250);
         if matches!(h.child.try_wait(), Ok(Some(_))) {
             break;
         }
@@ -904,13 +1083,13 @@ fn spawn_agy_quota(
             continue;
         }
         // Fallback for older agy builds that expose an unauthenticated loopback listener without a discovery file.
-        // Wait 2s for modern discovery files first and throttle netstat spawns to once every 2s.
         if start.elapsed() >= Duration::from_secs(2)
-            && last_netstat.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            && last_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
-            last_netstat = Some(std::time::Instant::now());
-            if let Some(listeners) = netstat() {
-                for addr in listening(&listeners, pid) {
+            last_probe = Some(std::time::Instant::now());
+            if let Some(listeners) = tcp_listeners() {
+                for &(_, port) in listeners.iter().filter(|&&(p, _)| p == pid) {
+                    let addr = format!("127.0.0.1:{port}");
                     if ls_quota(a, &addr, None, expected_email, s) {
                         found = Some(());
                         break;
@@ -931,7 +1110,7 @@ fn spawn_agy_quota(
 }
 
 fn agy_scratch_dir() -> Option<std::path::PathBuf> {
-    let base_dir = dirs::data_local_dir()?.join("Hoversage").join("agy");
+    let base_dir = crate::win_util::data_local_dir()?.join("Hoversage").join("agy");
     if let Ok(entries) = fs::read_dir(&base_dir) {
         let stale_cutoff = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
@@ -1012,6 +1191,7 @@ fn headless_standalone_quota(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -
     ok
 }
 
+#[cfg(test)]
 fn parse_tcp_listener(line: &str) -> Option<(&str, u32)> {
     let mut f = line.split_whitespace();
     let proto = f.next()?;
@@ -1026,6 +1206,7 @@ fn parse_tcp_listener(line: &str) -> Option<(&str, u32)> {
 }
 
 /// Loopback ports a process listens on.
+#[cfg(test)]
 fn listening(listeners: &str, pid: u32) -> Vec<String> {
     listeners
         .lines()
@@ -1035,6 +1216,7 @@ fn listening(listeners: &str, pid: u32) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn owns_listener(listeners: &str, addr: &str, pid: u32) -> bool {
     listeners
         .lines()
@@ -1458,9 +1640,7 @@ mod tests {
 
     #[test]
     fn jwt_email_extracts_claim_and_ignores_invalid_tokens() {
-        use base64::Engine;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"email":"  Alice@Example.com "}"#);
+        let payload = encode_base64url(r#"{"email":"  Alice@Example.com "}"#);
         let jwt = format!("header.{payload}.sig");
         assert_eq!(jwt_email(&jwt).as_deref(), Some("Alice@Example.com"));
         assert_eq!(jwt_email("not-a-jwt"), None);
@@ -1479,15 +1659,15 @@ mod tests {
 
     #[test]
     fn capped_response_handles_auth_and_oversized_bodies() {
-        let unauth = ureq::Response::new(401, "Unauthorized", "").unwrap();
+        let unauth = http::Response::new(401, "Unauthorized", "").unwrap();
         assert_eq!(
-            capped_response(Err(ureq::Error::Status(401, unauth))),
+            capped_response(Err(http::Error::Status(401, unauth))),
             Err("Account access denied")
         );
-        let ok = ureq::Response::new(200, "OK", r#"{"ok":true}"#).unwrap();
+        let ok = http::Response::new(200, "OK", r#"{"ok":true}"#).unwrap();
         assert_eq!(capped_response(Ok(ok)).unwrap()["ok"], true);
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
-        let huge = ureq::Response::new(200, "OK", &big).unwrap();
+        let huge = http::Response::new(200, "OK", &big).unwrap();
         assert_eq!(capped_response(Ok(huge)), Err(INVALID));
     }
 
@@ -1560,7 +1740,6 @@ mod tests {
 
     #[test]
     fn profile_expected_email_reads_nested_token_id_token() {
-        use base64::Engine;
         let root = std::env::temp_dir().join(format!(
             "hs-ag-email-{}-{}",
             std::process::id(),
@@ -1568,8 +1747,7 @@ mod tests {
         ));
         let acp = root.join("antigravity-acp");
         fs::create_dir_all(&acp).unwrap();
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"email":"divy@example.com"}"#);
+        let payload = encode_base64url(r#"{"email":"divy@example.com"}"#);
         let jwt = format!("h.{payload}.s");
         fs::write(
             acp.join("antigravity-oauth-token"),

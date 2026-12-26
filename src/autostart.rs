@@ -91,18 +91,26 @@ fn startup_command() -> Result<String, String> {
 
 /// Startup still points at an older copy (the user moved or replaced the exe): follow this one.
 /// Skips `cargo` target build paths so local dev runs do not clobber the installed Startup entry.
-pub fn sync_path() {
+/// Returns whether autostart is currently enabled (avoiding duplicate registry queries on boot).
+pub fn sync_path() -> bool {
+    let current = command();
+    let enabled = current.is_some() && approved(read_value(APPROVED_KEY, REG_BINARY).as_deref());
+    if !enabled {
+        return false;
+    }
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return enabled;
     };
     if crate::shortcut::is_cargo_target_exe(&exe) {
-        return;
+        return enabled;
     }
-    if let (true, Some(current), Ok(this)) = (is_enabled(), command(), startup_command()) {
+    if let Some(current) = current {
+        let this = format!("\"{}\" --tray", exe.display());
         if !current.eq_ignore_ascii_case(&this) {
             let _ = set_enabled(true);
         }
     }
+    true
 }
 
 fn delete_value(key: PCWSTR) -> Result<(), String> {

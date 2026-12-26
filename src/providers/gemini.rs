@@ -252,9 +252,9 @@ fn client() -> Option<(String, String)> {
             _ => {}
         }
     }
-    let data = dirs::data_dir();
-    let local = dirs::data_local_dir();
-    let home = dirs::home_dir();
+    let data = crate::win_util::data_dir();
+    let local = crate::win_util::data_local_dir();
+    let home = crate::win_util::home_dir();
     let roots = discover_client_roots(
         data.as_deref(),
         local.as_deref(),
@@ -406,14 +406,14 @@ fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, boo
             ("grant_type", "refresh_token"),
         ])
         .map_err(|err| match err {
-            ureq::Error::Status(400 | 401 | 403, _) => {
+            http::Error::Status(400 | 401 | 403, _) => {
                 let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
                 if cache.as_ref().is_some_and(|(r, _, _)| r == refresh) {
                     *cache = None;
                 }
                 EXPIRED
             }
-            ureq::Error::Status(429, _) => "Too many requests",
+            http::Error::Status(429, _) => "Too many requests",
             _ => "Usage service unavailable",
         })?;
     if !(200..300).contains(&resp.status()) {
@@ -445,8 +445,18 @@ fn finish_local_only(s: &mut ProviderSnapshot, mode: &str) {
     }
 }
 
+pub(super) fn fetch_local_tokens_only(home: &Path, s: &mut ProviderSnapshot) {
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
+    let dir = gemini_dir(home, real_home);
+    let tok = scan_gemini_chats(&dir, Local::now().date_naive());
+    if tok.has_any() {
+        s.local_tokens = Some(tok);
+        s.status = ProviderStatus::Connected;
+    }
+}
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
     let dir = gemini_dir(home, real_home);
     let tok = scan_gemini_chats(&dir, Local::now().date_naive());
     if tok.has_any() {

@@ -1,18 +1,16 @@
 [package]
 name = "hoversage"
-version = "0.27.1"
+version = "0.28.0"
 edition = "2021"
 description = "Native Windows desktop and tray monitor for AI quotas, API balances, and local coding activity across 25 providers."
 license = "MIT"
 repository = "https://github.com/sscoob/Hoversage"
 
 [dependencies]
-base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-dirs = "5"
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
 windows = { version = "0.58", features = [
     "Foundation_Numerics",
     "Win32_Foundation",
@@ -22,6 +20,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
@@ -32,14 +32,12 @@ windows = { version = "0.58", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -49,3 +47,9 @@ lto = true
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3

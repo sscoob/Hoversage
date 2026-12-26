@@ -236,8 +236,32 @@ fn finish_local_only(
     Ok(())
 }
 
+pub(super) fn fetch_local_tokens_only(home: &Path, s: &mut ProviderSnapshot) {
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
+    let dir = cline_dir(home, real_home);
+    let today = Local::now().date_naive();
+    let cli_tokens = scan_cline_sessions(&dir, today);
+    roo::merge_tokens(&mut s.local_tokens, cli_tokens);
+    if let Some(mut st) = scan_standalone_tasks(&dir, today) {
+        if let Some(tok) = st.local_tokens.take() {
+            roo::merge_tokens(&mut s.local_tokens, tok);
+        }
+    }
+    if real_home {
+        let mut ext = snapshot(ProviderId::Cline);
+        if roo::fetch_extension("saoudrizwan.claude-dev", "Cline", &mut ext).is_ok() {
+            if let Some(tok) = ext.local_tokens.take() {
+                roo::merge_tokens(&mut s.local_tokens, tok);
+            }
+        }
+    }
+    if s.local_tokens.as_ref().is_some_and(TokenSummary::has_any) {
+        s.status = ProviderStatus::Connected;
+    }
+}
+
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let real_home = dirs::home_dir().is_some_and(|h| h == home);
+    let real_home = crate::win_util::home_dir().is_some_and(|h| h == home);
     let dir = cline_dir(home, real_home);
     let today = Local::now().date_naive();
     let cli_tokens = scan_cline_sessions(&dir, today);

@@ -349,6 +349,127 @@ pub fn dip_point(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     (px * 96.0 / dpi, py * 96.0 / dpi)
 }
 
+/// Cached Windows Known Folder paths (replaces `dirs` crate + avoids repeated COM/shell calls).
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = raw.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        path
+    }
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_Profile;
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE.get_or_init(|| known_folder(&FOLDERID_Profile)).clone()
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_RoamingAppData;
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| known_folder(&FOLDERID_RoamingAppData))
+        .clone()
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    config_dir()
+}
+
+pub fn data_local_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| known_folder(&FOLDERID_LocalAppData))
+        .clone()
+}
+
+pub fn download_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_Downloads;
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| known_folder(&FOLDERID_Downloads))
+        .clone()
+}
+
+pub fn desktop_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::Shell::FOLDERID_Desktop;
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| known_folder(&FOLDERID_Desktop))
+        .clone()
+}
+
+/// Native Win32 query of listening IPv4 loopback/wildcard TCP sockets as `(pid, port)`.
+/// Replaces spawning `netstat.exe -ano -p TCP` (~0.15ms vs ~50-150ms).
+pub fn loopback_tcp_listeners() -> Option<Vec<(u32, u16)>> {
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    const AF_INET: u32 = 2;
+    // IPv4 addresses in MIB_TCPROW_OWNER_PID are in network byte order (u32 LE on x86_64):
+    // 127.0.0.1 = 0x0100_007F, 0.0.0.0 = 0x0000_0000.
+    const LOOPBACK_BE: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
+    const ANY_BE: u32 = 0;
+
+    let mut size: u32 = 0;
+    unsafe {
+        let rc = GetExtendedTcpTable(None, &mut size, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if rc != ERROR_INSUFFICIENT_BUFFER.0 && rc != NO_ERROR.0 {
+            return None;
+        }
+        let mut buf = vec![0u8; (size as usize).max(std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>())];
+        for _ in 0..3 {
+            let rc = GetExtendedTcpTable(
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut size,
+                false,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if rc == NO_ERROR.0 {
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let header_bytes = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let max_fit = buf.len().saturating_sub(header_bytes)
+                    / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let n = count.min(max_fit);
+                let rows = std::slice::from_raw_parts(
+                    buf.as_ptr().add(header_bytes) as *const MIB_TCPROW_OWNER_PID,
+                    n,
+                );
+                let mut out = Vec::with_capacity(n);
+                for row in rows {
+                    if row.dwLocalAddr == LOOPBACK_BE || row.dwLocalAddr == ANY_BE {
+                        let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        if port > 0 && row.dwOwningPid > 0 {
+                            out.push((row.dwOwningPid, port));
+                        }
+                    }
+                }
+                return Some(out);
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf.resize((size as usize) + 4096, 0);
+            } else {
+                return None;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +578,17 @@ mod tests {
         assert_eq!(clamp_window_size(work, 96.0, 416.0, 240.0, 720.0, 80), (416, 240));
         assert_eq!(clamp_window_size(work, 144.0, 416.0, 240.0, 720.0, 800), (624, 800));
         assert_eq!(clamp_window_size(work, 144.0, 416.0, 240.0, 720.0, 1500), (624, 1024));
+    }
+
+    #[test]
+    fn loopback_tcp_listeners_finds_bound_port_for_current_pid() {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let pid = std::process::id();
+        let list = loopback_tcp_listeners().expect("GetExtendedTcpTable");
+        assert!(
+            list.contains(&(pid, port)),
+            "expected ({pid}, {port}) in {list:?}"
+        );
     }
 }

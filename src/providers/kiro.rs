@@ -6,7 +6,7 @@ use std::{
 };
 
 fn dir() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("Kiro-Cli"))
+    Some(crate::win_util::data_local_dir()?.join("Kiro-Cli"))
 }
 
 fn token(db: &Path) -> Option<Value> {
@@ -93,7 +93,7 @@ fn kiro_exe_candidates(
 }
 
 fn find_kiro_exe(dir: &Path) -> Option<PathBuf> {
-    let home = dirs::home_dir();
+    let home = crate::win_util::home_dir();
     kiro_exe_candidates(dir, home.as_deref(), |k| std::env::var_os(k))
         .into_iter()
         .find(|p| p.is_file())
@@ -109,6 +109,7 @@ fn refresh(dir: &Path) -> bool {
         }
     }
     let Some(exe) = find_kiro_exe(dir) else {
+        *LAST_REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         return false;
     };
     let mut cmd = Command::new(exe);
@@ -128,16 +129,24 @@ fn refresh(dir: &Path) -> bool {
         return false;
     };
     let job = super::antigravity::kill_on_close(&child);
-    let start = Instant::now();
     let mut exit_ok = false;
     let mut finished = false;
-    while start.elapsed() < Duration::from_secs(15) {
-        if let Ok(Some(status)) = child.try_wait() {
-            finished = true;
-            exit_ok = status.success();
-            break;
+    {
+        #[cfg(windows)]
+        let signaled = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 15_000) == WAIT_OBJECT_0 }
+        };
+        #[cfg(not(windows))]
+        let signaled = true;
+        if signaled {
+            if let Ok(status) = child.wait() {
+                finished = true;
+                exit_ok = status.success();
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(handle) = job {
         unsafe {

@@ -1,9 +1,8 @@
 //! Read-only account balance & coding-plan quota endpoints.
 //! Only numeric fields and known labels reach the cache; API keys stay strictly in memory.
 use super::*;
-use std::io::Read;
 
-const MAX_HTTP_BODY: u64 = 1024 * 1024;
+const MAX_HTTP_BODY: usize = 1024 * 1024;
 
 /// Trim whitespace/newlines and reject ASCII control characters to prevent header injection.
 pub(super) fn clean_token(raw: &str) -> Option<&str> {
@@ -11,24 +10,20 @@ pub(super) fn clean_token(raw: &str) -> Option<&str> {
     (!trimmed.is_empty() && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)).then_some(trimmed)
 }
 
-pub(super) fn read_json_body(r: ureq::Response) -> Result<Value> {
-    let mut buf = Vec::new();
-    r.into_reader()
-        .take(MAX_HTTP_BODY + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| INVALID)?;
-    if buf.len() as u64 > MAX_HTTP_BODY {
+pub(super) fn read_json_body(r: http::Response) -> Result<Value> {
+    let body = r.body();
+    if body.len() > MAX_HTTP_BODY {
         return Err(INVALID);
     }
-    serde_json::from_slice(&buf).map_err(|_| INVALID)
+    serde_json::from_slice(body).map_err(|_| INVALID)
 }
 
 pub(super) fn bounded_response(
-    r: std::result::Result<ureq::Response, ureq::Error>,
+    r: std::result::Result<http::Response, http::Error>,
 ) -> Result<Value> {
     let r = r.map_err(|err| match err {
-        ureq::Error::Status(401 | 403, _) => "Account access denied",
-        ureq::Error::Status(429, _) => "Too many requests",
+        http::Error::Status(401 | 403, _) => "Account access denied",
+        http::Error::Status(429, _) => "Too many requests",
         _ => "Usage service unavailable",
     })?;
     if !(200..300).contains(&r.status()) {
@@ -75,6 +70,28 @@ fn is_json_auth_error(v: &Value) -> bool {
         || number(&v["base_resp"]["status_code"]).is_some_and(|c| c != 0.0)
         || v["error"].is_object()
         || string(&v["error"]).is_some()
+}
+
+static PREFERRED_HOST: OnceLock<Mutex<HashMap<ProviderId, usize>>> = OnceLock::new();
+
+pub(super) fn has_env_key(id: ProviderId) -> bool {
+    let vars: &[&str] = match id {
+        ProviderId::OpenRouter => &["OPENROUTER_API_KEY"],
+        ProviderId::DeepSeek => &["DEEPSEEK_API_KEY"],
+        ProviderId::Moonshot => &["MOONSHOT_API_KEY"],
+        ProviderId::SiliconFlow => &["SILICONFLOW_API_KEY"],
+        ProviderId::Zai => &["ZAI_API_KEY", "ZHIPU_API_KEY"],
+        ProviderId::Synthetic => &["SYNTHETIC_API_KEY"],
+        ProviderId::Novita => &["NOVITA_API_KEY"],
+        ProviderId::Venice => &["VENICE_API_KEY"],
+        ProviderId::NanoGpt => &["NANOGPT_API_KEY"],
+        ProviderId::Chutes => &["CHUTES_API_KEY"],
+        ProviderId::MiniMax => &["MINIMAX_API_KEY", "MINIMAX_CODING_API_KEY"],
+        ProviderId::Requesty => &["REQUESTY_API_KEY"],
+        ProviderId::Hyperbolic => &["HYPERBOLIC_API_KEY"],
+        _ => return true,
+    };
+    env_key(vars).is_some()
 }
 
 fn fetch_with(
@@ -196,7 +213,39 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
             bounded_response(auth(a.get(url), &key, "Hoversage").call())
         }
     };
-    let v = fetch_with(urls, s, call_url)?;
+    let mut ordered_urls: Vec<&str> = urls.to_vec();
+    if ordered_urls.len() > 1 {
+        let pref = PREFERRED_HOST
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .filter(|&i| i < ordered_urls.len())
+            .unwrap_or(0);
+        if pref > 0 {
+            ordered_urls.swap(0, pref);
+        }
+    }
+    let mut winning_url: Option<String> = None;
+    let v = fetch_with(&ordered_urls, s, |url| {
+        let res = call_url(url);
+        if res.is_ok() {
+            winning_url = Some(url.to_owned());
+        }
+        res
+    })?;
+    if urls.len() > 1 {
+        if let Some(win) = winning_url.as_deref() {
+            if let Some(orig_idx) = urls.iter().position(|&u| u == win) {
+                PREFERRED_HOST
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, orig_idx);
+            }
+        }
+    }
     if s.id == ProviderId::OpenRouter && v["data"]["is_management_key"] == true {
         if let Ok(credits) = call_url("https://openrouter.ai/api/v1/credits") {
             let data = &credits["data"];
@@ -690,12 +739,12 @@ mod tests {
 
     #[test]
     fn read_json_body_enforces_response_size_cap() {
-        let ok_resp = ureq::Response::new(200, "OK", "{\"ok\":true}").unwrap();
+        let ok_resp = http::Response::new(200, "OK", "{\"ok\":true}").unwrap();
         assert_eq!(read_json_body(ok_resp).unwrap()["ok"], true);
 
-        let oversized = vec![b' '; (MAX_HTTP_BODY + 16) as usize];
+        let oversized = vec![b' '; MAX_HTTP_BODY + 16];
         let big_body = String::from_utf8(oversized).unwrap();
-        let big_resp = ureq::Response::new(200, "OK", &big_body).unwrap();
+        let big_resp = http::Response::new(200, "OK", &big_body).unwrap();
         assert_eq!(read_json_body(big_resp).unwrap_err(), INVALID);
     }
 

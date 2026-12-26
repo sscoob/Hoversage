@@ -25,7 +25,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use ureq::Agent;
+use crate::http::{self, Agent};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "Unrecognized usage response";
@@ -33,31 +33,31 @@ const INVALID: &str = "Unrecognized usage response";
 const EXPIRED: &str = "Sign-in expired";
 
 fn agent() -> &'static Agent {
-    static AGENT: OnceLock<Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-    })
+    static AGENT: Agent = Agent::new(
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        Duration::from_secs(15),
+    );
+    &AGENT
 }
 
-fn response(r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
+fn response(r: std::result::Result<http::Response, http::Error>) -> Result<Value> {
     let r = r.map_err(|err| match err {
-        ureq::Error::Status(401 | 403, _) => "Account access denied",
-        ureq::Error::Status(429, _) => "Too many requests",
+        http::Error::Status(401 | 403, _) => "Account access denied",
+        http::Error::Status(429, _) => "Too many requests",
         _ => "Usage service unavailable",
     })?;
     if !(200..300).contains(&r.status()) {
         return Err("Usage service unavailable");
     }
-    serde_json::from_reader(std::io::BufReader::new(r.into_reader().take(4 * 1024 * 1024)))
-        .map_err(|_| INVALID)
+    let body = r.body();
+    if body.len() > 4 * 1024 * 1024 {
+        return Err(INVALID);
+    }
+    serde_json::from_slice(body).map_err(|_| INVALID)
 }
 
-fn auth(req: ureq::Request, token: &str, user_agent: &str) -> ureq::Request {
+fn auth<'a>(req: http::Request<'a>, token: &str, user_agent: &str) -> http::Request<'a> {
     req.set("Authorization", &format!("Bearer {token}"))
         .set("User-Agent", user_agent)
         .set("Accept", "application/json")
@@ -123,6 +123,76 @@ fn clamp_percent(used: f64) -> f64 {
     }
 }
 
+/// Zero-dependency RFC 4648 base64url (no padding) decoder for local JWT claims.
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for c in chunks {
+        let v = (val(c[0])? << 18) | (val(c[1])? << 12) | (val(c[2])? << 6) | val(c[3])?;
+        out.push((v >> 16) as u8);
+        out.push((v >> 8) as u8);
+        out.push(v as u8);
+    }
+    match rem.len() {
+        0 => {}
+        2 => {
+            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12);
+            out.push((v >> 16) as u8);
+        }
+        3 => {
+            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12) | (val(rem[2])? << 6);
+            out.push((v >> 16) as u8);
+            out.push((v >> 8) as u8);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+fn encode_base64url(input: impl AsRef<[u8]>) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes = input.as_ref();
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for c in chunks {
+        let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(TABLE[((v >> 18) & 63) as usize] as char);
+        out.push(TABLE[((v >> 12) & 63) as usize] as char);
+        out.push(TABLE[((v >> 6) & 63) as usize] as char);
+        out.push(TABLE[(v & 63) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let v = u32::from(rem[0]) << 16;
+            out.push(TABLE[((v >> 18) & 63) as usize] as char);
+            out.push(TABLE[((v >> 12) & 63) as usize] as char);
+        }
+        2 => {
+            let v = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(TABLE[((v >> 18) & 63) as usize] as char);
+            out.push(TABLE[((v >> 12) & 63) as usize] as char);
+            out.push(TABLE[((v >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
 fn bar(label: &str, used: f64, resets_at: Option<DateTime<Utc>>) -> UsageBar {
     UsageBar {
         window_seconds: None,
@@ -170,6 +240,25 @@ fn snapshot_account(id: ProviderId, account_id: String, display_name: String) ->
     }
 }
 
+fn snapshot_content_eq(a: &ProviderSnapshot, b: &ProviderSnapshot) -> bool {
+    a.status == b.status
+        && a.plan == b.plan
+        && a.badge == b.badge
+        && a.note == b.note
+        && a.name == b.name
+        && a.account_label == b.account_label
+        && a.bars.len() == b.bars.len()
+        && a.bars.iter().zip(&b.bars).all(|(x, y)| {
+            x.label == y.label
+                && (x.used_percent - y.used_percent).abs() < 0.05
+                && x.resets_at == y.resets_at
+                && x.detail == y.detail
+        })
+        && a.local_tokens.map(|t| (t.today_tokens, t.week_tokens, t.month_tokens, t.today_sessions))
+            == b.local_tokens
+                .map(|t| (t.today_tokens, t.week_tokens, t.month_tokens, t.today_sessions))
+}
+
 fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapshot, bool) {
     if let Err(msg) = result {
         s.status = ProviderStatus::Error;
@@ -180,14 +269,22 @@ fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapsho
         ProviderStatus::Connected | ProviderStatus::RateLimited
     );
     let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
-    let removed = s.status == ProviderStatus::NotDetected && cache.remove(&s.key()).is_some();
+    let key = s.key();
+    let meaningful_change = if fresh {
+        cache
+            .get(&key)
+            .is_none_or(|prev| !snapshot_content_eq(prev, &s))
+    } else {
+        false
+    };
+    let removed = s.status == ProviderStatus::NotDetected && cache.remove(&key).is_some();
     // Cache fallback can replace the login error with cached numbers or an offline hint.
     let expired = s.status == ProviderStatus::Error && s.note.as_deref() == Some(EXPIRED);
     let mut shown = with_last_good(s, &mut cache, Utc::now());
     if expired {
         shown.status = ProviderStatus::Expired;
     }
-    (shown, fresh || removed)
+    (shown, meaningful_change || removed)
 }
 
 /// Clear transient CLI/process retry backoffs on explicit user manual refresh.
@@ -285,7 +382,7 @@ fn persist_last_good() {
 
 // Persisted (usage numbers only, never tokens) so a restart during an outage still shows data.
 fn cache_file() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("Hoversage").join("last_good.json"))
+    crate::win_util::config_dir().map(|d| d.join("Hoversage").join("last_good.json"))
 }
 
 fn last_good() -> &'static Mutex<HashMap<String, ProviderSnapshot>> {
@@ -550,6 +647,136 @@ fn collect_probes(
     ids.iter().filter_map(|id| batches.remove(id)).collect()
 }
 
+/// Providers that produce local token telemetry (`local_tokens`).
+pub const LOCAL_TOKEN_PROVIDERS: &[ProviderId] = &[
+    ProviderId::Claude,
+    ProviderId::Codex,
+    ProviderId::Antigravity,
+    ProviderId::GeminiCli,
+    ProviderId::Cline,
+    ProviderId::RooCode,
+    ProviderId::MistralVibe,
+    ProviderId::OpenCode,
+    ProviderId::Kilo,
+];
+
+/// Cheap check to skip spawning OS threads for API-key balance providers whose env var is unset.
+fn is_inline_not_detected(id: ProviderId) -> bool {
+    matches!(
+        id,
+        ProviderId::OpenRouter
+            | ProviderId::DeepSeek
+            | ProviderId::Moonshot
+            | ProviderId::SiliconFlow
+            | ProviderId::Zai
+            | ProviderId::Synthetic
+            | ProviderId::Novita
+            | ProviderId::Venice
+            | ProviderId::NanoGpt
+            | ProviderId::Chutes
+            | ProviderId::MiniMax
+            | ProviderId::Requesty
+            | ProviderId::Hyperbolic
+    ) && !balance::has_env_key(id)
+}
+
+fn probe_local_tokens_only(
+    id: ProviderId,
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Vec<(ProviderSnapshot, bool)> {
+    match id {
+        ProviderId::Claude => claude::fetch_local_tokens_only(home, skip_accounts, aliases),
+        ProviderId::Codex => codex::fetch_local_tokens_only(home, skip_accounts, aliases),
+        ProviderId::Antigravity => antigravity::fetch_local_tokens_only(home, skip_accounts),
+        _ => {
+            let mut s = snapshot(id);
+            if skip_accounts.contains(&s.key()) {
+                return vec![(s, false)];
+            }
+            match id {
+                ProviderId::GeminiCli => gemini::fetch_local_tokens_only(home, &mut s),
+                ProviderId::Cline => cline::fetch_local_tokens_only(home, &mut s),
+                ProviderId::MistralVibe => vibe::fetch_local_tokens_only(home, &mut s),
+                ProviderId::RooCode => {
+                    let _ = roo::fetch(&mut s);
+                }
+                ProviderId::OpenCode => {
+                    let _ = localdb::fetch(home, "opencode", &mut s);
+                }
+                ProviderId::Kilo => {
+                    let _ = localdb::fetch(home, "kilo", &mut s);
+                }
+                _ => {}
+            }
+            vec![(s, false)]
+        }
+    }
+}
+
+/// Narrow `ProviderId::all()` to providers that can match a CLI `--provider <query>` filter
+/// (checking provider ID/names, account nicknames, and T3 profile names) BEFORE spawning probes.
+pub fn matching_provider_ids(
+    query: &str,
+    skip: &HashSet<ProviderId>,
+    nicknames: &HashMap<String, String>,
+    local_tokens_only: bool,
+) -> Vec<ProviderId> {
+    let q = query.trim().to_lowercase();
+    let base: &[ProviderId] = if local_tokens_only {
+        LOCAL_TOKEN_PROVIDERS
+    } else {
+        ProviderId::all()
+    };
+    if q.is_empty() {
+        return base.iter().copied().filter(|id| !skip.contains(id)).collect();
+    }
+    let home = crate::win_util::home_dir();
+    base.iter()
+        .copied()
+        .filter(|id| {
+            if skip.contains(id) {
+                return false;
+            }
+            let id_str = id.as_str();
+            if id_str.to_lowercase().contains(&q)
+                || id.display_name().to_lowercase().contains(&q)
+                || id.short_name().to_lowercase().contains(&q)
+            {
+                return true;
+            }
+            if nicknames.iter().any(|(k, v)| {
+                (k == id_str || k.strip_prefix(id_str).is_some_and(|r| r.starts_with(':')))
+                    && (k.to_lowercase().contains(&q) || v.to_lowercase().contains(&q))
+            }) {
+                return true;
+            }
+            if let Some(ref h) = home {
+                match id {
+                    ProviderId::Claude => {
+                        return t3::has_profile_matching_query(h, &["claudeAgent", "claude"], &q);
+                    }
+                    ProviderId::Codex => {
+                        return t3::has_profile_matching_query(h, &["codex"], &q);
+                    }
+                    ProviderId::Antigravity => {
+                        return t3::has_profile_matching_query(h, &["antigravity"], &q);
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+fn persist_all_scan_caches() {
+    claude::persist_scan_cache();
+    codex::persist_scan_cache();
+    antigravity::persist_scan_cache();
+}
+
 /// Check every provider except `skip` and `skip_accounts` (hidden in Settings: never read or contacted).
 pub fn fetch_all(
     skip: &HashSet<ProviderId>,
@@ -559,22 +786,47 @@ pub fn fetch_all(
     fetch_all_streaming(skip, skip_accounts, aliases, None, |_| {})
 }
 
-/// Progress is display-only. The return value is the sole completed report.
-pub fn fetch_all_streaming(
-    skip: &HashSet<ProviderId>,
+/// Targeted CLI fetch: probes only `ids`, optionally using the local-tokens-only fast path
+/// (zero network calls, zero subprocesses) for `--history` and `--tokens`.
+pub fn fetch_selected(
+    ids: &[ProviderId],
     skip_accounts: &HashSet<String>,
     aliases: &HashMap<String, Vec<String>>,
-    previous: Option<&UsageReport>,
-    progress: impl FnMut(UsageReport),
+    local_only: bool,
+    record_history: bool,
 ) -> UsageReport {
+    let home = crate::win_util::home_dir();
+    if local_only {
+        let results = collect_probes(ids, None, |_| {}, |id| {
+            home.as_ref().map_or_else(
+                || (false, vec![(snapshot(id), false)]),
+                |p| (true, probe_local_tokens_only(id, p, skip_accounts, aliases)),
+            )
+        });
+        persist_all_scan_caches();
+        let mut providers = Vec::new();
+        for batch in results {
+            for (s, _) in batch.items {
+                providers.push(s);
+            }
+        }
+        let updated_at = Utc::now();
+        let today = updated_at.with_timezone(&chrono::Local).date_naive();
+        return UsageReport {
+            daily_tokens: crate::history::populate(today, &mut providers, record_history),
+            providers,
+            updated_at,
+        };
+    }
+
     let a = agent();
-    let home = dirs::home_dir();
-    let ids: Vec<_> = ProviderId::all()
-        .iter()
-        .copied()
-        .filter(|id| !skip.contains(id))
-        .collect();
-    let results = collect_probes(&ids, previous, progress, |id| {
+    let results = collect_probes(ids, None, |_| {}, |id| {
+        if is_inline_not_detected(id) {
+            let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+            let s = snapshot(id);
+            let removed = cache.remove(&s.key()).is_some();
+            return (true, vec![(s, removed)]);
+        }
         home.as_ref().map_or_else(
             || (false, vec![(snapshot(id), false)]),
             |p| (true, probe(id, a, p, skip_accounts, aliases)),
@@ -603,6 +855,89 @@ pub fn fetch_all_streaming(
     if cache_changed {
         persist_last_good();
     }
+    persist_all_scan_caches();
+    let updated_at = Utc::now();
+    let today = updated_at.with_timezone(&chrono::Local).date_naive();
+    UsageReport {
+        daily_tokens: crate::history::populate(today, &mut providers, record_history),
+        providers,
+        updated_at,
+    }
+}
+
+/// Progress is display-only. The return value is the sole completed report.
+pub fn fetch_all_streaming(
+    skip: &HashSet<ProviderId>,
+    skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+    previous: Option<&UsageReport>,
+    progress: impl FnMut(UsageReport),
+) -> UsageReport {
+    let a = agent();
+    let home = crate::win_util::home_dir();
+    let mut inline_batches: HashMap<ProviderId, ProbeBatch> = HashMap::new();
+    let mut spawn_ids: Vec<ProviderId> = Vec::new();
+    let all_ids: Vec<ProviderId> = ProviderId::all()
+        .iter()
+        .copied()
+        .filter(|id| !skip.contains(id))
+        .collect();
+    for &id in &all_ids {
+        // Short-circuit unset balance API providers on the coordinator thread (0 OS threads spawned).
+        if is_inline_not_detected(id) {
+            let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+            let s = snapshot(id);
+            let removed = cache.remove(&s.key()).is_some();
+            inline_batches.insert(
+                id,
+                ProbeBatch {
+                    id,
+                    probed: true,
+                    items: vec![(s, removed)],
+                },
+            );
+        } else {
+            spawn_ids.push(id);
+        }
+    }
+    let spawned = collect_probes(&spawn_ids, previous, progress, |id| {
+        home.as_ref().map_or_else(
+            || (false, vec![(snapshot(id), false)]),
+            |p| (true, probe(id, a, p, skip_accounts, aliases)),
+        )
+    });
+    a.release_idle_session();
+    for b in spawned {
+        inline_batches.insert(b.id, b);
+    }
+    let results: Vec<ProbeBatch> = all_ids
+        .iter()
+        .filter_map(|id| inline_batches.remove(id))
+        .collect();
+    let mut cache_changed = false;
+    let mut providers = Vec::new();
+    let mut stale_checks: Vec<(ProviderId, HashSet<String>)> = Vec::new();
+    for batch in results {
+        let mut keys = HashSet::with_capacity(batch.items.len());
+        for (s, changed) in batch.items {
+            cache_changed |= changed;
+            keys.insert(s.key());
+            providers.push(s);
+        }
+        if batch.probed {
+            stale_checks.push((batch.id, keys));
+        }
+    }
+    if !stale_checks.is_empty() {
+        let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, keys) in stale_checks {
+            cache_changed |= prune_stale_accounts(&mut cache, id, &keys, skip_accounts);
+        }
+    }
+    if cache_changed {
+        persist_last_good();
+    }
+    persist_all_scan_caches();
     let updated_at = Utc::now();
     let today = updated_at.with_timezone(&chrono::Local).date_naive();
     UsageReport {
@@ -611,6 +946,16 @@ pub fn fetch_all_streaming(
         updated_at,
     }
 }
+#[cfg(test)]
+pub(crate) fn bench_scan_claude(root: &Path, today: chrono::NaiveDate) -> TokenSummary {
+    claude::scan_claude_logs(root, today)
+}
+
+#[cfg(test)]
+pub(crate) fn bench_scan_codex(root: &Path, today: chrono::NaiveDate) -> TokenSummary {
+    codex::scan_codex_logs(root, today).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,7 +1019,7 @@ mod tests {
         old.providers.push(snapshot(ids[1]));
         old.providers[1]
             .daily_tokens
-            .push(("2026-12-17".into(), 42));
+            .push((chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(), 42));
         let (first, after_first) = mpsc::channel();
         let (second, after_second) = mpsc::channel();
         let gates = [Mutex::new(after_second), Mutex::new(after_first)];
@@ -762,10 +1107,10 @@ mod tests {
         good.bars.push(bar("5h Session", 42.0, None));
         let on_disk = serde_json::to_vec(&HashMap::from([(good.key(), good)])).unwrap();
         let mut reloaded = load_cache(&serde_json::from_slice(&on_disk).unwrap());
-        let limited = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        let limited = http::Response::new(429, "Too Many Requests", "").unwrap();
         let reasons = [
-            response(Err(ureq::Error::Status(429, limited))).unwrap_err(),
-            response(ureq::Response::new(200, "OK", "<html>unavailable")).unwrap_err(),
+            response(Err(http::Error::Status(429, limited))).unwrap_err(),
+            response(http::Response::new(200, "OK", "<html>unavailable")).unwrap_err(),
         ];
         assert_eq!(reasons, ["Too many requests", INVALID]);
         for reason in reasons {

@@ -181,6 +181,9 @@ impl AnimState {
 
     /// Drop hover states tied to a viewport-culled account card so it cannot ghost-flash on scroll-in.
     pub fn clear_account_hover(&mut self, akey: AccountKey) {
+        if self.hover.is_empty() {
+            return;
+        }
         self.hover.retain(|k, _| {
             !matches!(
                 k,

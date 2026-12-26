@@ -241,7 +241,7 @@ pub(super) fn fetch_extension(
     name: &'static str,
     s: &mut ProviderSnapshot,
 ) -> Result<()> {
-    let Some(root) = dirs::config_dir() else {
+    let Some(root) = crate::win_util::config_dir() else {
         return Ok(());
     };
     let roots: Vec<PathBuf> = [

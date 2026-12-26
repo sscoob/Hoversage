@@ -54,33 +54,45 @@ pub fn tooltip(
     display: PercentDisplay,
     refreshing: bool,
 ) -> String {
-    let items: Vec<String> = report
+    use std::fmt::Write;
+    let mut items: Vec<String> = Vec::with_capacity(report.providers.len());
+    for p in report
         .providers
         .iter()
         .filter(|p| shown(p, hidden, hidden_accounts))
-        .filter_map(|p| {
-            let value = if p.status == ProviderStatus::RateLimited {
-                "limit hit".to_string()
-            } else if let Some(b) = tightest(p) {
-                match display {
-                    PercentDisplay::Used => format!("{}%", format_percent(b.used_percent)),
-                    PercentDisplay::Remaining => {
-                        format!("{}% left", format_percent(b.remaining_percent()))
-                    }
+    {
+        let cached = if p.status == ProviderStatus::Stale {
+            "*"
+        } else {
+            ""
+        };
+        let label = p.tooltip_label();
+        let mut item = String::with_capacity(label.len() + 14);
+        item.push_str(&label);
+        item.push(' ');
+        if p.status == ProviderStatus::RateLimited {
+            item.push_str("limit hit");
+        } else if let Some(b) = tightest(p) {
+            match display {
+                PercentDisplay::Used => {
+                    item.push_str(format_percent(b.used_percent));
+                    item.push('%');
                 }
-            } else {
-                non_empty(p.badge.as_deref())
-                    .or_else(|| non_empty(p.plan.as_deref()))?
-                    .to_string()
-            };
-            let cached = if p.status == ProviderStatus::Stale {
-                "*"
-            } else {
-                ""
-            };
-            Some(format!("{} {value}{cached}", p.tooltip_label()))
-        })
-        .collect();
+                PercentDisplay::Remaining => {
+                    item.push_str(format_percent(b.remaining_percent()));
+                    item.push_str("% left");
+                }
+            }
+        } else if let Some(text) =
+            non_empty(p.badge.as_deref()).or_else(|| non_empty(p.plan.as_deref()))
+        {
+            item.push_str(text);
+        } else {
+            continue;
+        }
+        item.push_str(cached);
+        items.push(item);
+    }
     if items.is_empty() {
         return if refreshing {
             "Hoversage - Syncing AI usage...".into()
@@ -88,29 +100,39 @@ pub fn tooltip(
             "Hoversage - Click to view AI usage".into()
         };
     }
-    // Show as many as fit; the rest become "+N".
+    // Show as many as fit; the rest become "+N". Reuse a single String buffer across attempts.
+    let mut tip = String::with_capacity(140);
     for keep in (1..=items.len()).rev() {
-        let mut lines = vec!["Hoversage".to_string()];
-        let mut line = String::new();
+        tip.clear();
+        tip.push_str("Hoversage\n");
+        let mut line_chars = 0usize;
         for item in &items[..keep] {
-            if !line.is_empty() && line.chars().count() + 3 + item.chars().count() > 34 {
-                lines.push(std::mem::take(&mut line));
+            let item_chars = item.chars().count();
+            if line_chars > 0 && line_chars + 3 + item_chars > 34 {
+                tip.push('\n');
+                line_chars = 0;
             }
-            if !line.is_empty() {
-                line.push_str(" · ");
+            if line_chars > 0 {
+                tip.push_str(" · ");
+                line_chars += 3;
             }
-            line.push_str(item);
+            tip.push_str(item);
+            line_chars += item_chars;
         }
         if keep < items.len() {
-            line.push_str(&format!(" +{}", items.len() - keep));
+            let _ = write!(tip, " +{}", items.len() - keep);
         }
-        lines.push(line);
-        let tip = lines.join("\n");
         if tip.encode_utf16().count() <= 127 {
             return tip;
         }
     }
     format!("Hoversage\n+{} tools", items.len())
+}
+
+fn same_account(a: &ProviderSnapshot, b: &ProviderSnapshot) -> bool {
+    a.id == b.id
+        && a.account_id.as_deref().filter(|s| !s.is_empty())
+            == b.account_id.as_deref().filter(|s| !s.is_empty())
 }
 
 fn is_hot_bar(bar: &UsageBar) -> bool {
@@ -140,8 +162,7 @@ pub fn crossings(
                 ProviderStatus::Connected | ProviderStatus::RateLimited
             )
     }) {
-        let pkey = p.key();
-        let Some(before) = old.providers.iter().find(|o| o.key() == pkey) else {
+        let Some(before) = old.providers.iter().find(|o| same_account(o, p)) else {
             continue;
         };
         for b in &p.bars {
@@ -157,12 +178,16 @@ pub fn crossings(
             if b.used_percent.is_finite()
                 && thresholds.iter().any(|&t| base < t && b.used_percent >= t)
             {
-                let what = if b.used_percent >= 100.0 {
-                    "used up".to_string()
+                if b.used_percent >= 100.0 {
+                    out.push(format!("{} {}: used up", p.alert_label(), b.label));
                 } else {
-                    format!("{}% used", format_percent(b.used_percent))
-                };
-                out.push(format!("{} {}: {what}", p.alert_label(), b.label));
+                    out.push(format!(
+                        "{} {}: {}% used",
+                        p.alert_label(),
+                        b.label,
+                        format_percent(b.used_percent)
+                    ));
+                }
             }
         }
     }
@@ -171,47 +196,52 @@ pub fn crossings(
 
 /// Readable copy of a single provider card.
 pub fn provider_summary(p: &ProviderSnapshot, now: DateTime<Utc>) -> String {
-    let mut out = String::new();
-    let mut head = p.display_name().to_owned();
+    let mut out = String::with_capacity(160);
+    write_provider_summary(&mut out, p, now);
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn write_provider_summary(out: &mut String, p: &ProviderSnapshot, now: DateTime<Utc>) {
+    use std::fmt::Write;
+    out.push_str(p.display_name());
     if let Some(plan) = non_empty(p.plan.as_deref()) {
-        head.push_str(&format!(" ({plan})"));
+        let _ = write!(out, " ({plan})");
     }
     if p.status == ProviderStatus::Stale {
-        head.push_str(" [cached]");
+        out.push_str(" [cached]");
     }
     if p.status == ProviderStatus::RateLimited {
-        head.push_str(" [limit hit]");
+        out.push_str(" [limit hit]");
     }
-    out.push_str(&head);
     out.push('\n');
     if let Some(badge) = non_empty(p.badge.as_deref()) {
-        out.push_str(&format!("  {badge}\n"));
+        let _ = writeln!(out, "  {badge}");
     }
     for b in &p.bars {
-        let mut line = format!("  {}: {}% used", b.label, format_percent(b.used_percent));
+        let _ = write!(out, "  {}: {}% used", b.label, format_percent(b.used_percent));
         if let Some(d) = non_empty(b.detail.as_deref()) {
-            line.push_str(&format!(" ({d})"));
+            let _ = write!(out, " ({d})");
         }
         if let Some(r) = b.resets_at {
-            line.push_str(&format!(", resets in {}", format_reset_countdown(r, now)));
+            let _ = write!(out, ", resets in {}", format_reset_countdown(r, now));
         }
-        out.push_str(&line);
         out.push('\n');
     }
     if let Some(note) = non_empty(p.note.as_deref()) {
-        out.push_str(&format!("  {note}\n"));
+        let _ = writeln!(out, "  {note}");
     }
     if let Some(t) = &p.local_tokens {
         if t.has_any() {
-            out.push_str(&format!(
-                "  Tokens: {} today, {} in 7d, {} in 30d\n",
+            let _ = writeln!(
+                out,
+                "  Tokens: {} today, {} in 7d, {} in 30d",
                 format_tokens(t.today_tokens),
                 format_tokens(t.week_tokens),
                 format_tokens(t.month_tokens),
-            ));
+            );
         }
     }
-    out.trim_end().to_string()
 }
 
 /// Readable copy of everything on screen, for pasting into a chat or note.
@@ -221,8 +251,11 @@ pub fn summary(
     hidden_accounts: &HashSet<String>,
     now: DateTime<Utc>,
 ) -> String {
-    let mut out = format!(
-        "AI usage, {}\n",
+    use std::fmt::Write;
+    let mut out = String::with_capacity(report.providers.len() * 140 + 96);
+    let _ = writeln!(
+        out,
+        "AI usage, {}",
         now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p")
     );
     let mut total_today = 0u64;
@@ -236,8 +269,7 @@ pub fn summary(
         .filter(|p| shown(p, hidden, hidden_accounts))
     {
         out.push('\n');
-        out.push_str(&provider_summary(p, now));
-        out.push('\n');
+        write_provider_summary(&mut out, p, now);
         if let Some(t) = &p.local_tokens {
             if t.has_any() {
                 total_today = total_today.saturating_add(t.today_tokens);
@@ -248,14 +280,16 @@ pub fn summary(
         }
     }
     if token_providers >= 2 {
-        out.push_str(&format!(
-            "\nTotal tokens: {} today, {} in 7d, {} in 30d\n",
+        let _ = writeln!(
+            out,
+            "\nTotal tokens: {} today, {} in 7d, {} in 30d",
             format_tokens(total_today),
             format_tokens(total_week),
             format_tokens(total_month),
-        ));
+        );
     }
-    out.trim_end().to_string()
+    out.truncate(out.trim_end().len());
+    out
 }
 
 fn is_active_status(status: ProviderStatus) -> bool {
@@ -276,25 +310,40 @@ fn status_tag(status: ProviderStatus) -> &'static str {
     }
 }
 
-fn provider_display_label(p: &ProviderSnapshot) -> String {
+fn provider_display_label(p: &ProviderSnapshot) -> std::borrow::Cow<'_, str> {
     if let Some(name) = &p.nickname {
-        return format!("{} ({name})", p.id.display_name());
+        return std::borrow::Cow::Owned(format!("{} ({name})", p.id.display_name()));
     }
     match non_empty(p.account_label.as_deref()) {
         Some(lbl)
             if !lbl.eq_ignore_ascii_case(&p.name)
-                && !lbl
-                    .to_lowercase()
-                    .contains(&p.id.short_name().to_lowercase()) =>
+                && !contains_icase_raw(lbl, p.id.short_name()) =>
         {
-            format!("{} ({lbl})", p.name)
+            std::borrow::Cow::Owned(format!("{} ({lbl})", p.name))
         }
-        Some(lbl) => lbl.to_string(),
-        None => p.name.clone(),
+        Some(lbl) => std::borrow::Cow::Borrowed(lbl),
+        None => std::borrow::Cow::Borrowed(&p.name),
     }
 }
 
-fn ascii_progress_bar(used_percent: f64, width: usize) -> String {
+fn contains_icase_raw(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        return nb.len() <= hb.len()
+            && hb
+                .windows(nb.len())
+                .any(|w| w.iter().zip(nb).all(|(a, b)| a.eq_ignore_ascii_case(b)));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn write_ascii_progress_bar(out: &mut String, used_percent: f64, width: usize) {
+    const HASHES: &str = "########################";
+    const DASHES: &str = "------------------------";
     let pct = if used_percent.is_nan() {
         0.0
     } else {
@@ -302,25 +351,23 @@ fn ascii_progress_bar(used_percent: f64, width: usize) -> String {
     };
     let filled = ((pct / 100.0) * width as f64).round() as usize;
     let filled = filled.min(width);
-    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
-}
-
-fn pad_right(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width {
-        s.to_string()
+    let rem = width - filled;
+    out.push('[');
+    if filled <= HASHES.len() {
+        out.push_str(&HASHES[..filled]);
     } else {
-        format!("{s}{}", " ".repeat(width - len))
+        for _ in 0..filled {
+            out.push('#');
+        }
     }
-}
-
-fn pad_left(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width {
-        s.to_string()
+    if rem <= DASHES.len() {
+        out.push_str(&DASHES[..rem]);
     } else {
-        format!("{}{s}", " ".repeat(width - len))
+        for _ in 0..rem {
+            out.push('-');
+        }
     }
+    out.push(']');
 }
 
 fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
@@ -355,6 +402,7 @@ pub(crate) fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
 }
 
 /// Filter a usage report by case-insensitive substring match on provider id, display name, or account label.
+#[cfg(test)]
 pub fn filter_report_by_provider(report: &UsageReport, query: &str) -> UsageReport {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -384,25 +432,27 @@ pub fn history_for_query(report: &UsageReport, query: Option<&str>, n: usize) ->
     let matched: Vec<_> = report
         .providers
         .iter()
-        .filter(|p| matches_provider(p, &q) || p.key().to_lowercase().contains(&q))
+        .filter(|p| matches_provider(p, &q) || p.with_key(|k| contains_icase(k, &q)))
         .collect();
     let days: Vec<_> = recent
         .iter()
-        .map(|(date, _)| {
+        .map(|&(date, _)| {
             let sum = matched
                 .iter()
-                .filter_map(|p| p.daily_tokens.iter().find(|(day, _)| day == date))
-                .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
-            (date.clone(), sum)
+                .filter_map(|p| p.daily_tokens.iter().find(|&&(day, _)| day == date))
+                .fold(0u64, |sum, &(_, n)| sum.saturating_add(n));
+            (date, sum)
         })
         .collect();
     format_history_report(&days, Some(query))
 }
 
-fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String {
+fn format_history_report(days: &[(chrono::NaiveDate, u64)], query: Option<&str>) -> String {
     use std::fmt::Write;
+    const HASHES: &str = "########################";
     let n = days.len();
-    let mut out = format!("Daily tokens ({n} day{})", if n == 1 { "" } else { "s" });
+    let mut out = String::with_capacity(n * 48 + 96);
+    let _ = write!(out, "Daily tokens ({n} day{})", if n == 1 { "" } else { "s" });
     if let Some(query) = query {
         out.push_str(" - ");
         out.extend(query.chars().filter(|c| !c.is_control()));
@@ -410,26 +460,28 @@ fn format_history_report(days: &[(String, u64)], query: Option<&str>) -> String 
     out.push('\n');
     let max = days.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
     let mut total = 0u128;
-    for (date, tokens) in days {
-        total += u128::from(*tokens);
-        let width = (u128::from(*tokens) * 24).div_ceil(u128::from(max)) as usize;
-        writeln!(
+    for &(date, tokens) in days {
+        total += u128::from(tokens);
+        let width = ((u128::from(tokens) * 24).div_ceil(u128::from(max)) as usize).min(24);
+        let _ = writeln!(
             out,
             "{date}  {:<24}  {}",
-            "#".repeat(width),
-            format_tokens(*tokens)
-        )
-        .unwrap();
+            &HASHES[..width],
+            format_tokens(tokens)
+        );
     }
     let average = total.checked_div(days.len() as u128).unwrap_or(0);
-    write!(out, "{n}-day total: {total}  |  Daily average: {average}").unwrap();
+    let _ = write!(out, "{n}-day total: {total}  |  Daily average: {average}");
     out
 }
 
 fn save_csv_to_user_dir(prefix: &str, csv: &str) -> std::io::Result<String> {
     let now = Local::now();
     let mut error = std::io::Error::other("Downloads and Desktop unavailable");
-    for dir in [dirs::download_dir(), dirs::desktop_dir()]
+    for dir in [
+        crate::win_util::download_dir(),
+        crate::win_util::desktop_dir(),
+    ]
         .into_iter()
         .flatten()
     {
@@ -485,34 +537,43 @@ fn write_csv_file(
     Ok(name)
 }
 
-fn csv_safe_text(field: &str) -> std::borrow::Cow<'_, str> {
+fn push_csv_field(out: &mut String, field: &str, neutralize: bool) {
     let starts_formula = |s: &str| {
         matches!(
             s.as_bytes().first(),
             Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
         )
     };
-    if starts_formula(field) || starts_formula(field.trim_start()) {
-        std::borrow::Cow::Owned(format!("'{field}"))
+    let needs_prefix = neutralize && (starts_formula(field) || starts_formula(field.trim_start()));
+    let needs_quote = field.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
+    if needs_quote {
+        out.push('"');
+        if needs_prefix {
+            out.push('\'');
+        }
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
     } else {
-        std::borrow::Cow::Borrowed(field)
+        if needs_prefix {
+            out.push('\'');
+        }
+        out.push_str(field);
     }
 }
 
 /// Export one row per account. Primary quota is the provider's first ordered bar.
 pub fn format_csv_report(report: &UsageReport) -> String {
-    let mut out = String::from("provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens\r\n");
+    use std::fmt::Write;
+    let mut out = String::with_capacity(report.providers.len() * 120 + 110);
+    out.push_str("provider_id,provider,account,status,primary_pct,primary_resets_at,balance,today_tokens,week_tokens,month_tokens\r\n");
     for p in &report.providers {
         let primary = p.bars.first();
-        let pct = primary
-            .map(|b| b.used_percent)
-            .filter(|v| v.is_finite())
-            .map(|v| v.to_string());
-        let reset = primary.and_then(|b| b.resets_at).map(|dt| dt.to_rfc3339());
-        let tokens = p.local_tokens.as_ref();
-        let today = tokens.map(|t| t.today_tokens.to_string());
-        let week = tokens.map(|t| t.week_tokens.to_string());
-        let month = tokens.map(|t| t.month_tokens.to_string());
         let balance = match p.id {
             ProviderId::OpenRouter => p.badge.as_deref().filter(|s| !s.ends_with(" spent")),
             ProviderId::DeepSeek
@@ -527,43 +588,47 @@ pub fn format_csv_report(report: &UsageReport) -> String {
             | ProviderId::Cline => p.badge.as_deref(),
             _ => None,
         };
-        let fields = [
-            p.id.as_str(),
+        push_csv_field(&mut out, p.id.as_str(), false);
+        out.push(',');
+        push_csv_field(
+            &mut out,
             if p.nickname.is_some() {
                 p.id.display_name()
             } else {
                 &p.name
             },
+            true,
+        );
+        out.push(',');
+        push_csv_field(
+            &mut out,
             p.nickname
                 .as_deref()
                 .or(p.account_label.as_deref())
                 .filter(|label| !label.trim().is_empty())
                 .or(p.account_id.as_deref())
                 .unwrap_or(""),
-            status_tag(p.status),
-            pct.as_deref().unwrap_or(""),
-            reset.as_deref().unwrap_or(""),
-            balance.unwrap_or(""),
-            today.as_deref().unwrap_or(""),
-            week.as_deref().unwrap_or(""),
-            month.as_deref().unwrap_or(""),
-        ];
-        for (index, raw_field) in fields.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            let field = if matches!(index, 1 | 2 | 6) {
-                csv_safe_text(raw_field)
-            } else {
-                std::borrow::Cow::Borrowed(*raw_field)
-            };
-            if field.contains([',', '"', '\r', '\n']) {
-                out.push('"');
-                out.push_str(&field.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(&field);
-            }
+            true,
+        );
+        out.push(',');
+        out.push_str(status_tag(p.status));
+        out.push(',');
+        if let Some(v) = primary.map(|b| b.used_percent).filter(|v| v.is_finite()) {
+            let _ = write!(out, "{v}");
+        }
+        out.push(',');
+        if let Some(dt) = primary.and_then(|b| b.resets_at) {
+            let _ = write!(out, "{}", dt.to_rfc3339());
+        }
+        out.push(',');
+        if let Some(bal) = balance {
+            push_csv_field(&mut out, bal, true);
+        }
+        out.push(',');
+        if let Some(t) = p.local_tokens.as_ref() {
+            let _ = write!(out, "{},{},{}", t.today_tokens, t.week_tokens, t.month_tokens);
+        } else {
+            out.push_str(",,");
         }
         out.push_str("\r\n");
     }
@@ -571,6 +636,7 @@ pub fn format_csv_report(report: &UsageReport) -> String {
 }
 
 pub fn format_cli_resets(report: &UsageReport, now: DateTime<Utc>) -> String {
+    use std::fmt::Write;
     let mut resets = Vec::new();
     for p in report
         .providers
@@ -588,7 +654,8 @@ pub fn format_cli_resets(report: &UsageReport, now: DateTime<Utc>) -> String {
     }
     resets.sort_by_key(|row| row.0);
     let today = now.with_timezone(&Local).date_naive();
-    let mut out = String::from("Upcoming quota resets · local time");
+    let mut out = String::with_capacity(resets.len() * 80 + 48);
+    out.push_str("Upcoming quota resets · local time");
     for (at, p, bar) in resets {
         let local = at.with_timezone(&Local);
         let clock = local.format(if local.date_naive() == today {
@@ -601,14 +668,15 @@ pub fn format_cli_resets(report: &UsageReport, now: DateTime<Utc>) -> String {
         } else {
             format_reset_countdown(at, now)
         };
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n  in {countdown:<8}  {clock:<16}  {} · {} · {}% used",
             provider_display_label(p),
             bar.label,
             format_percent(bar.used_percent)
-        ));
+        );
         if let Some(pace) = bar.pace_label(p.id, now) {
-            out.push_str(&format!(" ({pace})"));
+            let _ = write!(out, " ({pace})");
         }
     }
     out
@@ -616,10 +684,12 @@ pub fn format_cli_resets(report: &UsageReport, now: DateTime<Utc>) -> String {
 
 /// Compact plain-text CLI summary of active providers, tightest bars, balances, and token totals.
 pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bool) -> String {
-    let active: Vec<&ProviderSnapshot> = report
+    use std::fmt::Write;
+    let active: Vec<(&ProviderSnapshot, Option<&UsageBar>)> = report
         .providers
         .iter()
         .filter(|p| hot_only || is_active_status(p.status))
+        .map(|p| (p, tightest(p)))
         .collect();
 
     let stamp = now.with_timezone(&Local).format("%b %-d, %Y %-I:%M %p");
@@ -634,55 +704,47 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bo
 
     let label_width = active
         .iter()
-        .filter_map(|p| tightest(p))
+        .filter_map(|(_, b)| *b)
         .map(|b| b.label.chars().count())
         .max()
         .unwrap_or(8)
         .clamp(8, 22);
 
     let kind = if hot_only { "hot" } else { "active" };
-    let mut out = format!("Hoversage Summary · {stamp} ({} {kind})\n", active.len());
+    let mut out = String::with_capacity(active.len() * 140 + 96);
+    let _ = writeln!(out, "Hoversage Summary · {stamp} ({} {kind})", active.len());
     let mut total_today = 0u64;
     let mut total_week = 0u64;
     let mut total_month = 0u64;
     let mut has_any_tokens = false;
 
-    for p in &active {
+    for &(p, bar) in &active {
         out.push('\n');
-        let mut head = provider_display_label(p);
+        out.push_str(&provider_display_label(p));
         if let Some(plan) = non_empty(p.plan.as_deref()) {
-            head.push_str(&format!(" ({plan})"));
+            let _ = write!(out, " ({plan})");
         }
-        head.push_str(&format!(" [{}]", status_tag(p.status)));
+        let _ = write!(out, " [{}]", status_tag(p.status));
         if let Some(badge) = non_empty(p.badge.as_deref()) {
-            head.push_str(&format!(" · {badge}"));
+            let _ = write!(out, " · {badge}");
         }
-        out.push_str(&head);
         out.push('\n');
 
-        if let Some(bar) = tightest(p) {
-            let gauge = ascii_progress_bar(bar.used_percent, 10);
-            let pct = format_percent(bar.used_percent);
-            let mut line = format!(
-                "  {}  {gauge}  {:>3}% used",
-                pad_right(&bar.label, label_width),
-                pct
-            );
+        if let Some(bar) = bar {
+            let _ = write!(out, "  {:<label_width$}  ", bar.label);
+            write_ascii_progress_bar(&mut out, bar.used_percent, 10);
+            let _ = write!(out, "  {:>3}% used", format_percent(bar.used_percent));
             if let Some(detail) = non_empty(bar.detail.as_deref()) {
-                line.push_str(&format!("  ({detail})"));
+                let _ = write!(out, "  ({detail})");
             }
             if let Some(resets_at) = bar.resets_at {
-                line.push_str(&format!(
-                    "  resets in {}",
-                    format_reset_countdown(resets_at, now)
-                ));
+                let _ = write!(out, "  resets in {}", format_reset_countdown(resets_at, now));
             }
             if is_hot_bar(bar) {
                 if let Some(eta) = bar.pace_label(p.id, now) {
-                    line.push_str(&format!(" ({eta})"));
+                    let _ = write!(out, " ({eta})");
                 }
             }
-            out.push_str(&line);
             out.push('\n');
         }
 
@@ -690,7 +752,7 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bo
             || p.status != ProviderStatus::Connected
         {
             if let Some(note) = non_empty(p.note.as_deref()) {
-                out.push_str(&format!("  {note}\n"));
+                let _ = writeln!(out, "  {note}");
             }
         }
 
@@ -700,26 +762,29 @@ pub fn format_cli_summary(report: &UsageReport, now: DateTime<Utc>, hot_only: bo
                 total_today = total_today.saturating_add(t.today_tokens);
                 total_week = total_week.saturating_add(t.week_tokens);
                 total_month = total_month.saturating_add(t.month_tokens);
-                out.push_str(&format!(
-                    "  Tokens: {} today · {} 7d · {} 30d\n",
+                let _ = writeln!(
+                    out,
+                    "  Tokens: {} today · {} 7d · {} 30d",
                     format_tokens(t.today_tokens),
                     format_tokens(t.week_tokens),
                     format_tokens(t.month_tokens),
-                ));
+                );
             }
         }
     }
 
     if has_any_tokens {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\nTotal tokens: {} today · {} 7d · {} 30d",
             format_tokens(total_today),
             format_tokens(total_week),
             format_tokens(total_month),
-        ));
+        );
     }
 
-    out.trim_end().to_string()
+    out.truncate(out.trim_end().len());
+    out
 }
 
 pub fn format_share(value: u64, total: u64) -> String {
@@ -736,19 +801,20 @@ pub fn format_share(value: u64, total: u64) -> String {
 
 /// Plain-text token-consumption breakdown table across providers with local token data.
 pub fn format_cli_tokens(report: &UsageReport) -> String {
-    struct TokenRow {
-        label: String,
+    use std::fmt::Write;
+    struct TokenRow<'a> {
+        label: std::borrow::Cow<'a, str>,
         tokens: TokenSummary,
     }
 
-    let mut rows: Vec<TokenRow> = report
+    let mut rows: Vec<TokenRow<'_>> = report
         .providers
         .iter()
         .filter_map(|p| {
-            let t = p.local_tokens.as_ref().filter(|t| t.has_any())?;
+            let t = p.local_tokens.filter(|t| t.has_any())?;
             Some(TokenRow {
                 label: provider_display_label(p),
-                tokens: t.clone(),
+                tokens: t,
             })
         })
         .collect();
@@ -783,8 +849,8 @@ pub fn format_cli_tokens(report: &UsageReport) -> String {
         grand_today
     };
 
-    let formatted: Vec<(String, String, String, String, String)> = rows
-        .iter()
+    let formatted: Vec<(std::borrow::Cow<'_, str>, String, String, String, String)> = rows
+        .into_iter()
         .map(|r| {
             let share_num = if grand_month > 0 {
                 r.tokens.month_tokens
@@ -794,7 +860,7 @@ pub fn format_cli_tokens(report: &UsageReport) -> String {
                 r.tokens.today_tokens
             };
             (
-                r.label.clone(),
+                r.label,
                 format_tokens(r.tokens.today_tokens),
                 format_tokens(r.tokens.week_tokens),
                 format_tokens(r.tokens.month_tokens),
@@ -804,86 +870,57 @@ pub fn format_cli_tokens(report: &UsageReport) -> String {
         .collect();
 
     let total_row = (
-        "Total".to_string(),
+        "Total",
         format_tokens(grand_today),
         format_tokens(grand_week),
         format_tokens(grand_month),
         format_share(share_denom, share_denom),
     );
 
-    let name_w = formatted
-        .iter()
-        .map(|r| r.0.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Provider".len())
-        .max(total_row.0.len());
-    let today_w = formatted
-        .iter()
-        .map(|r| r.1.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Today".len())
-        .max(total_row.1.len());
-    let week_w = formatted
-        .iter()
-        .map(|r| r.2.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("7d".len())
-        .max(total_row.2.len());
-    let month_w = formatted
-        .iter()
-        .map(|r| r.3.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("30d".len())
-        .max(total_row.3.len());
-    let share_w = formatted
-        .iter()
-        .map(|r| r.4.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Share".len())
-        .max(total_row.4.len());
-
-    let header = format!(
-        "{}  {}  {}  {}  {}",
-        pad_right("Provider", name_w),
-        pad_left("Today", today_w),
-        pad_left("7d", week_w),
-        pad_left("30d", month_w),
-        pad_left("Share", share_w),
+    let (mut name_w, mut today_w, mut week_w, mut month_w, mut share_w) = (
+        "Provider".len().max(total_row.0.len()),
+        "Today".len().max(total_row.1.len()),
+        "7d".len().max(total_row.2.len()),
+        "30d".len().max(total_row.3.len()),
+        "Share".len().max(total_row.4.len()),
     );
-    let divider = "-".repeat(header.chars().count());
+    for (n, t, w, m, s) in &formatted {
+        name_w = name_w.max(n.chars().count());
+        today_w = today_w.max(t.len());
+        week_w = week_w.max(w.len());
+        month_w = month_w.max(m.len());
+        share_w = share_w.max(s.len());
+    }
 
-    let mut out = String::from("Token Usage Breakdown\n");
-    out.push_str(&header);
-    out.push('\n');
-    out.push_str(&divider);
+    let div_len = name_w + today_w + week_w + month_w + share_w + 8;
+    let mut out = String::with_capacity((formatted.len() + 5) * (div_len + 2));
+    out.push_str("Token Usage Breakdown\n");
+    let _ = writeln!(
+        out,
+        "{:<name_w$}  {:>today_w$}  {:>week_w$}  {:>month_w$}  {:>share_w$}",
+        "Provider", "Today", "7d", "30d", "Share"
+    );
+    for _ in 0..div_len {
+        out.push('-');
+    }
     out.push('\n');
 
     for (name, today, week, month, share) in &formatted {
-        out.push_str(&format!(
-            "{}  {}  {}  {}  {}\n",
-            pad_right(name, name_w),
-            pad_left(today, today_w),
-            pad_left(week, week_w),
-            pad_left(month, month_w),
-            pad_left(share, share_w),
-        ));
+        let _ = writeln!(
+            out,
+            "{name:<name_w$}  {today:>today_w$}  {week:>week_w$}  {month:>month_w$}  {share:>share_w$}"
+        );
     }
 
-    out.push_str(&divider);
+    for _ in 0..div_len {
+        out.push('-');
+    }
     out.push('\n');
-    out.push_str(&format!(
-        "{}  {}  {}  {}  {}",
-        pad_right(&total_row.0, name_w),
-        pad_left(&total_row.1, today_w),
-        pad_left(&total_row.2, week_w),
-        pad_left(&total_row.3, month_w),
-        pad_left(&total_row.4, share_w),
-    ));
+    let _ = write!(
+        out,
+        "{:<name_w$}  {:>today_w$}  {:>week_w$}  {:>month_w$}  {:>share_w$}",
+        total_row.0, total_row.1, total_row.2, total_row.3, total_row.4
+    );
 
     out
 }
@@ -930,8 +967,9 @@ mod tests {
 
     #[test]
     fn history_sums_only_matching_accounts_by_date() {
+        let d = |day: u32| chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
         let mut all = report(vec![]);
-        all.daily_tokens = (1..=7).map(|i| (format!("2026-01-0{i}"), 999)).collect();
+        all.daily_tokens = (1..=7).map(|i| (d(i), 999)).collect();
         for (id, key, amount) in [
             (ProviderId::Claude, "work", 4),
             (ProviderId::Claude, "home", 9),
@@ -939,7 +977,7 @@ mod tests {
         ] {
             let mut p = snap(id, ProviderStatus::Connected, &[]);
             p.account_id = Some(key.into());
-            p.daily_tokens = vec![("2026-01-07".into(), amount), ("2026-01-01".into(), 1)];
+            p.daily_tokens = vec![(d(7), amount), (d(1), 1)];
             all.providers.push(p);
         }
         for (query, total) in [("cLaUdE", 15), ("work", 5), ("none", 0)] {
@@ -953,7 +991,8 @@ mod tests {
 
     #[test]
     fn history_chart_scales_bars_and_counts_missing_days_in_average() {
-        let days = [0, 1, 0, 1200, 0, 0, 2].map(|v| ("2026-01-01".to_string(), v));
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let days = [0, 1, 0, 1200, 0, 0, 2].map(|v| (day, v));
         let chart = format_history_report(&days, None);
         assert!(chart.is_ascii());
         let lines: Vec<_> = chart.lines().collect();
@@ -999,7 +1038,9 @@ mod tests {
             .and_local_timezone(Local)
             .unwrap()
             .to_utc();
-        report.daily_tokens.push(("2028-02-29".into(), 312_456_789));
+        report
+            .daily_tokens
+            .push((chrono::NaiveDate::from_ymd_opt(2028, 2, 29).unwrap(), 312_456_789));
         let csv = format_history_csv(&report);
         assert_eq!(csv.lines().count(), 31);
         assert!(csv.starts_with("date,total_tokens\r\n2028-02-01,0\r\n"));

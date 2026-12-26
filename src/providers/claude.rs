@@ -1,5 +1,7 @@
 use super::*;
 use chrono::{Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -7,23 +9,119 @@ use std::time::Instant;
 
 const MAX_HTTP_BODY: u64 = 2 * 1024 * 1024;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct FileCounts {
     daily_tokens: HashMap<NaiveDate, u64>,
     daily_sessions: HashMap<NaiveDate, HashSet<String>>,
+    #[serde(default)]
+    seen_ids: HashMap<u64, u64>,
 }
 
 static FILE_CACHE: logs::LogCache<FileCounts> = logs::LogCache::new();
 
-fn parse_claude_log(path: &Path) -> Option<FileCounts> {
-    let mut counts = Counts::default();
-    let session = path.to_string_lossy().into_owned();
-    let ok = logs::scan(path, "\"usage\"", |v| counts.record(&v, &session));
-    ok.then_some(counts.file)
+pub(super) fn persist_scan_cache() {
+    FILE_CACHE.persist_disk_if_dirty("claude_v1");
 }
 
-fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
-    let all_counts = FILE_CACHE.collect(&[root.to_path_buf()], 3, |_| true, parse_claude_log);
+#[derive(Deserialize)]
+struct ClaudeRow<'a> {
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(rename = "sessionId", borrow)]
+    session_id: Option<Cow<'a, str>>,
+    message: Option<ClaudeMsg<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMsg<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    usage: Option<ClaudeUsage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+}
+
+fn record_claude_row(
+    file_counts: &mut FileCounts,
+    row: ClaudeRow<'_>,
+    file_fallback: &str,
+    days: &logs::LocalDayTable,
+) {
+    let Some(msg) = row.message else {
+        return;
+    };
+    let Some(usage) = msg.usage else {
+        return;
+    };
+    let total = usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.output_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
+    if total == 0 {
+        return;
+    }
+    let Some(ts_str) = row.timestamp.as_deref() else {
+        return;
+    };
+    let Some(ts_secs) = logs::parse_rfc3339_utc_secs(ts_str) else {
+        return;
+    };
+    let mut delta = total;
+    if let Some(id) = msg.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let key = logs::fnv1a64(id.as_bytes());
+        let max = file_counts.seen_ids.entry(key).or_default();
+        delta = total.saturating_sub(*max);
+        *max = (*max).max(total);
+    }
+    if delta == 0 {
+        return;
+    }
+    let day = days.date_for_utc_secs(ts_secs);
+    let entry = file_counts.daily_tokens.entry(day).or_default();
+    *entry = entry.saturating_add(delta);
+    let sid = row
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(file_fallback);
+    let set = file_counts.daily_sessions.entry(day).or_default();
+    if !set.contains(sid) {
+        set.insert(sid.to_owned());
+    }
+}
+
+fn update_claude_log(
+    path: &Path,
+    start_offset: u64,
+    file_counts: &mut FileCounts,
+    days: &logs::LocalDayTable,
+) -> Option<u64> {
+    let session = path.to_string_lossy();
+    logs::scan_lines_from(path, start_offset, "\"usage\"", |slice| {
+        if let Ok(row) = serde_json::from_slice::<ClaudeRow<'_>>(slice) {
+            record_claude_row(file_counts, row, &session, days);
+        }
+    })
+}
+
+pub(super) fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
+    let days = logs::LocalDayTable::for_today(today);
+    let all_counts = FILE_CACHE.collect_incremental(
+        Some("claude_v1"),
+        &[root.to_path_buf()],
+        3,
+        |_, _| false,
+        |_| true,
+        |path, offset, state| update_claude_log(path, offset, state, &days),
+    );
     let mut summary = TokenSummary::default();
     let mut today_sessions = HashSet::new();
     for fc in &all_counts {
@@ -36,6 +134,75 @@ fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
     }
     summary.today_sessions = u32::try_from(today_sessions.len()).unwrap_or(u32::MAX);
     summary
+}
+
+pub(super) fn fetch_local_tokens_only(
+    home: &Path,
+    skip_accounts: &HashSet<String>,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Vec<(ProviderSnapshot, bool)> {
+    let (profiles, primary_name) = t3::discover_profiles_with_primary(
+        home,
+        &["claudeAgent", "claude"],
+        &["claudeAgent", "claude"],
+        "claudeAgent",
+    );
+    let mut targets = t3::account_targets(
+        ProviderId::Claude,
+        home.join(".claude"),
+        profiles.into_iter(),
+        skip_accounts,
+        aliases,
+        claude_creds_dir,
+        |dir| {
+            let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
+            string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
+        },
+    );
+    if targets.len() > 1 {
+        if let Some((default, _)) = targets.first_mut() {
+            if default.account_id.is_none() && default.account_label.is_none() {
+                if let Some(label) = primary_name {
+                    default.name = label.clone();
+                    default.account_label = Some(label);
+                }
+            }
+        }
+    }
+    let today = Local::now().date_naive();
+    if targets.len() <= 1 {
+        return targets
+            .into_iter()
+            .map(|(mut row, path)| {
+                if let Some(dir) = path {
+                    let tok = scan_claude_logs(&dir.join("projects"), today);
+                    if tok.has_any() {
+                        row.local_tokens = Some(tok);
+                        row.status = ProviderStatus::Connected;
+                    }
+                }
+                (row, false)
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(mut row, path)| {
+                scope.spawn(move || {
+                    if let Some(dir) = path {
+                        let tok = scan_claude_logs(&dir.join("projects"), today);
+                        if tok.has_any() {
+                            row.local_tokens = Some(tok);
+                            row.status = ProviderStatus::Connected;
+                        }
+                    }
+                    (row, false)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 fn claude_creds_dir(profile_dir: &Path) -> Option<PathBuf> {
@@ -96,13 +263,12 @@ fn parse_retry_after_at(raw: &str, now: DateTime<Utc>) -> Option<u64> {
 }
 
 fn claude_response(
-    r: std::result::Result<ureq::Response, ureq::Error>,
+    r: std::result::Result<http::Response, http::Error>,
     now: DateTime<Utc>,
 ) -> std::result::Result<Value, (&'static str, Option<u64>)> {
-    use std::io::Read;
     let r = r.map_err(|err| match err {
-        ureq::Error::Status(401 | 403, _) => ("Account access denied", None),
-        ureq::Error::Status(429, resp) => (
+        http::Error::Status(401 | 403, _) => ("Account access denied", None),
+        http::Error::Status(429, resp) => (
             "Too many requests",
             resp.header("retry-after")
                 .and_then(|v| parse_retry_after_at(v, now)),
@@ -112,15 +278,11 @@ fn claude_response(
     if !(200..300).contains(&r.status()) {
         return Err(("Usage service unavailable", None));
     }
-    let mut body = Vec::new();
-    r.into_reader()
-        .take(MAX_HTTP_BODY + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| (INVALID, None))?;
+    let body = r.body();
     if body.len() as u64 > MAX_HTTP_BODY {
         return Err((INVALID, None));
     }
-    serde_json::from_slice(&body).map_err(|_| (INVALID, None))
+    serde_json::from_slice(body).map_err(|_| (INVALID, None))
 }
 
 fn is_token_expired(oauth: &Value, now: DateTime<Utc>) -> bool {
@@ -195,7 +357,7 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
     };
     s.plan = parse_plan(oauth);
     let today = Local::now().date_naive();
-    s.local_tokens = Some(scan_claude_logs(&claude_dir.join("projects"), today));
+    let projects_dir = claude_dir.join("projects");
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
     let now = Utc::now();
@@ -207,23 +369,31 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
                 s.plan = plan;
             }
         } else {
+            s.local_tokens = Some(scan_claude_logs(&projects_dir, today));
             return Err(EXPIRED);
         }
     }
     // Back off per account after a rate limit: 5, 10, 20, then 30 minutes (or Retry-After).
     let key = s.key();
     let backoff_lock = BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
-    {
+    let rate_limited = {
         let backoff = backoff_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if backoff
+        backoff
             .get(&key)
             .and_then(|(until, _)| *until)
             .is_some_and(|until| Instant::now() < until)
-        {
-            return Err("Too many requests");
-        }
+    };
+    if rate_limited {
+        s.local_tokens = Some(scan_claude_logs(&projects_dir, today));
+        return Err("Too many requests");
     }
-    let mut data = call_usage(a, &token, now);
+    // Overlap local JSONL log scan with the HTTPS usage request.
+    let (tok_summary, mut data) = std::thread::scope(|scope| {
+        let log_handle = scope.spawn(|| scan_claude_logs(&projects_dir, today));
+        let net_res = call_usage(a, &token, now);
+        (log_handle.join().unwrap_or_default(), net_res)
+    });
+    s.local_tokens = Some(tok_summary);
     if matches!(data, Err(("Account access denied", _))) {
         if let Some((fresh, plan)) = valid_fresh_token(&creds_path, &token, Utc::now()) {
             if plan.is_some() {
@@ -266,49 +436,20 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
 type BackoffMap = HashMap<String, (Option<Instant>, u32)>;
 static BACKOFF: OnceLock<Mutex<BackoffMap>> = OnceLock::new();
 
+#[cfg(test)]
 #[derive(Default)]
 struct Counts {
     file: FileCounts,
-    seen: HashMap<String, u64>,
 }
+#[cfg(test)]
 impl Counts {
     fn record(&mut self, row: &Value, file: &str) {
-        let Some(ts) = date(&row["timestamp"]) else {
-            return;
-        };
-        let usage = &row["message"]["usage"];
-        if !usage.is_object() {
-            return;
+        if let Ok(bytes) = serde_json::to_vec(row) {
+            if let Ok(parsed) = serde_json::from_slice::<ClaudeRow<'_>>(&bytes) {
+                let days = logs::LocalDayTable::new(Local::now().date_naive());
+                record_claude_row(&mut self.file, parsed, file, &days);
+            }
         }
-        let total = [
-            "input_tokens",
-            "output_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-        ]
-        .iter()
-        .filter_map(|k| usage[k].as_u64())
-        .fold(0, u64::saturating_add);
-        if total == 0 {
-            return;
-        }
-        let mut delta = total;
-        if let Some(id) = string(&row["message"]["id"]) {
-            let max = self.seen.entry(id.to_owned()).or_default();
-            delta = total.saturating_sub(*max);
-            *max = (*max).max(total);
-        }
-        if delta == 0 {
-            return;
-        }
-        let day = logs::local_date(ts);
-        let entry = self.file.daily_tokens.entry(day).or_default();
-        *entry = entry.saturating_add(delta);
-        self.file
-            .daily_sessions
-            .entry(day)
-            .or_default()
-            .insert(string(&row["sessionId"]).unwrap_or(file).into());
     }
 }
 fn parse(data: &Value, s: &mut ProviderSnapshot) -> Result<()> {
@@ -473,13 +614,13 @@ mod tests {
         );
         assert_eq!(c.file.daily_tokens[&logs::local_date(now)], 4);
 
-        let limited = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        let limited = http::Response::new(429, "Too Many Requests", "").unwrap();
         assert_eq!(
-            claude_response(Err(ureq::Error::Status(429, limited)), now),
+            claude_response(Err(http::Error::Status(429, limited)), now),
             Err(("Too many requests", None))
         );
         let big = "a".repeat((MAX_HTTP_BODY as usize) + 16);
-        let huge = ureq::Response::new(200, "OK", &big).unwrap();
+        let huge = http::Response::new(200, "OK", &big).unwrap();
         assert_eq!(claude_response(Ok(huge), now), Err((INVALID, None)));
     }
 
