@@ -428,8 +428,11 @@ pub fn loopback_tcp_listeners() -> Option<Vec<(u32, u16)>> {
         if rc != ERROR_INSUFFICIENT_BUFFER.0 && rc != NO_ERROR.0 {
             return None;
         }
-        let mut buf = vec![0u8; (size as usize).max(std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>())];
+        let min_bytes = (size as usize).max(std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>());
+        let mut buf: Vec<u32> = vec![0u32; min_bytes.div_ceil(4)];
         for _ in 0..3 {
+            let buf_bytes = buf.len() * 4;
+            size = u32::try_from(buf_bytes).ok()?;
             let rc = GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
                 &mut size,
@@ -442,11 +445,11 @@ pub fn loopback_tcp_listeners() -> Option<Vec<(u32, u16)>> {
                 let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
                 let count = table.dwNumEntries as usize;
                 let header_bytes = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-                let max_fit = buf.len().saturating_sub(header_bytes)
+                let max_fit = buf_bytes.saturating_sub(header_bytes)
                     / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
                 let n = count.min(max_fit);
                 let rows = std::slice::from_raw_parts(
-                    buf.as_ptr().add(header_bytes) as *const MIB_TCPROW_OWNER_PID,
+                    (buf.as_ptr() as *const u8).add(header_bytes) as *const MIB_TCPROW_OWNER_PID,
                     n,
                 );
                 let mut out = Vec::with_capacity(n);
@@ -461,7 +464,8 @@ pub fn loopback_tcp_listeners() -> Option<Vec<(u32, u16)>> {
                 return Some(out);
             }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 {
-                buf.resize((size as usize) + 4096, 0);
+                let next_bytes = (size as usize).saturating_add(4096);
+                buf.resize(next_bytes.div_ceil(4), 0);
             } else {
                 return None;
             }

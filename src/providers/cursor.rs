@@ -27,7 +27,14 @@ fn user_id(token: &str) -> Option<String> {
     .then(|| id.to_owned())
 }
 
+type CursorDbStamp = (
+    u64,
+    std::time::SystemTime,
+    Option<(u64, std::time::SystemTime)>,
+);
+
 struct CachedCursorAuth {
+    stamp: Option<CursorDbStamp>,
     token: String,
     user_id: String,
     fetched: Instant,
@@ -35,12 +42,29 @@ struct CachedCursorAuth {
 
 static CURSOR_AUTH_CACHE: OnceLock<Mutex<Option<CachedCursorAuth>>> = OnceLock::new();
 
+pub(super) fn clear_auth_cache() {
+    if let Some(lock) = CURSOR_AUTH_CACHE.get() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn cursor_db_stamp(db: &Path) -> Option<CursorDbStamp> {
+    let m = std::fs::metadata(db).ok()?;
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = std::fs::metadata(std::path::PathBuf::from(wal_os))
+        .ok()
+        .and_then(|wm| Some((wm.len(), wm.modified().ok()?)));
+    Some((m.len(), m.modified().ok()?, wal))
+}
+
 fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, String)>> {
+    let stamp = cursor_db_stamp(db);
     let lock = CURSOR_AUTH_CACHE.get_or_init(|| Mutex::new(None));
     if !force_reload {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.as_ref() {
-            if hit.fetched.elapsed() < Duration::from_secs(15 * 60) {
+            if hit.stamp == stamp && hit.fetched.elapsed() < Duration::from_secs(15 * 60) {
                 return Ok(Some((hit.token.clone(), hit.user_id.clone())));
             }
         }
@@ -57,6 +81,7 @@ fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, Str
     let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
     let id = user_id(token).ok_or("Invalid Cursor session")?;
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCursorAuth {
+        stamp,
         token: token.to_owned(),
         user_id: id.clone(),
         fetched: Instant::now(),

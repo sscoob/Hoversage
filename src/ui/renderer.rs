@@ -540,6 +540,40 @@ impl TextLayoutCache {
     }
 }
 
+#[derive(Default)]
+struct WidthCache {
+    cur: HashMap<usize, HashMap<String, f32>>,
+    prev: HashMap<usize, HashMap<String, f32>>,
+    cur_len: usize,
+}
+
+impl WidthCache {
+    const MAX_PER_GEN: usize = 512;
+
+    fn get(&mut self, fmt_key: usize, text: &str) -> Option<f32> {
+        if let Some(hit) = self.cur.get(&fmt_key).and_then(|m| m.get(text)).copied() {
+            return Some(hit);
+        }
+        let hit = self.prev.get_mut(&fmt_key)?.remove(text)?;
+        self.insert(fmt_key, text.to_owned(), hit);
+        Some(hit)
+    }
+
+    fn insert(&mut self, fmt_key: usize, text: String, width: f32) {
+        if self.cur_len >= Self::MAX_PER_GEN {
+            self.prev = std::mem::take(&mut self.cur);
+            self.cur_len = 0;
+        }
+        let bucket = self
+            .cur
+            .entry(fmt_key)
+            .or_insert_with(|| HashMap::with_capacity(64));
+        if bucket.insert(text, width).is_none() {
+            self.cur_len += 1;
+        }
+    }
+}
+
 pub struct D2dRenderer {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
@@ -554,8 +588,7 @@ pub struct D2dRenderer {
     dashboard_order: Option<Vec<usize>>,
     dashboard_today_tokens: Option<u64>,
     dashboard_header_stats: Option<(Option<f64>, usize)>,
-    width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
-    width_cache_prev: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    width_cache: RefCell<WidthCache>,
     layout_cache: RefCell<TextLayoutCache>,
     tail_cache: RefCell<Option<(String, u32, usize, f32)>>,
     utf16_buf: RefCell<Vec<u16>>,
@@ -874,8 +907,7 @@ impl D2dRenderer {
                 dashboard_order: None,
                 dashboard_today_tokens: None,
                 dashboard_header_stats: None,
-                width_cache: RefCell::new(HashMap::with_capacity(12)),
-                width_cache_prev: RefCell::new(HashMap::new()),
+                width_cache: RefCell::new(WidthCache::default()),
                 layout_cache: RefCell::new(TextLayoutCache::default()),
                 tail_cache: RefCell::new(None),
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
@@ -1734,7 +1766,14 @@ impl D2dRenderer {
                     ambient = true;
                 } else if state.config.ambient_motion {
                     let now = Utc::now();
-                    let mut needs_continuous = !state.config.show_provider_icons && has_connected;
+                    let visible_connected = visible.iter().any(|p| {
+                        matches!(
+                            p.status,
+                            ProviderStatus::Connected | ProviderStatus::RateLimited
+                        ) && card_bounds.iter().any(|(_, k)| *k == p.account_key())
+                    });
+                    let mut needs_continuous =
+                        !state.config.show_provider_icons && visible_connected;
                     let mut min_wait_secs = f32::INFINITY;
                     let cycle = 8.5f32;
                     for (idx, p) in visible.iter().enumerate() {
@@ -1756,6 +1795,13 @@ impl D2dRenderer {
                             {
                                 needs_continuous = true;
                                 break;
+                            }
+                            let target_fill = match state.config.percent_display {
+                                PercentDisplay::Used => bar.used_percent as f32 / 100.0,
+                                PercentDisplay::Remaining => bar.remaining_percent() as f32 / 100.0,
+                            };
+                            if !target_fill.is_finite() || target_fill <= 0.005 {
+                                continue;
                             }
                             let rem = (state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
                                 .rem_euclid(cycle);
@@ -3827,9 +3873,10 @@ impl D2dRenderer {
                             if let Some(sweep) = sweep_pos {
                                 // Horizontally clamp to `fill_rect` directly instead of PushAxisAlignedClip
                                 // to avoid splitting Direct2D GPU draw batches per animated bar.
+                                // Requiring width >= bar_h keeps the sheen strictly inside the rounded endcaps.
                                 let shine_l = (inner_l + sweep).max(fill_rect.left);
                                 let shine_r = (inner_l + sweep + 36.0).min(fill_rect.right);
-                                if shine_r > shine_l + 0.5 {
+                                if shine_r - shine_l >= bar_h {
                                     let shine = b.set_scratch(D2D1_COLOR_F {
                                         r: 1.0,
                                         g: 1.0,
@@ -4434,42 +4481,13 @@ impl D2dRenderer {
             return 0.0;
         }
         let fmt_key = fmt.as_raw() as usize;
-        if let Some(hit) = self
-            .width_cache
-            .borrow()
-            .get(&fmt_key)
-            .and_then(|m| m.get(text))
-            .copied()
-        {
-            return hit;
-        }
-        if let Some(hit) = self
-            .width_cache_prev
-            .borrow_mut()
-            .get_mut(&fmt_key)
-            .and_then(|m| m.remove(text))
-        {
-            let mut cache = self.width_cache.borrow_mut();
-            let total: usize = cache.values().map(HashMap::len).sum();
-            if total >= 512 {
-                *self.width_cache_prev.borrow_mut() = std::mem::take(&mut *cache);
-            }
-            cache
-                .entry(fmt_key)
-                .or_insert_with(|| HashMap::with_capacity(64))
-                .insert(text.to_owned(), hit);
+        if let Some(hit) = self.width_cache.borrow_mut().get(fmt_key, text) {
             return hit;
         }
         let width = self.measure_text_width_uncached(text, fmt);
-        let mut cache = self.width_cache.borrow_mut();
-        let total: usize = cache.values().map(HashMap::len).sum();
-        if total >= 512 {
-            *self.width_cache_prev.borrow_mut() = std::mem::take(&mut *cache);
-        }
-        cache
-            .entry(fmt_key)
-            .or_insert_with(|| HashMap::with_capacity(64))
-            .insert(text.to_owned(), width);
+        self.width_cache
+            .borrow_mut()
+            .insert(fmt_key, text.to_owned(), width);
         width
     }
 }
@@ -6130,7 +6148,7 @@ mod tests {
             for i in 0..520 {
                 let _ = r.measure_text_width(&format!("item-{i}"), &r.fmt_small);
             }
-            let total: usize = r.width_cache.borrow().values().map(HashMap::len).sum();
+            let total: usize = r.width_cache.borrow().cur.values().map(HashMap::len).sum();
             assert!(total < 512);
         }
     }
@@ -6322,7 +6340,7 @@ mod tests {
                 let pace = report.providers[0].bars[row]
                     .pace_label(ProviderId::Claude, now)
                     .unwrap();
-                assert!(renderer.width_cache.borrow().values().any(|entries| entries
+                assert!(renderer.width_cache.borrow().cur.values().any(|entries| entries
                     .iter()
                     .any(|(text, width)| text.ends_with(&pace) && *width < 300.)));
                 capture_frame(&surface, &format!("pace-{theme:?}-{row}"));
@@ -6840,5 +6858,31 @@ mod tests {
         cfg.hidden_providers.insert(ProviderId::Kiro);
         let settings_hidden = render(&mut renderer, &cfg, ViewMode::Settings, 520.0, false, "");
         assert!(settings_hidden.hit_zones.iter().any(|z| z.action == UiAction::ShowAllProviders));
+    }
+
+    #[test]
+    fn width_cache_eviction_and_promotion_does_not_panic() {
+        let mut cache = WidthCache::default();
+        for i in 0..(WidthCache::MAX_PER_GEN + 4) {
+            cache.insert(1, format!("k{i}"), i as f32);
+        }
+        // k0 is now in `prev`; fill `cur` back up to MAX_PER_GEN, then promote k0.
+        for i in 0..WidthCache::MAX_PER_GEN {
+            cache.insert(1, format!("g2_{i}"), i as f32);
+        }
+        assert_eq!(cache.get(1, "k0"), None); // rotated out after 2 generations
+        // Populate gen 1, rotate once, fill cur to MAX_PER_GEN, and promote an entry from prev.
+        let mut cache = WidthCache::default();
+        for i in 0..WidthCache::MAX_PER_GEN {
+            cache.insert(1, format!("a{i}"), i as f32);
+        }
+        // Trigger single rotation into `prev`
+        cache.insert(1, "b0".into(), 1.0);
+        // Fill `cur` to MAX_PER_GEN so promoting from `prev` triggers a rotation inside `get`
+        for i in 1..WidthCache::MAX_PER_GEN {
+            cache.insert(1, format!("b{i}"), i as f32);
+        }
+        assert_eq!(cache.get(1, "a0"), Some(0.0));
+        assert_eq!(cache.get(1, "a0"), Some(0.0));
     }
 }

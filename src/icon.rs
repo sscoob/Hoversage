@@ -120,12 +120,23 @@ fn render_to_hicon(size: i32, frame: IconFrame) -> Option<HICON> {
 
         // Reuse a cached 32x32 monochrome zero mask (CreateIconIndirect copies bitmap bits).
         let (mask_bmp, owns_mask) = if size == 32 {
-            static MASK32: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let raw = *MASK32.get_or_init(|| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static MASK32: AtomicUsize = AtomicUsize::new(0);
+            let mut raw = MASK32.load(Ordering::Acquire);
+            if raw == 0 {
                 let zero = [0u8; 128];
                 let bmp = CreateBitmap(32, 32, 1, 1, Some(zero.as_ptr() as *const _));
-                bmp.0 as usize
-            });
+                if !bmp.is_invalid() {
+                    let cand = bmp.0 as usize;
+                    match MASK32.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => raw = cand,
+                        Err(existing) => {
+                            let _ = DeleteObject(bmp);
+                            raw = existing;
+                        }
+                    }
+                }
+            }
             (HBITMAP(raw as *mut core::ffi::c_void), false)
         } else {
             let zero = [0u8; 512]; // Enough for up to 64x64 1bpp mask (8 * 64 = 512 B).

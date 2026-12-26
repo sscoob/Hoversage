@@ -232,7 +232,8 @@ pub(super) fn scan_codex_logs(
     root: &Path,
     today: NaiveDate,
 ) -> (TokenSummary, Option<(DateTime<Utc>, Value)>) {
-    let cutoff = today - chrono::Duration::days(31);
+    // Keep a 180-day folder window so resumed threads created >31 days ago still scan cleanly.
+    let cutoff = today - chrono::Duration::days(180);
     let days = logs::LocalDayTable::for_today(today);
     // Codex stores sessions under YYYY/MM/DD/*.jsonl; prune old date folders & cap depth.
     let all_sessions = SESSION_CACHE.collect_incremental(

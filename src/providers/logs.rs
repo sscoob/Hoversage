@@ -147,21 +147,23 @@ impl LocalDayTable {
         Self { bounds }
     }
 
-    /// Cached per-calendar-day table so repeated log scans skip 32× Win32 TZ lookups (~5.7 ms).
+    /// Cached per-calendar-day + local-offset table so repeated log scans skip 32× Win32 TZ lookups (~5.7 ms)
+    /// while invalidating immediately if the user changes Windows timezone at runtime.
     pub(super) fn for_today(today: NaiveDate) -> Arc<Self> {
-        type DayTableCache = Mutex<Option<(NaiveDate, Arc<LocalDayTable>)>>;
+        type DayTableCache = Mutex<Option<((NaiveDate, i32), Arc<LocalDayTable>)>>;
         static DAY_TABLE: OnceLock<DayTableCache> = OnceLock::new();
+        let key = (today, Local::now().offset().local_minus_utc());
         let lock = DAY_TABLE.get_or_init(|| Mutex::new(None));
         {
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_day, ref table)) = *guard {
-                if cached_day == today {
+            if let Some((cached_key, ref table)) = *guard {
+                if cached_key == key {
                     return Arc::clone(table);
                 }
             }
         }
         let table = Arc::new(Self::new(today));
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((today, Arc::clone(&table)));
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Arc::clone(&table)));
         table
     }
 
@@ -231,11 +233,23 @@ pub(super) fn parse_rfc3339_utc_secs(raw: &str) -> Option<i64> {
 
 /// Thread-safe per-file `(len, modified)` + incremental byte-offset tailing cache
 /// shared across JSONL-based providers, with optional persisted disk backing.
-pub(super) struct LogCache<T>(OnceLock<Mutex<CacheInner<T>>>);
+pub(super) struct LogCache<T> {
+    inner: OnceLock<Mutex<CacheInner<T>>>,
+    #[cfg(not(test))]
+    disk_load_once: std::sync::Once,
+    #[cfg(not(test))]
+    persist_lock: Mutex<()>,
+}
 
 impl<T> LogCache<T> {
     pub(super) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self {
+            inner: OnceLock::new(),
+            #[cfg(not(test))]
+            disk_load_once: std::sync::Once::new(),
+            #[cfg(not(test))]
+            persist_lock: Mutex::new(()),
+        }
     }
 
     #[cfg(test)]
@@ -270,7 +284,7 @@ impl<T> LogCache<T> {
         seen_paths: HashSet<PathBuf>,
         mut parse: impl FnMut(&Path, Option<(&T, u64)>) -> Option<(T, u64)>,
     ) -> Vec<Arc<T>> {
-        let cache_lock = self.0.get_or_init(|| Mutex::new(CacheInner::default()));
+        let cache_lock = self.inner.get_or_init(|| Mutex::new(CacheInner::default()));
         if stamps.is_empty() {
             let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
             let before = inner.entries.len();
@@ -367,7 +381,7 @@ impl<T> LogCache<T> {
 
     #[cfg(test)]
     pub(super) fn contains(&self, path: &Path) -> bool {
-        self.0
+        self.inner
             .get()
             .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(path))
     }
@@ -437,49 +451,45 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> LogCache<T> {
 
     #[cfg(not(test))]
     fn ensure_disk_loaded(&self, name: &str) {
-        let cache_lock = self.0.get_or_init(|| Mutex::new(CacheInner::default()));
-        {
-            let inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.loaded_disk {
-                return;
-            }
-        }
-        let loaded = disk_cache_path(name)
-            .filter(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISK_CACHE_BYTES))
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<DiskCacheFile<T>>(&bytes).ok())
-            .filter(|f| f.version == DISK_CACHE_VERSION);
-        let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.loaded_disk {
-            return;
-        }
-        inner.loaded_disk = true;
-        if let Some(file) = loaded {
-            let cutoff = SystemTime::now()
-                .checked_sub(Duration::from_secs(32 * 86400))
-                .unwrap_or(UNIX_EPOCH);
-            for entry in file.entries.into_iter().take(MAX_RECENT_FILES) {
-                let modified = system_time_from_parts(entry.mtime_secs, entry.mtime_nanos);
-                if modified < cutoff {
-                    continue;
+        self.disk_load_once.call_once(|| {
+            let cache_lock = self.inner.get_or_init(|| Mutex::new(CacheInner::default()));
+            let loaded = disk_cache_path(name)
+                .filter(|p| {
+                    fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISK_CACHE_BYTES)
+                })
+                .and_then(|p| fs::read(p).ok())
+                .and_then(|bytes| serde_json::from_slice::<DiskCacheFile<T>>(&bytes).ok())
+                .filter(|f| f.version == DISK_CACHE_VERSION);
+            let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.loaded_disk = true;
+            if let Some(file) = loaded {
+                let cutoff = SystemTime::now()
+                    .checked_sub(Duration::from_secs(32 * 86400))
+                    .unwrap_or(UNIX_EPOCH);
+                for entry in file.entries.into_iter().take(MAX_RECENT_FILES) {
+                    let modified = system_time_from_parts(entry.mtime_secs, entry.mtime_nanos);
+                    if modified < cutoff {
+                        continue;
+                    }
+                    inner.entries.entry(entry.path).or_insert_with(|| CachedEntry {
+                        len: entry.len,
+                        modified,
+                        head_hash: entry.head_hash,
+                        head_len: entry.head_len,
+                        parsed_offset: entry.parsed_offset,
+                        data: Arc::new(entry.data),
+                    });
                 }
-                inner.entries.entry(entry.path).or_insert_with(|| CachedEntry {
-                    len: entry.len,
-                    modified,
-                    head_hash: entry.head_hash,
-                    head_len: entry.head_len,
-                    parsed_offset: entry.parsed_offset,
-                    data: Arc::new(entry.data),
-                });
             }
-        }
+        });
     }
 
     #[cfg(not(test))]
     pub(super) fn persist_disk_if_dirty(&self, name: &str) {
-        let Some(cache_lock) = self.0.get() else {
+        let Some(cache_lock) = self.inner.get() else {
             return;
         };
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot: Option<DiskCacheFile<T>> = {
             let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !inner.dirty {
@@ -518,8 +528,11 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> LogCache<T> {
         };
         if let (Some(path), Some(file)) = (disk_cache_path(name), snapshot) {
             if let Ok(bytes) = serde_json::to_vec(&file) {
-                if (bytes.len() as u64) <= MAX_DISK_CACHE_BYTES {
-                    let _ = crate::config::write_atomic(&path, &bytes);
+                if (bytes.len() as u64) <= MAX_DISK_CACHE_BYTES
+                    && crate::config::write_atomic(&path, &bytes).is_err()
+                {
+                    let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.dirty = true;
                 }
             }
         }
@@ -686,11 +699,12 @@ pub(super) fn recent_pruned(
     files
 }
 
+/// Returns `Ok(Some((within_limit, terminated_with_newline, bytes_consumed)))`, or `Ok(None)` at EOF.
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     limit: usize,
-) -> std::io::Result<Option<(bool, usize)>> {
+) -> std::io::Result<Option<(bool, bool, usize)>> {
     buf.clear();
     let mut consumed = 0usize;
     loop {
@@ -703,13 +717,16 @@ fn read_bounded_line<R: BufRead>(
                 return Ok(if buf.is_empty() {
                     None
                 } else {
-                    Some((true, consumed))
+                    Some((true, buf.ends_with(b"\n"), consumed))
                 });
             }
             Ok(n) => {
                 consumed += n;
-                if buf.ends_with(b"\n") || buf.len() <= limit {
-                    return Ok(Some((true, consumed)));
+                if buf.ends_with(b"\n") {
+                    return Ok(Some((true, true, consumed)));
+                }
+                if buf.len() <= limit {
+                    return Ok(Some((true, false, consumed)));
                 }
                 break;
             }
@@ -719,7 +736,7 @@ fn read_bounded_line<R: BufRead>(
     }
     loop {
         let chunk = match reader.fill_buf() {
-            Ok([]) => return Ok(Some((false, consumed))),
+            Ok([]) => return Ok(Some((false, false, consumed))),
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -728,7 +745,7 @@ fn read_bounded_line<R: BufRead>(
             let take = pos + 1;
             reader.consume(take);
             consumed += take;
-            return Ok(Some((false, consumed)));
+            return Ok(Some((false, true, consumed)));
         }
         let len = chunk.len();
         reader.consume(len);
@@ -766,18 +783,19 @@ pub(super) fn scan_lines_from(
     let mut pos = start_offset;
     let mut all_terminated = true;
     loop {
-        let (within_limit, bytes_read) = match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
-            Ok(Some(v)) => v,
-            Ok(None) => return Some(if all_terminated { pos } else { 0 }),
-            Err(_) => return None,
-        };
+        let (within_limit, terminated, bytes_read) =
+            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(Some(v)) => v,
+                Ok(None) => return Some(if all_terminated { pos } else { 0 }),
+                Err(_) => return None,
+            };
         pos = pos.saturating_add(bytes_read as u64);
+        if !terminated {
+            all_terminated = false;
+        }
         if !within_limit {
             first = false;
             continue;
-        }
-        if !line.ends_with(b"\n") {
-            all_terminated = false;
         }
         let slice = if first {
             first = false;
@@ -807,7 +825,7 @@ fn scan_with_limit(
     let mut first = true;
     loop {
         let within_limit = match read_bounded_line(&mut reader, &mut line, limit) {
-            Ok(Some((ok, _))) => ok,
+            Ok(Some((ok, _, _))) => ok,
             Ok(None) => return true,
             Err(_) => return false,
         };

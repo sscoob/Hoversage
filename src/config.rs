@@ -579,7 +579,24 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return false;
         };
-        serde_json::to_vec_pretty(self).is_ok_and(|bytes| write_atomic(&path, &bytes).is_ok())
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return false;
+        };
+        if let Some(mailbox) = ASYNC_SAVE_MAILBOX.get().and_then(Option::as_ref) {
+            let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending = None;
+            while guard.writing {
+                guard = mailbox.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.writing = true;
+            drop(guard);
+            let ok = write_atomic(&path, &bytes).is_ok();
+            let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.writing = false;
+            mailbox.1.notify_all();
+            return ok;
+        }
+        write_atomic(&path, &bytes).is_ok()
     }
 
     /// Offload non-blocking config persistence to a single coalescing background writer thread
@@ -591,7 +608,10 @@ impl AppConfig {
         let Ok(bytes) = serde_json::to_vec_pretty(self) else {
             return;
         };
-        let mailbox = async_save_mailbox();
+        let Some(mailbox) = async_save_mailbox() else {
+            let _ = write_atomic(&path, &bytes);
+            return;
+        };
         let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending = Some((path, bytes));
         mailbox.1.notify_one();
@@ -599,7 +619,7 @@ impl AppConfig {
 
     /// Synchronously drain any pending async config write (called on WM_DESTROY / WM_ENDSESSION).
     pub fn flush_pending_saves() {
-        let Some(mailbox) = ASYNC_SAVE_MAILBOX.get() else {
+        let Some(mailbox) = ASYNC_SAVE_MAILBOX.get().and_then(Option::as_ref) else {
             return;
         };
         let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -718,31 +738,28 @@ struct AsyncSaveState {
     writing: bool,
 }
 
-static ASYNC_SAVE_MAILBOX: std::sync::OnceLock<(
-    std::sync::Mutex<AsyncSaveState>,
-    std::sync::Condvar,
-)> = std::sync::OnceLock::new();
+type SaveMailbox = std::sync::Arc<(std::sync::Mutex<AsyncSaveState>, std::sync::Condvar)>;
 
-fn async_save_mailbox() -> &'static (std::sync::Mutex<AsyncSaveState>, std::sync::Condvar) {
-    ASYNC_SAVE_MAILBOX.get_or_init(|| {
-        let pair = (
-            std::sync::Mutex::new(AsyncSaveState {
-                pending: None,
-                writing: false,
-            }),
-            std::sync::Condvar::new(),
-        );
-        let _ = std::thread::Builder::new()
-            .name("hs-cfg-save".into())
-            .spawn(|| {
-                let Some(mailbox) = ASYNC_SAVE_MAILBOX.get() else {
-                    return;
-                };
-                loop {
+static ASYNC_SAVE_MAILBOX: std::sync::OnceLock<Option<SaveMailbox>> = std::sync::OnceLock::new();
+
+fn async_save_mailbox() -> Option<&'static SaveMailbox> {
+    ASYNC_SAVE_MAILBOX
+        .get_or_init(|| {
+            let pair: SaveMailbox = std::sync::Arc::new((
+                std::sync::Mutex::new(AsyncSaveState {
+                    pending: None,
+                    writing: false,
+                }),
+                std::sync::Condvar::new(),
+            ));
+            let worker_pair = std::sync::Arc::clone(&pair);
+            std::thread::Builder::new()
+                .name("hs-cfg-save".into())
+                .spawn(move || loop {
                     let job = {
-                        let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.pending.is_none() {
-                            guard = mailbox.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        let mut guard = worker_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.pending.is_none() || guard.writing {
+                            guard = worker_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         guard.writing = true;
                         guard.pending.take()
@@ -750,15 +767,14 @@ fn async_save_mailbox() -> &'static (std::sync::Mutex<AsyncSaveState>, std::sync
                     if let Some((path, bytes)) = job {
                         let _ = write_atomic(&path, &bytes);
                     }
-                    let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = worker_pair.0.lock().unwrap_or_else(|e| e.into_inner());
                     guard.writing = false;
-                    if guard.pending.is_none() {
-                        mailbox.1.notify_all();
-                    }
-                }
-            });
-        pair
-    })
+                    worker_pair.1.notify_all();
+                })
+                .ok()
+                .map(|_| pair)
+        })
+        .as_ref()
 }
 
 #[cfg(test)]

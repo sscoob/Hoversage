@@ -91,10 +91,11 @@ fn find_gh_exe() -> Option<PathBuf> {
 }
 
 enum GhTokenCache {
-    Token(String),
+    Token(String, Instant),
     FailedAt(Instant),
 }
 
+const GH_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
 const GH_FAIL_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 fn gh_cache() -> &'static Mutex<Option<GhTokenCache>> {
@@ -196,7 +197,9 @@ fn gh_token_cached(force_refresh: bool) -> Option<String> {
     if !force_refresh {
         let guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(GhTokenCache::Token(t)) => return Some(t.clone()),
+            Some(GhTokenCache::Token(t, at)) if at.elapsed() < GH_TOKEN_TTL => {
+                return Some(t.clone())
+            }
             Some(GhTokenCache::FailedAt(at)) if at.elapsed() < GH_FAIL_BACKOFF => return None,
             _ => {}
         }
@@ -204,7 +207,7 @@ fn gh_token_cached(force_refresh: bool) -> Option<String> {
     let fetched = spawn_gh_token();
     let mut guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(match &fetched {
-        Some(t) => GhTokenCache::Token(t.clone()),
+        Some(t) => GhTokenCache::Token(t.clone(), Instant::now()),
         None => GhTokenCache::FailedAt(Instant::now()),
     });
     fetched

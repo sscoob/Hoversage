@@ -8,16 +8,17 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-    WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_PROXY_INFO,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Upper bound read from any HTTP response (+1 byte so callers detect >4 MiB payloads).
@@ -39,14 +40,14 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Returns `true` when Windows Internet Options has a manual proxy, PAC URL, or AutoDetect enabled.
+/// Returns `true` when Windows has a per-user IE/PAC/AutoDetect proxy or machine-wide `netsh winhttp` proxy.
 /// Avoiding `AUTOMATIC_PROXY` on direct connections prevents WinHTTP from spawning WPAD/RPC worker threads.
 unsafe fn system_uses_proxy() -> bool {
     let mut cfg = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
     if WinHttpGetIEProxyConfigForCurrentUser(&mut cfg).is_err() {
         return true;
     }
-    let has_proxy = cfg.fAutoDetect.as_bool()
+    let has_ie_proxy = cfg.fAutoDetect.as_bool()
         || !cfg.lpszAutoConfigUrl.is_null()
         || !cfg.lpszProxy.is_null();
     for ptr in [cfg.lpszAutoConfigUrl, cfg.lpszProxy, cfg.lpszProxyBypass] {
@@ -54,7 +55,21 @@ unsafe fn system_uses_proxy() -> bool {
             let _ = GlobalFree(HGLOBAL(ptr.0 as *mut c_void));
         }
     }
-    has_proxy
+    if has_ie_proxy {
+        return true;
+    }
+    let mut def_cfg = WINHTTP_PROXY_INFO::default();
+    if WinHttpGetDefaultProxyConfiguration(&mut def_cfg).is_ok() {
+        let has_winhttp_proxy =
+            def_cfg.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !def_cfg.lpszProxy.is_null();
+        for ptr in [def_cfg.lpszProxy, def_cfg.lpszProxyBypass] {
+            if !ptr.is_null() {
+                let _ = GlobalFree(HGLOBAL(ptr.0 as *mut c_void));
+            }
+        }
+        return has_winhttp_proxy;
+    }
+    false
 }
 
 pub struct Agent {
@@ -268,7 +283,11 @@ impl<'a> Request<'a> {
         let session_arc = self.agent.session_handle().ok_or(Error::Transport)?;
         let session = session_arc.0;
 
-        let mut target = parsed.path_and_query.to_owned();
+        let mut target = if parsed.path_and_query.starts_with('/') {
+            parsed.path_and_query.to_owned()
+        } else {
+            format!("/{}", parsed.path_and_query)
+        };
         if !self.query.is_empty() {
             let mut sep = if target.contains('?') { '&' } else { '?' };
             for (k, v) in &self.query {
@@ -413,9 +432,16 @@ impl<'a> Request<'a> {
 
             let mut out = Vec::with_capacity(4096);
             let mut chunk = [0u8; 16 * 1024];
+            let mut cur_rw_ms = rw_ms;
             loop {
-                if Instant::now() >= deadline {
+                let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                if rem_ms == 0 {
                     return Err(Error::Transport);
+                }
+                let rem_i32 = rem_ms.min(i32::MAX as u128).max(1) as i32;
+                if rem_i32 < cur_rw_ms {
+                    cur_rw_ms = rem_i32;
+                    let _ = WinHttpSetTimeouts(req, connect_ms, connect_ms, cur_rw_ms, cur_rw_ms);
                 }
                 let remaining = MAX_READ_BYTES.saturating_sub(out.len());
                 if remaining == 0 {
@@ -482,20 +508,14 @@ fn parse_url(raw: &str) -> Option<ParsedUrl<'_>> {
     if raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return None;
     }
+    let raw = raw.split('#').next().unwrap_or(raw);
     let (secure, rest) = if let Some(r) = raw.strip_prefix("https://") {
         (true, r)
     } else {
         (false, raw.strip_prefix("http://")?)
     };
     let (authority, path_and_query) = match rest.find(['/', '?']) {
-        Some(idx) => {
-            if rest.as_bytes()[idx] == b'?' {
-                // Pathless query like https://host?a=b -> not expected, normalize below
-                (&rest[..idx], "/")
-            } else {
-                (&rest[..idx], &rest[idx..])
-            }
-        }
+        Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
     if authority.is_empty() || authority.contains('@') {
@@ -597,6 +617,16 @@ mod tests {
         assert_eq!(l.host, "127.0.0.1");
         assert_eq!(l.port, 41234);
         assert_eq!(l.path_and_query, "/rpc/Method");
+
+        let q = parse_url("https://example.com?a=1#frag").unwrap();
+        assert_eq!(q.host, "example.com");
+        assert_eq!(q.port, 443);
+        assert_eq!(q.path_and_query, "?a=1");
+
+        let f = parse_url("https://example.com:8443/v1#top").unwrap();
+        assert_eq!(f.host, "example.com");
+        assert_eq!(f.port, 8443);
+        assert_eq!(f.path_and_query, "/v1");
 
         assert!(parse_url("file:///etc/passwd").is_none());
         assert!(parse_url("https://user:pass@host/a").is_none());

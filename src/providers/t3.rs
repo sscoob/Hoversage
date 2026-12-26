@@ -324,7 +324,8 @@ fn load_all_instance_entries(home: &Path) -> Vec<ParsedInstanceEntry> {
         }
     }
     let mut entries = Vec::new();
-    if let Some(settings) = read(&settings_path) {
+    let parsed = read_stable_json(&settings_path);
+    if let Some(settings) = &parsed {
         if let Some(instances) = settings["providerInstances"].as_object() {
             for (key, val) in instances {
                 if key.trim().is_empty() {
@@ -355,11 +356,14 @@ fn load_all_instance_entries(home: &Path) -> Vec<ParsedInstanceEntry> {
             }
         }
     }
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsCache {
-        path: settings_path,
-        stamp,
-        entries: entries.clone(),
-    });
+    // Do not poison SETTINGS_CACHE with empty profiles on a transient read/parse failure.
+    if parsed.is_some() || !settings_path.is_file() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsCache {
+            path: settings_path,
+            stamp,
+            entries: entries.clone(),
+        });
+    }
     entries
 }
 

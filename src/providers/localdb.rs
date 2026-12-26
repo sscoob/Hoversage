@@ -157,6 +157,7 @@ type DbStamp = (
     std::time::SystemTime,
     Option<(u64, std::time::SystemTime)>,
     chrono::NaiveDate,
+    i32,
 );
 
 #[derive(Clone)]
@@ -169,14 +170,14 @@ struct CachedDbUsage {
 
 static DB_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, CachedDbUsage>>> = OnceLock::new();
 
-fn db_stamp(db: &Path, today: chrono::NaiveDate) -> Option<DbStamp> {
+fn db_stamp(db: &Path, today: chrono::NaiveDate, tz_offset_secs: i32) -> Option<DbStamp> {
     let m = std::fs::metadata(db).ok()?;
     let mut wal_os = db.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal = std::fs::metadata(std::path::PathBuf::from(wal_os))
         .ok()
         .and_then(|wm| Some((wm.len(), wm.modified().ok()?)));
-    Some((m.len(), m.modified().ok()?, wal, today))
+    Some((m.len(), m.modified().ok()?, wal, today, tz_offset_secs))
 }
 
 pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<()> {
@@ -189,7 +190,11 @@ pub(super) fn fetch(home: &Path, app: &str, s: &mut ProviderSnapshot) -> Result<
         return Ok(());
     }
     let now_local = Local::now();
-    let stamp = db_stamp(&db, now_local.date_naive());
+    let stamp = db_stamp(
+        &db,
+        now_local.date_naive(),
+        now_local.offset().local_minus_utc(),
+    );
     let mut hit_cache = false;
     if let Some(ref st) = stamp {
         let lock = DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));

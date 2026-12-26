@@ -150,11 +150,19 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     match rem.len() {
         0 => {}
         2 => {
-            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12);
+            let v1 = val(rem[1])?;
+            if (v1 & 0x0f) != 0 {
+                return None;
+            }
+            let v = (val(rem[0])? << 18) | (v1 << 12);
             out.push((v >> 16) as u8);
         }
         3 => {
-            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12) | (val(rem[2])? << 6);
+            let v2 = val(rem[2])?;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12) | (v2 << 6);
             out.push((v >> 16) as u8);
             out.push((v >> 8) as u8);
         }
@@ -247,11 +255,13 @@ fn snapshot_content_eq(a: &ProviderSnapshot, b: &ProviderSnapshot) -> bool {
         && a.note == b.note
         && a.name == b.name
         && a.account_label == b.account_label
+        && a.profile_aliases == b.profile_aliases
         && a.bars.len() == b.bars.len()
         && a.bars.iter().zip(&b.bars).all(|(x, y)| {
             x.label == y.label
                 && (x.used_percent - y.used_percent).abs() < 0.05
                 && x.resets_at == y.resets_at
+                && x.window_seconds == y.window_seconds
                 && x.detail == y.detail
         })
         && a.local_tokens.map(|t| (t.today_tokens, t.week_tokens, t.month_tokens, t.today_sessions))
@@ -271,9 +281,10 @@ fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapsho
     let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
     let key = s.key();
     let meaningful_change = if fresh {
-        cache
-            .get(&key)
-            .is_none_or(|prev| !snapshot_content_eq(prev, &s))
+        cache.get(&key).is_none_or(|prev| {
+            !snapshot_content_eq(prev, &s)
+                || (s.fetched_at - prev.fetched_at) >= chrono::Duration::minutes(5)
+        })
     } else {
         false
     };
@@ -292,6 +303,7 @@ fn finish_probe(mut s: ProviderSnapshot, result: Result<()>) -> (ProviderSnapsho
 pub fn clear_transient_backoffs() {
     antigravity::clear_backoff();
     copilot::clear_backoff();
+    cursor::clear_auth_cache();
     kiro::clear_backoff();
 }
 
@@ -822,9 +834,13 @@ pub fn fetch_selected(
     let a = agent();
     let results = collect_probes(ids, None, |_| {}, |id| {
         if is_inline_not_detected(id) {
-            let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
             let s = snapshot(id);
-            let removed = cache.remove(&s.key()).is_some();
+            let removed = if skip_accounts.contains(&s.key()) {
+                false
+            } else {
+                let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+                cache.remove(&s.key()).is_some()
+            };
             return (true, vec![(s, removed)]);
         }
         home.as_ref().map_or_else(
@@ -885,9 +901,13 @@ pub fn fetch_all_streaming(
     for &id in &all_ids {
         // Short-circuit unset balance API providers on the coordinator thread (0 OS threads spawned).
         if is_inline_not_detected(id) {
-            let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
             let s = snapshot(id);
-            let removed = cache.remove(&s.key()).is_some();
+            let removed = if skip_accounts.contains(&s.key()) {
+                false
+            } else {
+                let mut cache = last_good().lock().unwrap_or_else(|e| e.into_inner());
+                cache.remove(&s.key()).is_some()
+            };
             inline_batches.insert(
                 id,
                 ProbeBatch {
@@ -959,6 +979,20 @@ pub(crate) fn bench_scan_codex(root: &Path, today: chrono::NaiveDate) -> TokenSu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_base64url_validates_trailing_bits() {
+        assert_eq!(decode_base64url(&encode_base64url(b"a")), Some(b"a".to_vec()));
+        assert_eq!(decode_base64url(&encode_base64url(b"ab")), Some(b"ab".to_vec()));
+        assert_eq!(decode_base64url(&encode_base64url(b"abc")), Some(b"abc".to_vec()));
+        // "YQ" encodes 'a'; "YR" has non-zero trailing 4 bits and must be rejected.
+        assert_eq!(decode_base64url("YQ"), Some(b"a".to_vec()));
+        assert_eq!(decode_base64url("YR"), None);
+        // "YWI" encodes "ab"; "YWJ" has non-zero trailing 2 bits and must be rejected.
+        assert_eq!(decode_base64url("YWI"), Some(b"ab".to_vec()));
+        assert_eq!(decode_base64url("YWJ"), None);
+    }
+
     #[test]
     fn streaming_flushes_before_slow_probe_and_returns_once_in_registry_order() {
         use std::sync::mpsc;

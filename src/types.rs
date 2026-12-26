@@ -449,8 +449,7 @@ pub fn format_percent(v: f64) -> &'static str {
 pub fn format_reset_at(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     use chrono::Local;
     let at = resets_at.with_timezone(&Local);
-    let offset = *at.offset();
-    let today = now.with_timezone(&offset).date_naive();
+    let today = now.with_timezone(&Local).date_naive();
     let days = (at.date_naive() - today).num_days();
     let time = at.format("%-I:%M %p");
     match days {
