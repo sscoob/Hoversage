@@ -2542,7 +2542,17 @@ unsafe fn wnd_proc_inner(
         WM_WINDOWPOSCHANGING => {
             let wp = lparam.0 as *mut WINDOWPOS;
             if !wp.is_null() && ((*wp).flags.0 & SWP_NOSIZE.0) == 0 && !IsIconic(hwnd).as_bool() {
-                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mon = if ((*wp).flags.0 & SWP_NOMOVE.0) == 0 {
+                    let proposed = RECT {
+                        left: (*wp).x,
+                        top: (*wp).y,
+                        right: (*wp).x.saturating_add((*wp).cx),
+                        bottom: (*wp).y.saturating_add((*wp).cy),
+                    };
+                    MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)
+                } else {
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                };
                 let (cx, cy) = clamp_window_size(
                     work_area(mon),
                     state.dpi(),

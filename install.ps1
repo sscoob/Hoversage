@@ -60,7 +60,10 @@ if (-not $copied) {
 }
 
 # Register the Start Menu shortcut so Windows Search finds Hoversage immediately.
-Start-Process -FilePath $InstallExe -ArgumentList "--install-shortcut" -Wait -NoNewWindow
+$shortcutProc = Start-Process -FilePath $InstallExe -ArgumentList "--install-shortcut" -Wait -NoNewWindow -PassThru
+if ($shortcutProc.ExitCode -ne 0) {
+    Write-Warning "Failed to update Windows Search shortcut (exit code $($shortcutProc.ExitCode))."
+}
 
 $Lnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Hoversage.lnk"
 Write-Host "Installed: $InstallExe"

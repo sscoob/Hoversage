@@ -17,8 +17,12 @@ static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLoc
 
 fn cline_dir(home: &Path, real_home: bool) -> PathBuf {
     if real_home {
-        if let Some(dir) = std::env::var_os("CLINE_DIR").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
+        if let Some(dir) = std::env::var_os("CLINE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| t3::is_safe_local_path(p))
+        {
+            return dir;
         }
     }
     home.join(".cline")
@@ -70,6 +74,11 @@ fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
 fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     let sessions_root = dir.join("data/sessions");
     let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+        if let Some(lock) = SESSION_CACHE.get() {
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p, _| !p.starts_with(&sessions_root));
+        }
         return TokenSummary::default();
     };
     let cutoff = SystemTime::now()

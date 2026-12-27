@@ -372,7 +372,10 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
         ProviderId::Synthetic => {
             let sub = &v["subscription"];
             let limit = number(&sub["limit"]).filter(|n| *n > 0.0).ok_or(INVALID)?;
-            let used = number(&sub["requests"]).filter(|n| *n >= 0.0).ok_or(INVALID)?;
+            let used = number(&sub["requests"])
+                .filter(|n| *n >= 0.0)
+                .map(|n| n + 0.0)
+                .ok_or(INVALID)?;
             let pct = used / limit * 100.0;
             if used >= limit {
                 rate_limited = true;
@@ -470,7 +473,7 @@ fn parse(s: &mut ProviderSnapshot, v: &Value) -> Result<()> {
                 else {
                     continue;
                 };
-                let remaining = rem_raw.min(total);
+                let remaining = rem_raw.min(total) + 0.0;
                 let used = (total - remaining).max(0.0);
                 let pct = used / total * 100.0;
                 if remaining <= 0.0 {

@@ -185,7 +185,7 @@ struct InstanceMeta {
     home_path: Option<PathBuf>,
 }
 
-fn is_safe_local_path(path: &Path) -> bool {
+pub(super) fn is_safe_local_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let mut comps = path.components();
     let Some(first) = comps.next() else {

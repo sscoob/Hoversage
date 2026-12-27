@@ -115,6 +115,15 @@ impl History {
         {
             return true;
         }
+        if self.accounts.values().any(|days| {
+            days.is_empty()
+                || days.last_key_value().is_some_and(|(&d, _)| d > max_allowed)
+                || days
+                    .first_key_value()
+                    .is_some_and(|(&d, _)| (newest - d).num_days() >= 30)
+        }) {
+            return true;
+        }
         if (newest - today).num_days() >= 30 {
             return false;
         }

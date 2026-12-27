@@ -31,10 +31,15 @@ pub(super) fn persist_scan_cache() {
 struct TranscriptRow {
     created_at: Option<Value>,
     timestamp: Option<Value>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     cache_read_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     cache_creation_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     thinking_tokens: Option<u64>,
 }
 

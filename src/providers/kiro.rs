@@ -85,6 +85,7 @@ fn kiro_exe_candidates(
     if let Some(scoop) = env_fn("SCOOP")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| t3::is_safe_local_path(p))
         .or_else(|| home.map(|h| h.join("scoop")))
     {
         push(scoop.join("shims/kiro-cli.exe"));

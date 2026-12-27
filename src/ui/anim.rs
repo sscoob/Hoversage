@@ -193,6 +193,23 @@ impl AnimState {
         });
     }
 
+    /// Drop hover states for the Settings Providers section when culled off-screen.
+    pub fn clear_provider_setting_hovers(&mut self) {
+        if self.hover.is_empty() {
+            return;
+        }
+        self.hover.retain(|k, _| {
+            !matches!(
+                k,
+                HoverKey::Action(
+                    UiAction::ShowAllProviders
+                        | UiAction::ToggleProviderVisibility(_)
+                        | UiAction::ToggleAccountVisibility(_)
+                )
+            )
+        });
+    }
+
     /// Smoothly follow target `scroll_y` with crisp exponential damping; settles cleanly.
     pub fn scroll(&mut self, target: f32, reduced_motion: bool) -> f32 {
         let target = if target.is_finite() { target } else { 0.0 };

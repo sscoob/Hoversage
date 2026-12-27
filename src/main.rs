@@ -301,12 +301,26 @@ fn fetch_cli_report(cli: &CliArgs) -> types::UsageReport {
     let report = if local_only || cli.provider.is_some() {
         let ids = if !cli.history {
             if let Some(q) = cli.provider.as_deref() {
-                providers::matching_provider_ids(
+                let matched = providers::matching_provider_ids(
                     q,
                     &cfg.hidden_providers,
                     &cfg.account_nicknames,
                     local_only,
-                )
+                );
+                if matched.is_empty() {
+                    // Fall back to all unhidden providers so runtime `account_label` / email queries still match.
+                    let base: &[types::ProviderId] = if local_only {
+                        providers::LOCAL_TOKEN_PROVIDERS
+                    } else {
+                        types::ProviderId::all()
+                    };
+                    base.iter()
+                        .copied()
+                        .filter(|id| !cfg.hidden_providers.contains(id))
+                        .collect()
+                } else {
+                    matched
+                }
             } else {
                 providers::LOCAL_TOKEN_PROVIDERS
                     .iter()

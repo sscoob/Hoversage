@@ -212,7 +212,8 @@ fn deserialize_provider_set<'de, D>(deserializer: D) -> Result<HashSet<ProviderI
 where
     D: Deserializer<'de>,
 {
-    // Fast zero-DOM sequence visitor: decodes known string IDs and skips unknown/corrupt entries.
+    // Fast zero-DOM visitor: decodes known string IDs, skips unknown entries, and cleanly consumes
+    // non-array JSON values (null/string/object/number/bool) without leaving tokens in the stream.
     struct FastProviderVisitor;
     impl<'de> serde::de::Visitor<'de> for FastProviderVisitor {
         type Value = HashSet<ProviderId>;
@@ -237,10 +238,39 @@ where
             }
             Ok(out)
         }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(HashSet::new())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(HashSet::new())
+        }
     }
-    deserializer
-        .deserialize_seq(FastProviderVisitor)
-        .or_else(|_| Ok(HashSet::new()))
+    deserializer.deserialize_any(FastProviderVisitor)
 }
 
 pub const NICKNAME_LIMIT: usize = 40;
@@ -499,6 +529,7 @@ impl AppConfig {
     }
 
     pub(crate) fn from_json_str(raw: &str) -> Self {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut cfg = if let Ok(mut parsed) = serde_json::from_str::<Self>(raw) {
             // Fast path succeeded with zero Value DOM allocation. Only inspect legacy hotkey keys
             // if `global_hotkey` and `hotkey_preset` disagree (legacy config migration).
@@ -783,6 +814,12 @@ mod tests {
 
     #[test]
     fn nicknames_and_alert_sound_load_cleanly_and_round_trip() {
+        // UTF-8 BOM and non-sequence hidden_providers must parse cleanly on the fast path.
+        let bom_cfg =
+            AppConfig::from_json_str("\u{feff}{\"hidden_providers\":null,\"theme\":\"light\"}");
+        assert_eq!(bom_cfg.theme, ThemeMode::Light);
+        assert!(bom_cfg.hidden_providers.is_empty());
+
         let mut cfg = AppConfig::from_json_str(
             r#"{"account_nicknames":{"a":"\n My\tDesk  ","b":"\u0000 "," ":"bad"}}"#,
         );

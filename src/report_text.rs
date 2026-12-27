@@ -604,8 +604,12 @@ pub fn format_csv_report(report: &UsageReport) -> String {
             &mut out,
             p.nickname
                 .as_deref()
-                .or(p.account_label.as_deref())
                 .filter(|label| !label.trim().is_empty())
+                .or_else(|| {
+                    p.account_label
+                        .as_deref()
+                        .filter(|label| !label.trim().is_empty())
+                })
                 .or(p.account_id.as_deref())
                 .unwrap_or(""),
             true,

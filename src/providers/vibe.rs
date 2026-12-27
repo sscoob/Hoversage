@@ -83,8 +83,12 @@ fn key() -> Option<String> {
 
 fn vibe_dir(home: &Path, real_home: bool) -> PathBuf {
     if real_home {
-        if let Some(dir) = std::env::var_os("VIBE_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
+        if let Some(dir) = std::env::var_os("VIBE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| t3::is_safe_local_path(p))
+        {
+            return dir;
         }
     }
     home.join(".vibe")
@@ -167,13 +171,11 @@ fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<Naiv
         let Some(ts) = epoch(&sess["updatedAt"]).or_else(|| epoch(&sess["createdAt"])) else {
             return Ok(None);
         };
-        let Some(tokens) = sum_token_usage(&sess["tokenUsage"]) else {
+        let Some(tokens) = sum_token_usage(&sess["tokenUsage"]).filter(|&n| n > 0) else {
             return Ok(None);
         };
         let mut daily = HashMap::new();
-        if tokens > 0 {
-            daily.insert(logs::local_date(ts), tokens);
-        }
+        daily.insert(logs::local_date(ts), tokens);
         return Ok(Some(daily));
     }
     let Some(ts) = meta_timestamp(&v) else {
@@ -186,13 +188,11 @@ fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<Naiv
     } else {
         None
     };
-    let Some(tokens) = tokens else {
+    let Some(tokens) = tokens.filter(|&n| n > 0) else {
         return Ok(None);
     };
     let mut daily = HashMap::new();
-    if tokens > 0 {
-        daily.insert(logs::local_date(ts), tokens);
-    }
+    daily.insert(logs::local_date(ts), tokens);
     Ok(Some(daily))
 }
 

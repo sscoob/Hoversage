@@ -25,8 +25,8 @@ pub(super) fn persist_scan_cache() {
 
 #[derive(Deserialize)]
 struct ClaudeRow<'a> {
-    #[serde(borrow)]
-    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    timestamp: Option<i64>,
     #[serde(rename = "sessionId", borrow)]
     session_id: Option<Cow<'a, str>>,
     message: Option<ClaudeMsg<'a>>,
@@ -41,9 +41,13 @@ struct ClaudeMsg<'a> {
 
 #[derive(Deserialize)]
 struct ClaudeUsage {
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     cache_read_input_tokens: Option<u64>,
 }
 
@@ -68,10 +72,7 @@ fn record_claude_row(
     if total == 0 {
         return;
     }
-    let Some(ts_str) = row.timestamp.as_deref() else {
-        return;
-    };
-    let Some(ts_secs) = logs::parse_rfc3339_utc_secs(ts_str) else {
+    let Some(ts_secs) = row.timestamp else {
         return;
     };
     let mut delta = total;

@@ -17,8 +17,12 @@ static CHAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedChat>>>> = OnceLock
 
 fn gemini_dir(home: &Path, real_home: bool) -> PathBuf {
     if real_home {
-        if let Some(dir) = std::env::var_os("GEMINI_CLI_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir).join(".gemini");
+        if let Some(dir) = std::env::var_os("GEMINI_CLI_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| t3::is_safe_local_path(p))
+        {
+            return dir.join(".gemini");
         }
     }
     home.join(".gemini")

@@ -264,6 +264,7 @@ impl D2dRenderer {
         }
 
         if y >= bottom {
+            self.anim.borrow_mut().clear_provider_setting_hovers();
             return (settings_body_height_dip(counts), busy);
         }
         let provider_prefs = provider_setting_rows(state.report, state.config, counts);
@@ -474,7 +475,8 @@ impl D2dRenderer {
                         pal,
                         w - PAD_X - 12.0,
                         ry + SETTINGS_ROW_H * 0.5,
-                        if dimmed { on_t * 0.25 } else { on_t },
+                        on_t,
+                        dimmed,
                     );
                 }
                 PrefControl::ProviderToggle { id, shown, live } => {
@@ -536,6 +538,7 @@ impl D2dRenderer {
                         w - PAD_X - 12.0,
                         icy,
                         on_t,
+                        false,
                     );
                 }
                 PrefControl::Pill { text, swatch } => {
@@ -645,6 +648,7 @@ unsafe fn draw_animated_toggle(
     right: f32,
     cy: f32,
     on_t: f32,
+    dimmed: bool,
 ) {
     let t = on_t.clamp(0.0, 1.0);
     let is_light = pal.bg.r > 0.5;
@@ -653,8 +657,8 @@ unsafe fn draw_animated_toggle(
     } else {
         mix(pal.accent, pal.bg, 0.14)
     };
-    let track_col = mix(pal.pill_bg, on_track, t);
-    let border_col = mix(pal.border, on_track, t);
+    let mut track_col = mix(pal.pill_bg, on_track, t);
+    let mut border_col = mix(pal.border, on_track, t);
     // Always use a crisp luminous white thumb when ON in both Dark & Light modes
     // (avoids dark-hole inverted thumbs; Mono accent in Dark uses subtle dark ink thumb).
     let accent_luma = 0.2126 * on_track.r + 0.7152 * on_track.g + 0.0722 * on_track.b;
@@ -683,7 +687,12 @@ unsafe fn draw_animated_toggle(
             a: 1.0,
         }
     };
-    let thumb_col = mix(off_thumb, on_thumb, t);
+    let mut thumb_col = mix(off_thumb, on_thumb, t);
+    if dimmed {
+        track_col.a *= 0.45;
+        border_col.a *= 0.45;
+        thumb_col.a *= 0.50;
+    }
     let w = 31.0f32;
     let h = 17.0f32;
     let left = right - w;

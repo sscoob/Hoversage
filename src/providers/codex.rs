@@ -87,8 +87,11 @@ struct RawCodexLimits {
 
 #[derive(Deserialize)]
 struct RawCodexWindow {
+    #[serde(default, deserialize_with = "logs::de_flex_f64")]
     used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     limit_window_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     window_minutes: Option<u64>,
     resets_at: Option<serde_json::Value>,
     reset_at: Option<serde_json::Value>,
@@ -122,8 +125,11 @@ struct RawCodexInfo {
 
 #[derive(Deserialize)]
 struct RawCodexUsage {
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     total_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "logs::de_flex_u64")]
     output_tokens: Option<u64>,
 }
 
@@ -634,9 +640,15 @@ fn parse(
         let Some(p) = number(&w["used_percent"]) else {
             continue;
         };
-        let seconds = w["limit_window_seconds"]
-            .as_u64()
-            .or_else(|| w["window_minutes"].as_u64()?.checked_mul(60))
+        let to_u64 = |v: &Value| {
+            v.as_u64().or_else(|| {
+                number(v)
+                    .filter(|n| *n >= 0.0 && *n <= u64::MAX as f64)
+                    .map(|n| n as u64)
+            })
+        };
+        let seconds = to_u64(&w["limit_window_seconds"])
+            .or_else(|| to_u64(&w["window_minutes"])?.checked_mul(60))
             .filter(|&n| n > 0);
         let label = match seconds {
             Some(18000) => "5h Session".into(),
