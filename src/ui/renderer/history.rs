@@ -441,12 +441,18 @@ impl D2dRenderer {
         }
         let top_count = rows.first().map_or(1, |(_, c)| (*c).max(1));
         let rank_tones = pal.share_bar_tones();
-        for (i, (account, count)) in rows.into_iter().enumerate() {
+        for (i, (account, count)) in rows.iter().enumerate() {
             let ry = y + 4.0 + i as f32 * CONTRIBUTOR_H;
+            let row_action = UiAction::CopyHistoryAccount(account.account_key());
             if ry + CONTRIBUTOR_H <= HEADER_H {
+                self.anim.borrow_mut().clear_action_hover(row_action);
                 continue;
             }
             if ry >= bottom {
+                let mut anim = self.anim.borrow_mut();
+                for (rem_acc, _) in &rows[i..] {
+                    anim.clear_action_hover(UiAction::CopyHistoryAccount(rem_acc.account_key()));
+                }
                 break;
             }
             if i > 0 {
@@ -456,7 +462,6 @@ impl D2dRenderer {
                 );
             }
             let row_box = rect(PAD_X + 4.0, ry, w - PAD_X - 4.0, ry + CONTRIBUTOR_H - 2.0);
-            let row_action = UiAction::CopyHistoryAccount(account.account_key());
             let row_focused = state.focused_action == Some(row_action);
             let (row_hv, row_pv) = self.animate_press_hover(row_action, row_box, hover, state);
             let row_hovered = row_hv > 0.02 || row_focused;
@@ -477,29 +482,21 @@ impl D2dRenderer {
                     radiusY: 7.0,
                 };
                 rt.FillRoundedRectangle(&rr, b.set_scratch(bg));
-                if row_focused {
-                    rt.DrawRoundedRectangle(
-                        &rr,
-                        b.set_scratch(with_alpha(pal.accent, 0.55)),
-                        1.0,
-                        None,
-                    );
-                }
             }
             hit_zones.push(HitZone {
                 rect: row_box,
                 action: row_action,
             });
             // Comparative bar scaling relative to the #1 account so rank differences read effortlessly.
-            let rel_share = (count as f64 / top_count as f64).min(1.0);
+            let rel_share = (*count as f64 / top_count as f64).min(1.0);
             let count_str = if row_hovered {
-                grouped_count(count)
+                grouped_count(*count)
             } else {
-                format_tokens_clean(count)
+                format_tokens_clean(*count)
             };
             let value = format!(
                 "{count_str} · {}",
-                report_text::format_share(count, total)
+                report_text::format_share(*count, total)
             );
             let split = right - self.measure_text_width(&value, &self.fmt_mono_right).ceil() - 4.0;
             // Monochrome provider glyph for instant visual recognition

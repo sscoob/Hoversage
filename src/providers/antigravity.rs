@@ -434,6 +434,10 @@ fn merge_last_bars(s: &mut ProviderSnapshot, result: Result<()>) -> (Result<()>,
             .is_some();
         return (Ok(()), removed);
     }
+    if result.is_err() && result != Err(EXPIRED) {
+        // Outages flow through `with_last_good` (6h cap) instead of attaching unbounded stale bars to an Error card.
+        return (result, false);
+    }
     let changed = {
         let mut map = last_bars_map().lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(key).or_default();
@@ -470,6 +474,10 @@ pub(super) fn fetch_all(
         let (final_res, changed) = merge_last_bars(&mut s, result);
         if changed {
             persist_last_bars();
+        }
+        if final_res.is_ok() && s.status == ProviderStatus::NotDetected && s.local_tokens.is_some()
+        {
+            s.status = ProviderStatus::Connected;
         }
         return vec![finish_probe(s, final_res)];
     }
@@ -617,9 +625,6 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     } else if signed_in() {
         Err("Antigravity quota unavailable")
     } else {
-        if s.local_tokens.is_some() {
-            s.status = ProviderStatus::Connected;
-        }
         Ok(())
     }
 }

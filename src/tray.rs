@@ -376,6 +376,7 @@ struct AppState {
     hover_point: Option<(f32, f32)>,
     last_hover_action: Option<UiAction>,
     pressed_action: Option<UiAction>,
+    pressed_collapsed_card: Option<AccountKey>,
     dragging_scrollbar: bool,
     focused_action: Option<UiAction>,
     hot_only: bool,
@@ -1290,6 +1291,7 @@ impl AppState {
         self.hover_point = None;
         self.last_hover_action = None;
         self.pressed_action = None;
+        self.pressed_collapsed_card = None;
         self.dragging_scrollbar = false;
         unsafe {
             if GetCapture() == self.hwnd {
@@ -2089,6 +2091,7 @@ impl AppState {
                 autostart_enabled: self.autostart_enabled,
                 shortcut_enabled: self.shortcut_enabled,
                 window_active: self.window_active,
+                dragging_scrollbar: self.dragging_scrollbar,
                 scroll_y: self.scroll_y,
                 hover_point: self.hover_point,
                 pressed_action: self.pressed_action,
@@ -2391,6 +2394,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             hover_point: None,
             last_hover_action: None,
             pressed_action: None,
+            pressed_collapsed_card: None,
             dragging_scrollbar: false,
             focused_action: None,
             hot_only: false,
@@ -2598,6 +2602,7 @@ unsafe fn wnd_proc_inner(
                 state.hover_point = None;
                 state.last_hover_action = None;
                 state.pressed_action = None;
+                state.pressed_collapsed_card = None;
                 state.dragging_scrollbar = false;
                 state.kill_timer(TIMER_TICK_ID);
                 if state.opacity_timer_on {
@@ -2839,6 +2844,7 @@ unsafe fn wnd_proc_inner(
                 state.window_active = false;
                 state.last_deactivated_at = Some(Instant::now());
                 state.pressed_action = None;
+                state.pressed_collapsed_card = None;
                 state.dragging_scrollbar = false;
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
@@ -2936,7 +2942,11 @@ unsafe fn wnd_proc_inner(
             }
 
             if let Some(edit) = &mut state.rename {
-                match vk {
+                if alt {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+
+            match vk {
                     k if k == VK_ESCAPE.0 => state.finish_rename(false),
                     k if k == VK_RETURN.0 && first => state.finish_rename(true),
                     k if k == VK_BACK.0 => edit.backspace(ctrl),
@@ -2971,7 +2981,11 @@ unsafe fn wnd_proc_inner(
             }
 
             if state.filter_active && state.view == ViewMode::Dashboard {
-                match vk {
+                if alt {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+
+            match vk {
                     k if k == VK_ESCAPE.0 => {
                         state.handle_action(UiAction::ClearFilter);
                         return LRESULT(0);
@@ -3035,6 +3049,10 @@ unsafe fn wnd_proc_inner(
                     }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
+            }
+
+            if alt {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
 
             match vk {
@@ -3186,7 +3204,11 @@ unsafe fn wnd_proc_inner(
                 let near_bottom = |p: Option<(f32, f32)>| p.is_some_and(|(_, y)| y >= grip_y);
                 let near_sb = |p: Option<(f32, f32)>| {
                     state.content_height > state.viewport_height + 2.0
-                        && p.is_some_and(|(x, _)| x >= POPUP_WIDTH_DIP - 18.0)
+                        && p.is_some_and(|(x, y)| {
+                            x >= POPUP_WIDTH_DIP - 18.0
+                                && y >= HEADER_H
+                                && y <= HEADER_H + state.viewport_height
+                        })
                 };
                 if act_changed
                     || needs_fine
@@ -3328,6 +3350,7 @@ unsafe fn wnd_proc_inner(
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             state.focused_action = None;
+            state.pressed_collapsed_card = None;
             let (x, y) = dip_point(hwnd, lparam);
             if state.is_in_scrollbar_zone(x, y) {
                 state.dragging_scrollbar = true;
@@ -3353,12 +3376,25 @@ unsafe fn wnd_proc_inner(
                     let can_toggle = state.report.providers.iter().any(|p| {
                         p.account_key() == key
                             && !state.config.is_snapshot_hidden(p)
-                            && (state.config.is_snapshot_collapsed(p) || !p.bars.is_empty())
+                            && (state.config.is_snapshot_collapsed(p)
+                                || !p.bars.is_empty()
+                                || p.note.is_some()
+                                || p.local_tokens.is_some())
                     });
                     if can_toggle {
                         state.handle_action(UiAction::ToggleCollapseCard(key));
                         return LRESULT(0);
                     }
+                }
+            } else if let Some(key) = card_at(state.view, &state.card_bounds, (x, y)) {
+                let is_collapsed = state.report.providers.iter().any(|p| {
+                    p.account_key() == key
+                        && !state.config.is_snapshot_hidden(p)
+                        && state.config.is_snapshot_collapsed(p)
+                });
+                if is_collapsed {
+                    state.pressed_collapsed_card = Some(key);
+                    let _ = SetCapture(hwnd);
                 }
             }
             state.request_repaint();
@@ -3367,6 +3403,7 @@ unsafe fn wnd_proc_inner(
         WM_LBUTTONUP => {
             let (x, y) = dip_point(hwnd, lparam);
             let was_dragging_sb = std::mem::take(&mut state.dragging_scrollbar);
+            let pressed_collapsed = state.pressed_collapsed_card.take();
             let clicked = state.hit_test_action(x, y).map(|(_, a)| a);
             let pressed = state.pressed_action.take();
             if GetCapture() == hwnd {
@@ -3402,8 +3439,10 @@ unsafe fn wnd_proc_inner(
             } else if pressed.is_some() {
                 state.request_repaint();
             } else if clicked.is_none() {
-                // Single-click anywhere on a collapsed card pill expands it smoothly.
-                if let Some(key) = card_at(state.view, &state.card_bounds, (x, y)) {
+                // Single-click anywhere on a collapsed card pill expands it smoothly (only when press started on it).
+                if let Some(key) = pressed_collapsed
+                    .filter(|&k| card_at(state.view, &state.card_bounds, (x, y)) == Some(k))
+                {
                     let is_collapsed = state.report.providers.iter().any(|p| {
                         p.account_key() == key
                             && !state.config.is_snapshot_hidden(p)
@@ -3447,6 +3486,7 @@ unsafe fn wnd_proc_inner(
             hit
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
+            state.pressed_collapsed_card = None;
             let was_sb = std::mem::take(&mut state.dragging_scrollbar);
             if state.pressed_action.take().is_some() || was_sb {
                 state.request_repaint();

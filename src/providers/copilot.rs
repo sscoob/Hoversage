@@ -282,23 +282,26 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     };
     let data = match call(&token) {
         Err("Account access denied") if source == TokenSource::GhCli => {
-            let fresh = if from_cache {
+            if from_cache {
                 match gh_token_cached(true) {
-                    GhTokenResult::Token { value, .. } if value != token => Some(value),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(fresh) = fresh {
-                match call(&fresh) {
-                    Ok(v) => v,
-                    Err("Account access denied") => {
+                    GhTokenResult::Token { value, .. } if value != token => match call(&value) {
+                        Ok(v) => v,
+                        Err("Account access denied") => {
+                            *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(GhTokenCache::Rejected(Instant::now()));
+                            return Err(EXPIRED);
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    GhTokenResult::Unavailable => {
+                        // `gh` logged out, missing, or timed out: preserve Unavailable backoff and report NotDetected.
+                        return Ok(());
+                    }
+                    GhTokenResult::Token { .. } | GhTokenResult::Rejected => {
                         *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(GhTokenCache::Rejected(Instant::now()));
                         return Err(EXPIRED);
                     }
-                    Err(e) => return Err(e),
                 }
             } else {
                 *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =

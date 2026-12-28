@@ -177,6 +177,7 @@ pub struct UiState<'a> {
     pub autostart_enabled: bool,
     pub shortcut_enabled: bool,
     pub window_active: bool,
+    pub dragging_scrollbar: bool,
     pub scroll_y: f32,
     pub hover_point: Option<(f32, f32)>,
     pub pressed_action: Option<UiAction>,
@@ -510,7 +511,7 @@ impl TextLayoutCache {
         let bucket = self
             .cur
             .entry(bucket_key)
-            .or_insert_with(|| HashMap::with_capacity(16));
+            .or_insert_with(|| HashMap::with_capacity(2));
         if bucket.insert(text, layout).is_none() {
             self.cur_len += 1;
         }
@@ -1563,10 +1564,10 @@ impl D2dRenderer {
                         }
                     }
 
-                    // Minimal scrollbar indicator that wakes up while scrolling or hovering the edge
+                    // Minimal scrollbar indicator that wakes up while scrolling, dragging, or hovering the body edge
                     if content_height > viewport_height + 2.0 {
-                        let near_edge = state.hover_point.is_some_and(|(px, _)| px >= w - 18.0);
-                        let sb_target = if scroll_moving || near_edge {
+                        let near_edge = body_hover.is_some_and(|(px, _)| px >= w - 18.0);
+                        let sb_target = if scroll_moving || near_edge || state.dragging_scrollbar {
                             1.0
                         } else {
                             0.52
@@ -5359,6 +5360,7 @@ mod tests {
                 autostart_enabled: false,
                 shortcut_enabled: false,
                 window_active: true,
+                    dragging_scrollbar: false,
                 scroll_y: 0.0,
                 hover_point: None,
                 pressed_action: None,
@@ -5468,6 +5470,7 @@ mod tests {
                     autostart_enabled: false,
                     shortcut_enabled: false,
                     window_active: true,
+                    dragging_scrollbar: false,
                     scroll_y: 0.,
                     hover_point: None,
                     pressed_action: None,
@@ -5539,6 +5542,7 @@ mod tests {
             autostart_enabled: false,
             shortcut_enabled: false,
             window_active: true,
+                    dragging_scrollbar: false,
             scroll_y: 0.0,
             hover_point: None,
             pressed_action: None,
@@ -5729,6 +5733,7 @@ mod tests {
                     autostart_enabled: false,
                     shortcut_enabled: false,
                     window_active: true,
+                    dragging_scrollbar: false,
                     scroll_y: 0.0,
                     hover_point: None,
                     pressed_action: None,
@@ -5898,6 +5903,7 @@ mod tests {
             autostart_enabled: false,
             shortcut_enabled: false,
             window_active: true,
+                    dragging_scrollbar: false,
             scroll_y: 0.0,
             hover_point: None,
             pressed_action: None,
@@ -5945,6 +5951,7 @@ mod tests {
                 &UiState {
                     filter_active: true,
                     window_active: false,
+                    dragging_scrollbar: false,
                     ..state
                 },
             )
@@ -6205,6 +6212,7 @@ mod tests {
             autostart_enabled: false,
             shortcut_enabled: false,
             window_active: true,
+                    dragging_scrollbar: false,
             scroll_y: f32::NAN,
             hover_point: None,
             pressed_action: None,
@@ -6415,6 +6423,7 @@ mod tests {
                     autostart_enabled: false,
                     shortcut_enabled: false,
                     window_active: true,
+                    dragging_scrollbar: false,
                     scroll_y: 0.,
                     hover_point: Some((100., 104. + row as f32 * 27.)),
                     pressed_action: None,
@@ -6517,6 +6526,7 @@ mod tests {
                     autostart_enabled: false,
                     shortcut_enabled: false,
                     window_active: true,
+                    dragging_scrollbar: false,
                     scroll_y: 0.,
                     hover_point: None,
                     pressed_action: None,
@@ -6728,6 +6738,7 @@ mod tests {
                         autostart_enabled: false,
                         shortcut_enabled: false,
                         window_active: true,
+                    dragging_scrollbar: false,
                         scroll_y: 0.0,
                         hover_point: None,
                         pressed_action: None,
@@ -6864,6 +6875,7 @@ mod tests {
                         autostart_enabled: false,
                         shortcut_enabled: false,
                         window_active: true,
+                    dragging_scrollbar: false,
                         scroll_y: 0.0,
                         hover_point: None,
                         pressed_action: None,
@@ -6914,6 +6926,7 @@ mod tests {
                         autostart_enabled: false,
                         shortcut_enabled: false,
                         window_active: true,
+                    dragging_scrollbar: false,
                         scroll_y,
                         hover_point: None,
                         pressed_action: None,

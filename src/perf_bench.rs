@@ -130,6 +130,7 @@ fn run_all_benchmarks() {
         autostart_enabled: true,
         shortcut_enabled: true,
         window_active: true,
+        dragging_scrollbar: false,
         scroll_y,
         hover_point: hover,
         pressed_action: None,

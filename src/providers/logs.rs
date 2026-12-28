@@ -621,7 +621,7 @@ impl<T> LogCache<T> {
                 inner.entries.insert(
                     stamp.path,
                     CachedEntry {
-                        len: stamp.len,
+                        len: stamp.len.max(parsed_offset),
                         modified: stamp.modified,
                         head_hash,
                         head_len,
