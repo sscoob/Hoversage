@@ -66,8 +66,8 @@ pub(super) fn persist_scan_cache() {
 struct CodexRow<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    timestamp: Option<i64>,
     payload: Option<CodexPayload<'a>>,
 }
 
@@ -93,8 +93,10 @@ struct RawCodexWindow {
     limit_window_seconds: Option<u64>,
     #[serde(default, deserialize_with = "logs::de_flex_u64")]
     window_minutes: Option<u64>,
-    resets_at: Option<serde_json::Value>,
-    reset_at: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    resets_at: Option<i64>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    reset_at: Option<i64>,
 }
 
 impl RawCodexWindow {
@@ -104,12 +106,7 @@ impl RawCodexWindow {
             .limit_window_seconds
             .or_else(|| self.window_minutes?.checked_mul(60))
             .filter(|&n| n > 0);
-        let reset = self
-            .resets_at
-            .as_ref()
-            .and_then(|v| epoch(v).or_else(|| date(v)))
-            .or_else(|| self.reset_at.as_ref().and_then(|v| epoch(v).or_else(|| date(v))))
-            .map(|dt| dt.timestamp());
+        let reset = self.resets_at.or(self.reset_at);
         Some(CodexWindow {
             used_percent: pct,
             window_seconds: secs,
@@ -143,10 +140,7 @@ fn record_codex_row(data: &mut FileSession, row: CodexRow<'_>, days: &logs::Loca
     if p.kind.as_deref() != Some("token_count") {
         return;
     }
-    let Some(ts_str) = row.timestamp.as_deref() else {
-        return;
-    };
-    let Some(ts_secs) = logs::parse_rfc3339_utc_secs(ts_str) else {
+    let Some(ts_secs) = row.timestamp else {
         return;
     };
     if let Some(rl) = p.rate_limits {
@@ -159,7 +153,7 @@ fn record_codex_row(data: &mut FileSession, row: CodexRow<'_>, days: &logs::Loca
         }
     }
     if let Some(usage) = p.info.and_then(|i| i.total_token_usage) {
-        let total = usage.total_tokens.or_else(|| {
+        let total = usage.total_tokens.filter(|&n| n > 0).or_else(|| {
             let sum = usage
                 .input_tokens
                 .unwrap_or(0)

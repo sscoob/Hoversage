@@ -9,6 +9,7 @@ const MAX_CHAT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 struct CachedChat {
     len: u64,
     modified: SystemTime,
+    tz_offset_secs: i32,
     session_id: String,
     daily_tokens: HashMap<NaiveDate, u64>,
 }
@@ -33,7 +34,12 @@ fn token_u64(v: &Value) -> Option<u64> {
         .or_else(|| number(v).filter(|n| *n >= 0.0 && *n <= u64::MAX as f64).map(|n| n as u64))
 }
 
-fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<CachedChat> {
+fn parse_chat_file(
+    path: &Path,
+    len: u64,
+    modified: SystemTime,
+    tz_offset_secs: i32,
+) -> Option<CachedChat> {
     let v = read(path)?;
     let session_id = string(&v["sessionId"])
         .map(str::to_owned)
@@ -65,6 +71,7 @@ fn parse_chat_file(path: &Path, len: u64, modified: SystemTime) -> Option<Cached
     Some(CachedChat {
         len,
         modified,
+        tz_offset_secs,
         session_id,
         daily_tokens,
     })
@@ -117,6 +124,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
         stamps.truncate(MAX_CACHED_CHATS);
     }
 
+    let current_tz = logs::local_tz_offset_secs();
     let cache_lock = CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut active = HashSet::with_capacity(stamps.len());
     let mut hits = Vec::with_capacity(stamps.len());
@@ -126,7 +134,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
         for (path, len, modified) in stamps {
             if let Some(hit) = cache
                 .get(&path)
-                .filter(|c| c.len == len && c.modified == modified)
+                .filter(|c| c.len == len && c.modified == modified && c.tz_offset_secs == current_tz)
             {
                 active.insert(path);
                 hits.push(Arc::clone(hit));
@@ -138,7 +146,7 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
 
     let mut newly_parsed = Vec::with_capacity(to_parse.len());
     for (path, len, modified) in to_parse {
-        if let Some(chat) = parse_chat_file(&path, len, modified) {
+        if let Some(chat) = parse_chat_file(&path, len, modified, current_tz) {
             let chat = Arc::new(chat);
             active.insert(path.clone());
             hits.push(Arc::clone(&chat));
@@ -184,7 +192,7 @@ fn discover_client_roots(
         env(key)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|p| t3::is_safe_local_path(p))
     };
     if let Some(prefix) = abs_env("NPM_CONFIG_PREFIX").or_else(|| abs_env("npm_config_prefix")) {
         push_unique(prefix.join("node_modules/@google"));
@@ -226,7 +234,7 @@ fn discover_client_roots(
         push_unique(pf.join("nodejs/node_modules/@google"));
     }
     if let Some(path_var) = env("PATH").filter(|v| !v.is_empty()) {
-        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
+        for dir in std::env::split_paths(&path_var).filter(|d| t3::is_safe_local_path(d)) {
             push_unique(dir.join("node_modules/@google"));
             if let Some(parent) = dir.parent() {
                 push_unique(parent.join("node_modules/@google"));

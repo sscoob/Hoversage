@@ -615,7 +615,7 @@ impl AppConfig {
         };
         if let Some(mailbox) = ASYNC_SAVE_MAILBOX.get().and_then(Option::as_ref) {
             let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending = None;
+            let prev_pending = guard.pending.take();
             while guard.writing {
                 guard = mailbox.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
@@ -624,6 +624,9 @@ impl AppConfig {
             let ok = write_atomic(&path, &bytes).is_ok();
             let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
             guard.writing = false;
+            if !ok && guard.pending.is_none() {
+                guard.pending = prev_pending;
+            }
             mailbox.1.notify_all();
             return ok;
         }

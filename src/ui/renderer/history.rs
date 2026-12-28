@@ -32,7 +32,7 @@ pub(super) fn history_body_height(report: &UsageReport, config: &AppConfig) -> f
     CARD_GAP * 2.0 + HISTORY_CHART_H + 36.0 + 8.0 + n as f32 * CONTRIBUTOR_H
 }
 
-pub(super) fn grouped_count(n: u64) -> String {
+pub(crate) fn grouped_count(n: u64) -> String {
     let mut text = n.to_string();
     for pos in (1..text.len()).rev().skip(2).step_by(3) {
         text.insert(pos, ',');
@@ -309,7 +309,7 @@ impl D2dRenderer {
                     let tip_fg = rgba_f(0.98, 0.98, 1.0, 1.0);
                     rt.FillRoundedRectangle(&trr, b.set_scratch(tip_bg));
                     rt.DrawRoundedRectangle(&trr, b.set_scratch(tip_border), 1.0, None);
-                    self.draw_text(rt, &tip, &self.fmt_pill, tr, b.set_scratch(tip_fg));
+                    self.draw_text_uncached(rt, &tip, &self.fmt_pill, tr, b.set_scratch(tip_fg));
                 }
             }
         }
@@ -457,17 +457,34 @@ impl D2dRenderer {
             }
             let row_box = rect(PAD_X + 4.0, ry, w - PAD_X - 4.0, ry + CONTRIBUTOR_H - 2.0);
             let row_action = UiAction::CopyHistoryAccount(account.account_key());
-            let row_hovered =
-                is_hovered(hover, row_box) || state.focused_action == Some(row_action);
+            let row_focused = state.focused_action == Some(row_action);
+            let (row_hv, row_pv) = self.animate_press_hover(row_action, row_box, hover, state);
+            let row_hovered = row_hv > 0.02 || row_focused;
             if row_hovered {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: row_box,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    },
-                    b.set_scratch(pal.btn_hover),
+                let bg_alpha = if row_focused {
+                    1.0
+                } else {
+                    row_hv
+                };
+                let bg = mix(
+                    with_alpha(pal.btn_hover, bg_alpha),
+                    with_alpha(pal.accent, 0.16),
+                    row_pv * 0.65,
                 );
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: row_box,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                rt.FillRoundedRectangle(&rr, b.set_scratch(bg));
+                if row_focused {
+                    rt.DrawRoundedRectangle(
+                        &rr,
+                        b.set_scratch(with_alpha(pal.accent, 0.55)),
+                        1.0,
+                        None,
+                    );
+                }
             }
             hit_zones.push(HitZone {
                 rect: row_box,

@@ -176,6 +176,7 @@ pub struct UiState<'a> {
     pub is_refreshing: bool,
     pub autostart_enabled: bool,
     pub shortcut_enabled: bool,
+    pub window_active: bool,
     pub scroll_y: f32,
     pub hover_point: Option<(f32, f32)>,
     pub pressed_action: Option<UiAction>,
@@ -455,16 +456,12 @@ impl BrushSet {
     }
 }
 
-struct CachedLayout {
-    layout: IDWriteTextLayout,
-    w_q: u32,
-    h_q: u32,
-}
+type LayoutBucketKey = (usize, u32, u32);
 
 #[derive(Default)]
 struct TextLayoutCache {
-    cur: HashMap<usize, HashMap<String, CachedLayout>>,
-    prev: HashMap<usize, HashMap<String, CachedLayout>>,
+    cur: HashMap<LayoutBucketKey, HashMap<String, IDWriteTextLayout>>,
+    prev: HashMap<LayoutBucketKey, HashMap<String, IDWriteTextLayout>>,
     cur_len: usize,
 }
 
@@ -480,55 +477,41 @@ impl TextLayoutCache {
         max_w: f32,
         max_h: f32,
     ) -> Option<IDWriteTextLayout> {
-        let fmt_key = fmt.as_raw() as usize;
-        let w_q = (max_w * 4.0).round().clamp(0.0, u32::MAX as f32) as u32;
-        let h_q = (max_h * 4.0).round().clamp(0.0, u32::MAX as f32) as u32;
-        if let Some(entry) = self.cur.get_mut(&fmt_key).and_then(|m| m.get_mut(text)) {
-            if entry.w_q != w_q {
-                let _ = entry.layout.SetMaxWidth(max_w);
-                entry.w_q = w_q;
-            }
-            if entry.h_q != h_q {
-                let _ = entry.layout.SetMaxHeight(max_h);
-                entry.h_q = h_q;
-            }
-            return Some(entry.layout.clone());
+        let bucket_key = (
+            fmt.as_raw() as usize,
+            (max_w * 2.0).round().clamp(0.0, u32::MAX as f32) as u32,
+            (max_h * 2.0).round().clamp(0.0, u32::MAX as f32) as u32,
+        );
+        if let Some(layout) = self.cur.get(&bucket_key).and_then(|m| m.get(text)) {
+            return Some(layout.clone());
         }
-        if let Some(mut entry) = self.prev.get_mut(&fmt_key).and_then(|m| m.remove(text)) {
-            if entry.w_q != w_q {
-                let _ = entry.layout.SetMaxWidth(max_w);
-                entry.w_q = w_q;
-            }
-            if entry.h_q != h_q {
-                let _ = entry.layout.SetMaxHeight(max_h);
-                entry.h_q = h_q;
-            }
-            let out = entry.layout.clone();
-            self.insert(fmt_key, text.to_owned(), entry);
+        if let Some(layout) = self
+            .prev
+            .get_mut(&bucket_key)
+            .and_then(|m| m.remove(text))
+        {
+            let out = layout.clone();
+            self.insert(bucket_key, text.to_owned(), layout);
             return Some(out);
         }
         utf16_buf.clear();
         utf16_buf.extend(text.encode_utf16());
         let layout = dw.CreateTextLayout(utf16_buf, fmt, max_w, max_h).ok()?;
         let out = layout.clone();
-        self.insert(
-            fmt_key,
-            text.to_owned(),
-            CachedLayout { layout, w_q, h_q },
-        );
+        self.insert(bucket_key, text.to_owned(), layout);
         Some(out)
     }
 
-    fn insert(&mut self, fmt_key: usize, text: String, entry: CachedLayout) {
+    fn insert(&mut self, bucket_key: LayoutBucketKey, text: String, layout: IDWriteTextLayout) {
         if self.cur_len >= Self::MAX_PER_GEN {
             self.prev = std::mem::take(&mut self.cur);
             self.cur_len = 0;
         }
         let bucket = self
             .cur
-            .entry(fmt_key)
-            .or_insert_with(|| HashMap::with_capacity(48));
-        if bucket.insert(text, entry).is_none() {
+            .entry(bucket_key)
+            .or_insert_with(|| HashMap::with_capacity(16));
+        if bucket.insert(text, layout).is_none() {
             self.cur_len += 1;
         }
     }
@@ -679,9 +662,10 @@ impl Drop for OffscreenSurface {
 
 mod history;
 mod settings;
+pub(crate) use history::grouped_count;
 use history::{history_body_height, trend_label};
 #[cfg(test)]
-use history::{contributors, grouped_count};
+use history::contributors;
 use settings::{settings_body_height_dip, ProviderCounts};
 #[cfg(test)]
 use settings::provider_setting_rows;
@@ -1762,7 +1746,7 @@ impl D2dRenderer {
                         ProviderStatus::Connected | ProviderStatus::RateLimited
                     )
                 });
-                if state.open_t < 2.4 && has_connected {
+                if state.open_t < 2.4 && has_connected && !state.config.show_provider_icons {
                     ambient = true;
                 } else if state.config.ambient_motion {
                     let now = Utc::now();
@@ -1828,7 +1812,8 @@ impl D2dRenderer {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let caret_blink = !state.reduced_motion
+        let caret_blink = state.window_active
+            && !state.reduced_motion
             && (state.filter_active || matches!(state.rename, Some((_, false))));
         Ok(RenderOutcome {
             hit_zones,
@@ -1902,10 +1887,14 @@ impl D2dRenderer {
         let gauge_arc_color = peak_used
             .map(|p| pal.bar_color(p))
             .unwrap_or(pal.accent);
-        if !state.reduced_motion && (state.config.ambient_motion || state.is_refreshing) {
-            let breath = 0.5 + 0.5 * (state.time * 2.1).sin();
-            let aura_r = 10.5 + 2.2 * breath;
-            let aura_b = b.set_scratch(with_alpha(gauge_arc_color, 0.10 + 0.14 * breath));
+        if !state.reduced_motion && (state.is_refreshing || state.config.ambient_motion) {
+            let (aura_r, aura_alpha) = if state.is_refreshing {
+                let breath = 0.5 + 0.5 * (state.time * 2.1).sin();
+                (10.5 + 2.2 * breath, 0.10 + 0.14 * breath)
+            } else {
+                (11.4, 0.13)
+            };
+            let aura_b = b.set_scratch(with_alpha(gauge_arc_color, aura_alpha));
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: logo_cx, y: cy },
@@ -2225,6 +2214,7 @@ impl D2dRenderer {
         if show_filter {
             let renaming = state.rename.is_some();
             let active = renaming || state.filter_active;
+            let input_focused = active && state.window_active;
             let fr = D2D_RECT_F {
                 left: PAD_X,
                 top: y,
@@ -2237,8 +2227,13 @@ impl D2dRenderer {
                 radiusY: 8.0,
             };
             rt.FillRoundedRectangle(&frr, &b.card);
-            rt.DrawRoundedRectangle(&frr, if active { &b.accent } else { &b.border }, 1.0, None);
-            let caret = if active
+            rt.DrawRoundedRectangle(
+                &frr,
+                if input_focused { &b.accent } else { &b.border },
+                1.0,
+                None,
+            );
+            let caret = if input_focused
                 && (state.reduced_motion || ((state.time * 2.0) as u32).is_multiple_of(2))
             {
                 "|"
@@ -2304,7 +2299,11 @@ impl D2dRenderer {
             if !renaming {
                 draw_search_icon(rt, fr.left + 14.0, fr.top + 14.0, &b.text_muted);
             }
-            self.draw_text(rt, &display, &self.fmt_label, field, brush);
+            if input_focused {
+                self.draw_text_uncached(rt, &display, &self.fmt_label, field, brush);
+            } else {
+                self.draw_text(rt, &display, &self.fmt_label, field, brush);
+            }
             let button = D2D_RECT_F {
                 left: fr.right - 70.0,
                 right: fr.right - 28.0,
@@ -2779,18 +2778,17 @@ impl D2dRenderer {
                 } else {
                     &b.text_pri
                 };
-                self.draw_text(
-                    rt,
-                    &total_label,
-                    &self.fmt_hero,
-                    D2D_RECT_F {
-                        left: card_rect.left + 13.0,
-                        top: card_rect.top + 18.0,
-                        right: (card_rect.left + 13.0 + total_w + 4.0).min(left_r),
-                        bottom: card_rect.top + 46.0,
-                    },
-                    val_brush,
-                );
+                let total_rect = D2D_RECT_F {
+                    left: card_rect.left + 13.0,
+                    top: card_rect.top + 18.0,
+                    right: (card_rect.left + 13.0 + total_w + 4.0).min(left_r),
+                    bottom: card_rect.top + 46.0,
+                };
+                if rolling {
+                    self.draw_text_uncached(rt, &total_label, &self.fmt_hero, total_rect, val_brush);
+                } else {
+                    self.draw_text(rt, &total_label, &self.fmt_hero, total_rect, val_brush);
+                }
                 let sub_left = card_rect.left + 13.0 + total_w + 7.0;
                 if sub_left + 36.0 < left_r {
                     let sub = format!(
@@ -3083,10 +3081,12 @@ impl D2dRenderer {
                     b.set_scratch(with_alpha(chev_col, chev_vis * 0.85)),
                 );
             }
-            hit_zones.push(HitZone {
-                rect: chev_r,
-                action: UiAction::ToggleCollapseCard(akey),
-            });
+            if has_collapsible_body || collapsed {
+                hit_zones.push(HitZone {
+                    rect: chev_r,
+                    action: UiAction::ToggleCollapseCard(akey),
+                });
+            }
             let header_zones_from = hit_zones.len();
 
             // Clean 1-emblem left axis aligned flush with bar labels below
@@ -3563,18 +3563,17 @@ impl D2dRenderer {
                         .ceil();
                         let val_left = (pct_right - pct_w - 4.0).max(inner_l + 84.0).min(pct_right);
                         let label_r = (val_left - 8.0).max(inner_l + 48.0);
-                        self.draw_text(
-                            rt,
-                            &pct_str,
-                            &self.fmt_mono_right,
-                            D2D_RECT_F {
-                                left: val_left,
-                                top: row_y,
-                                right: pct_right,
-                                bottom: row_y + 15.0,
-                            },
-                            meta_brush,
-                        );
+                        let pct_rect = D2D_RECT_F {
+                            left: val_left,
+                            top: row_y,
+                            right: pct_right,
+                            bottom: row_y + 15.0,
+                        };
+                        if bar_tweening {
+                            self.draw_text_uncached(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                        } else {
+                            self.draw_text(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                        }
 
                         let breath = if !state.reduced_motion && state.config.ambient_motion {
                             0.5 + 0.5 * (state.time * 2.4 + bar_idx as f32 * 0.7).sin()
@@ -3638,18 +3637,17 @@ impl D2dRenderer {
                             let pct_right = (sec_left - 2.5).max(inner_l + 48.0);
                             let val_left =
                                 (pct_right - pct_w - 4.0).max(inner_l + 56.0).min(pct_right);
-                            self.draw_text(
-                                rt,
-                                &pct_str,
-                                &self.fmt_mono_right,
-                                D2D_RECT_F {
-                                    left: val_left,
-                                    top: row_y,
-                                    right: pct_right,
-                                    bottom: row_y + 15.0,
-                                },
-                                meta_brush,
-                            );
+                            let pct_rect = D2D_RECT_F {
+                                left: val_left,
+                                top: row_y,
+                                right: pct_right,
+                                bottom: row_y + 15.0,
+                            };
+                            if bar_tweening {
+                                self.draw_text_uncached(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                            } else {
+                                self.draw_text(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                            }
                             (val_left - 8.0).max(inner_l + 48.0)
                         } else {
                             let pct_w = if bar_tweening {
@@ -3659,18 +3657,17 @@ impl D2dRenderer {
                             }
                             .ceil();
                             let val_left = (inner_r - pct_w - 4.0).max(inner_l + 56.0);
-                            self.draw_text(
-                                rt,
-                                &pct_str,
-                                &self.fmt_mono_right,
-                                D2D_RECT_F {
-                                    left: val_left,
-                                    top: row_y,
-                                    right: inner_r,
-                                    bottom: row_y + 15.0,
-                                },
-                                meta_brush,
-                            );
+                            let pct_rect = D2D_RECT_F {
+                                left: val_left,
+                                top: row_y,
+                                right: inner_r,
+                                bottom: row_y + 15.0,
+                            };
+                            if bar_tweening {
+                                self.draw_text_uncached(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                            } else {
+                                self.draw_text(rt, &pct_str, &self.fmt_mono_right, pct_rect, meta_brush);
+                            }
                             (val_left - 8.0).max(inner_l + 48.0)
                         }
                     };
@@ -3723,7 +3720,10 @@ impl D2dRenderer {
                                 PercentDisplay::Used => t as f32 / 100.0,
                                 PercentDisplay::Remaining => (100.0 - t) as f32 / 100.0,
                             });
-                        let track_tick = b.set_scratch(with_alpha(pal.border, 0.9));
+                        let track_tick = b.set_scratch(with_alpha(
+                            pal.text_muted,
+                            if pal.bg.r > 0.5 { 0.42 } else { 0.38 },
+                        ));
                         for mark in marks.clone() {
                             if fill_frac <= mark {
                                 let mx = inner_l + full_w * mark;
@@ -3908,7 +3908,16 @@ impl D2dRenderer {
                             let bb = bar_bot.round();
                             let on_fill = fill_frac > 0.005
                                 && full_w * pace <= (full_w * fill_frac).max(bar_h.max(7.0));
-                            let halo_col = if on_fill { pal.bg } else { pal.track };
+                            let light_theme = pal.bg.r > 0.5;
+                            let (halo_col, halo_alpha) = if on_fill {
+                                if light_theme {
+                                    (pal.card, 0.88)
+                                } else {
+                                    (pal.bg, 0.80)
+                                }
+                            } else {
+                                (pal.track, 0.80)
+                            };
                             rt.FillRectangle(
                                 &D2D_RECT_F {
                                     left: px - 2.0,
@@ -3916,9 +3925,9 @@ impl D2dRenderer {
                                     right: px + 2.0,
                                     bottom: bb,
                                 },
-                                b.set_scratch(with_alpha(halo_col, 0.80)),
+                                b.set_scratch(with_alpha(halo_col, halo_alpha)),
                             );
-                            let marker_col = if on_fill {
+                            let marker_col = if on_fill && !light_theme {
                                 D2D1_COLOR_F {
                                     r: 1.0,
                                     g: 1.0,
@@ -3926,7 +3935,7 @@ impl D2dRenderer {
                                     a: 0.94,
                                 }
                             } else {
-                                with_alpha(pal.text_primary, 0.88)
+                                with_alpha(pal.text_primary, if on_fill { 0.90 } else { 0.88 })
                             };
                             rt.FillRectangle(
                                 &D2D_RECT_F {
@@ -4401,6 +4410,38 @@ impl D2dRenderer {
             cache.get_or_create(&self.dwrite_factory, &mut wide, fmt, text, max_w, max_h)
         };
         if let Some(layout) = layout {
+            rt.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+
+    unsafe fn draw_text_uncached(
+        &self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let max_w = (rect.right - rect.left).max(0.0);
+        let max_h = (rect.bottom - rect.top).max(0.0);
+        if max_w <= 0.0 || max_h <= 0.0 {
+            return;
+        }
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&wide, fmt, max_w, max_h) {
             rt.DrawTextLayout(
                 D2D_POINT_2F {
                     x: rect.left,
@@ -5317,6 +5358,7 @@ mod tests {
                 is_refreshing: false,
                 autostart_enabled: false,
                 shortcut_enabled: false,
+                window_active: true,
                 scroll_y: 0.0,
                 hover_point: None,
                 pressed_action: None,
@@ -5425,6 +5467,7 @@ mod tests {
                     is_refreshing: false,
                     autostart_enabled: false,
                     shortcut_enabled: false,
+                    window_active: true,
                     scroll_y: 0.,
                     hover_point: None,
                     pressed_action: None,
@@ -5495,6 +5538,7 @@ mod tests {
             is_refreshing: false,
             autostart_enabled: false,
             shortcut_enabled: false,
+            window_active: true,
             scroll_y: 0.0,
             hover_point: None,
             pressed_action: None,
@@ -5684,6 +5728,7 @@ mod tests {
                     is_refreshing: false,
                     autostart_enabled: false,
                     shortcut_enabled: false,
+                    window_active: true,
                     scroll_y: 0.0,
                     hover_point: None,
                     pressed_action: None,
@@ -5844,7 +5889,7 @@ mod tests {
             ..Default::default()
         };
 
-        // First render at open_t = 0.0 -> animating/ambient active
+        // With provider icons on (default), no dot halo animates past 0.22s, so open_t=0.5 stays calm.
         let state = UiState {
             report: &report,
             config: &config,
@@ -5852,6 +5897,7 @@ mod tests {
             is_refreshing: false,
             autostart_enabled: false,
             shortcut_enabled: false,
+            window_active: true,
             scroll_y: 0.0,
             hover_point: None,
             pressed_action: None,
@@ -5870,7 +5916,55 @@ mod tests {
         let opening = renderer
             .render(surface.mem_dc, 416, 460, 96.0, &state)
             .unwrap();
-        assert!(opening.ambient);
+        assert!(!opening.ambient);
+        let dots_cfg = AppConfig {
+            show_provider_icons: false,
+            ..config.clone()
+        };
+        let opening_dots = renderer
+            .render(
+                surface.mem_dc,
+                416,
+                460,
+                96.0,
+                &UiState {
+                    config: &dots_cfg,
+                    ..state
+                },
+            )
+            .unwrap();
+        assert!(opening_dots.ambient);
+
+        // Unfocused search/rename must not schedule caret-blink wakeups.
+        let unfocused_search = renderer
+            .render(
+                surface.mem_dc,
+                416,
+                460,
+                96.0,
+                &UiState {
+                    filter_active: true,
+                    window_active: false,
+                    ..state
+                },
+            )
+            .unwrap();
+        assert!(!unfocused_search.caret_blink);
+
+        // TextLayoutCache keeps distinct layouts per quantized width without SetMaxWidth thrashing.
+        unsafe {
+            let mut cache = TextLayoutCache::default();
+            let mut buf = Vec::new();
+            let l1 = cache
+                .get_or_create(&renderer.dwrite_factory, &mut buf, &renderer.fmt_label, "5h Session", 100.0, 16.0)
+                .unwrap();
+            let l2 = cache
+                .get_or_create(&renderer.dwrite_factory, &mut buf, &renderer.fmt_label, "5h Session", 180.0, 16.0)
+                .unwrap();
+            assert_eq!(cache.cur_len, 2);
+            assert!((l1.GetMaxWidth() - 100.0).abs() < 0.01);
+            assert!((l2.GetMaxWidth() - 180.0).abs() < 0.01);
+        }
 
         // Once settled (reduced_motion=false, open_t >= 2.4, bar tween finished), timers stop -> 0% idle CPU.
         renderer.restart_intro();
@@ -6110,6 +6204,7 @@ mod tests {
             is_refreshing: false,
             autostart_enabled: false,
             shortcut_enabled: false,
+            window_active: true,
             scroll_y: f32::NAN,
             hover_point: None,
             pressed_action: None,
@@ -6319,6 +6414,7 @@ mod tests {
                     is_refreshing: false,
                     autostart_enabled: false,
                     shortcut_enabled: false,
+                    window_active: true,
                     scroll_y: 0.,
                     hover_point: Some((100., 104. + row as f32 * 27.)),
                     pressed_action: None,
@@ -6420,6 +6516,7 @@ mod tests {
                     is_refreshing: false,
                     autostart_enabled: false,
                     shortcut_enabled: false,
+                    window_active: true,
                     scroll_y: 0.,
                     hover_point: None,
                     pressed_action: None,
@@ -6630,6 +6727,7 @@ mod tests {
                         is_refreshing: false,
                         autostart_enabled: false,
                         shortcut_enabled: false,
+                        window_active: true,
                         scroll_y: 0.0,
                         hover_point: None,
                         pressed_action: None,
@@ -6765,6 +6863,7 @@ mod tests {
                         is_refreshing: false,
                         autostart_enabled: false,
                         shortcut_enabled: false,
+                        window_active: true,
                         scroll_y: 0.0,
                         hover_point: None,
                         pressed_action: None,
@@ -6814,6 +6913,7 @@ mod tests {
                         is_refreshing: false,
                         autostart_enabled: false,
                         shortcut_enabled: false,
+                        window_active: true,
                         scroll_y,
                         hover_point: None,
                         pressed_action: None,

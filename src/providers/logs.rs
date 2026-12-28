@@ -4,15 +4,14 @@ use chrono::{Local, NaiveDate, TimeZone};
 use serde::Deserialize;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(not(test))]
-use std::time::UNIX_EPOCH;
 
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECENT_FILES: usize = 4096;
@@ -40,6 +39,7 @@ struct CachedEntry<T> {
 struct CacheInner<T> {
     #[cfg(not(test))]
     loaded_disk: bool,
+    tz_offset_secs: Option<i32>,
     dirty: bool,
     entries: HashMap<PathBuf, CachedEntry<T>>,
 }
@@ -49,6 +49,7 @@ impl<T> Default for CacheInner<T> {
         Self {
             #[cfg(not(test))]
             loaded_disk: false,
+            tz_offset_secs: None,
             dirty: false,
             entries: HashMap::new(),
         }
@@ -73,11 +74,17 @@ struct DiskEntry<T> {
 #[derive(Serialize, Deserialize)]
 struct DiskCacheFile<T> {
     version: u32,
+    #[serde(default)]
+    tz_offset_secs: Option<i32>,
     entries: Vec<DiskEntry<T>>,
 }
 
 #[cfg(not(test))]
-const DISK_CACHE_VERSION: u32 = 1;
+const DISK_CACHE_VERSION: u32 = 2;
+
+pub(super) fn local_tz_offset_secs() -> i32 {
+    Local::now().offset().local_minus_utc()
+}
 
 #[cfg(not(test))]
 fn disk_cache_path(name: &str) -> Option<PathBuf> {
@@ -90,9 +97,11 @@ fn system_time_parts(t: SystemTime) -> Option<(u64, u32)> {
     Some((dur.as_secs(), dur.subsec_nanos()))
 }
 
-#[cfg(not(test))]
-fn system_time_from_parts(secs: u64, nanos: u32) -> SystemTime {
-    UNIX_EPOCH + Duration::new(secs, nanos)
+#[cfg_attr(test, allow(dead_code))]
+fn system_time_from_parts(secs: u64, nanos: u32) -> Option<SystemTime> {
+    (nanos < 1_000_000_000)
+        .then(|| UNIX_EPOCH.checked_add(Duration::new(secs, nanos)))
+        .flatten()
 }
 
 /// FNV-1a 64-bit hash over the first `max_bytes` (up to 4 KiB) of a file.
@@ -409,6 +418,71 @@ pub(super) fn de_flex_utc_secs<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(FlexTsVisitor)
 }
 
+/// Zero-DOM serde deserializer for `Option<Cow<'de, str>>` that returns `Ok(None)` on
+/// null/non-string JSON values (numbers, bools, arrays, objects) instead of failing the row.
+pub(super) fn de_flex_opt_cow_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Cow<'de, str>>, D::Error> {
+    struct FlexCowStrVisitor;
+    impl<'de> serde::de::Visitor<'de> for FlexCowStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(
+            self,
+            v: &'de str,
+        ) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E: serde::de::Error>(
+            self,
+            v: String,
+        ) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(FlexCowStrVisitor)
+}
+
 /// Thread-safe per-file `(len, modified)` + incremental byte-offset tailing cache
 /// shared across JSONL-based providers, with optional persisted disk backing.
 pub(super) struct LogCache<T> {
@@ -463,8 +537,14 @@ impl<T> LogCache<T> {
         mut parse: impl FnMut(&Path, Option<(&T, u64)>) -> Option<(T, u64)>,
     ) -> Vec<Arc<T>> {
         let cache_lock = self.inner.get_or_init(|| Mutex::new(CacheInner::default()));
+        let current_tz = local_tz_offset_secs();
         if stamps.is_empty() {
             let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.tz_offset_secs.is_some_and(|tz| tz != current_tz) && !inner.entries.is_empty() {
+                inner.entries.clear();
+                inner.dirty = true;
+            }
+            inner.tz_offset_secs = Some(current_tz);
             let before = inner.entries.len();
             inner
                 .entries
@@ -479,7 +559,12 @@ impl<T> LogCache<T> {
         let mut to_parse: Vec<(FileStamp, Option<PrevSnap<T>>)> = Vec::new();
         let mut results = Vec::with_capacity(stamps.len());
         {
-            let inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.tz_offset_secs.is_some_and(|tz| tz != current_tz) && !inner.entries.is_empty() {
+                inner.entries.clear();
+                inner.dirty = true;
+            }
+            inner.tz_offset_secs = Some(current_tz);
             for stamp in stamps {
                 if let Some(hit) = inner.entries.get(&stamp.path) {
                     if hit.len == stamp.len && hit.modified == stamp.modified {
@@ -631,22 +716,33 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> LogCache<T> {
     fn ensure_disk_loaded(&self, name: &str) {
         self.disk_load_once.call_once(|| {
             let cache_lock = self.inner.get_or_init(|| Mutex::new(CacheInner::default()));
+            let current_tz = local_tz_offset_secs();
             let loaded = disk_cache_path(name)
                 .filter(|p| {
                     fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISK_CACHE_BYTES)
                 })
                 .and_then(|p| fs::read(p).ok())
                 .and_then(|bytes| serde_json::from_slice::<DiskCacheFile<T>>(&bytes).ok())
-                .filter(|f| f.version == DISK_CACHE_VERSION);
+                .filter(|f| {
+                    f.version == DISK_CACHE_VERSION && f.tz_offset_secs == Some(current_tz)
+                });
             let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
             inner.loaded_disk = true;
+            inner.tz_offset_secs = Some(current_tz);
             if let Some(file) = loaded {
                 let cutoff = SystemTime::now()
                     .checked_sub(Duration::from_secs(32 * 86400))
                     .unwrap_or(UNIX_EPOCH);
                 for entry in file.entries.into_iter().take(MAX_RECENT_FILES) {
-                    let modified = system_time_from_parts(entry.mtime_secs, entry.mtime_nanos);
-                    if modified < cutoff {
+                    let Some(modified) =
+                        system_time_from_parts(entry.mtime_secs, entry.mtime_nanos)
+                    else {
+                        continue;
+                    };
+                    if modified < cutoff
+                        || entry.head_len as usize > HEAD_HASH_BYTES
+                        || entry.parsed_offset > entry.len
+                    {
                         continue;
                     }
                     inner.entries.entry(entry.path).or_insert_with(|| CachedEntry {
@@ -674,6 +770,7 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> LogCache<T> {
                 return;
             }
             inner.dirty = false;
+            let tz_offset_secs = inner.tz_offset_secs.or_else(|| Some(local_tz_offset_secs()));
             let mut entries: Vec<DiskEntry<T>> = inner
                 .entries
                 .iter()
@@ -701,17 +798,33 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> LogCache<T> {
             }
             Some(DiskCacheFile {
                 version: DISK_CACHE_VERSION,
+                tz_offset_secs,
                 entries,
             })
         };
-        if let (Some(path), Some(file)) = (disk_cache_path(name), snapshot) {
-            if let Ok(bytes) = serde_json::to_vec(&file) {
-                if (bytes.len() as u64) <= MAX_DISK_CACHE_BYTES
-                    && crate::config::write_atomic(&path, &bytes).is_err()
-                {
-                    let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.dirty = true;
+        if let (Some(path), Some(mut file)) = (disk_cache_path(name), snapshot) {
+            let mut sorted = false;
+            while let Ok(bytes) = serde_json::to_vec(&file) {
+                if (bytes.len() as u64) <= MAX_DISK_CACHE_BYTES {
+                    if crate::config::write_atomic(&path, &bytes).is_err() {
+                        let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.dirty = true;
+                    }
+                    break;
                 }
+                if file.entries.len() <= 1 {
+                    break;
+                }
+                if !sorted {
+                    file.entries.sort_unstable_by(|a, b| {
+                        b.mtime_secs
+                            .cmp(&a.mtime_secs)
+                            .then_with(|| b.mtime_nanos.cmp(&a.mtime_nanos))
+                    });
+                    sorted = true;
+                }
+                let next_len = file.entries.len() / 2;
+                file.entries.truncate(next_len);
             }
         }
     }
@@ -1283,5 +1396,33 @@ mod tests {
         });
         let _ = fs::remove_dir_all(&root);
         assert_eq!(vals.iter().map(|v| **v).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn system_time_from_parts_rejects_bad_nanos_and_overflow() {
+        assert!(system_time_from_parts(1_700_000_000, 999_999_999).is_some());
+        assert!(system_time_from_parts(1_700_000_000, 1_000_000_000).is_none());
+        assert!(system_time_from_parts(u64::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn de_flex_opt_cow_str_tolerates_non_string_values() {
+        #[derive(serde::Deserialize)]
+        struct Row<'a> {
+            #[serde(default, borrow, deserialize_with = "de_flex_opt_cow_str")]
+            id: Option<Cow<'a, str>>,
+        }
+        let s: Row = serde_json::from_str(r#"{"id":"abc"}"#).unwrap();
+        assert_eq!(s.id.as_deref(), Some("abc"));
+        for bad in [
+            r#"{"id":123}"#,
+            r#"{"id":true}"#,
+            r#"{"id":null}"#,
+            r#"{"id":["x"]}"#,
+            r#"{"id":{"k":1}}"#,
+        ] {
+            let r: Row = serde_json::from_str(bad).unwrap();
+            assert!(r.id.is_none(), "bad={bad}");
+        }
     }
 }

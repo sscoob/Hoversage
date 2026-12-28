@@ -356,13 +356,19 @@ fn load_all_instance_entries(home: &Path) -> Vec<ParsedInstanceEntry> {
             }
         }
     }
-    // Do not poison SETTINGS_CACHE with empty profiles on a transient read/parse failure.
+    // Do not poison SETTINGS_CACHE with empty profiles on a transient read/parse failure;
+    // reuse the last valid parsed entries for this settings.json when available.
     if parsed.is_some() || !settings_path.is_file() {
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsCache {
             path: settings_path,
             stamp,
             entries: entries.clone(),
         });
+    } else {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().filter(|h| h.path == settings_path) {
+            return hit.entries.clone();
+        }
     }
     entries
 }

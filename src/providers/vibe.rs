@@ -17,6 +17,7 @@ const MAX_CACHED_SESSIONS: usize = 4096;
 struct CachedSession {
     len: u64,
     modified: SystemTime,
+    tz_offset_secs: i32,
     daily_tokens: Option<Arc<HashMap<NaiveDate, u64>>>,
 }
 
@@ -130,8 +131,8 @@ fn sum_vibe_stats(stats: &Value) -> Option<u64> {
         .filter(|&n| n > 0)
         .or_else(|| sum_fields(stats, &["prompt_tokens", "completion_tokens"]).filter(|&n| n > 0))
         .or_else(|| sum_fields(stats, &["input_tokens", "output_tokens"]).filter(|&n| n > 0))
-        .or_else(|| token_u64(&stats["session_total_llm_tokens"]))
-        .or_else(|| token_u64(&stats["total_tokens"]))
+        .or_else(|| token_u64(&stats["session_total_llm_tokens"]).filter(|&n| n > 0))
+        .or_else(|| token_u64(&stats["total_tokens"]).filter(|&n| n > 0))
         .or_else(|| sum_token_usage(stats))
 }
 
@@ -330,6 +331,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         candidates.truncate(MAX_CACHED_SESSIONS);
     }
 
+    let current_tz = logs::local_tz_offset_secs();
     let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut active = HashSet::new();
     let mut summary = TokenSummary::default();
@@ -367,7 +369,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         let get_cached = |path: &Path, modified: SystemTime, len: u64| {
             cache
                 .get(path)
-                .filter(|c| c.len == len && c.modified == modified)
+                .filter(|c| c.len == len && c.modified == modified && c.tz_offset_secs == current_tz)
                 .map(|c| c.daily_tokens.clone())
         };
         for (modified, len, cand) in candidates {
@@ -424,6 +426,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                         CachedSession {
                             len,
                             modified,
+                            tz_offset_secs: current_tz,
                             daily_tokens: arc,
                         },
                     ));
@@ -448,6 +451,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                                 CachedSession {
                                     len: meta_len,
                                     modified: meta_mod,
+                                    tz_offset_secs: current_tz,
                                     daily_tokens: arc,
                                 },
                             ));
@@ -473,6 +477,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                         CachedSession {
                             len: msg_len,
                             modified: msg_mod,
+                            tz_offset_secs: current_tz,
                             daily_tokens: Some(arc),
                         },
                     ));

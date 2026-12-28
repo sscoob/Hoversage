@@ -92,10 +92,27 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
     }
 }
 
-/// Returns true if `exe` looks like a local `cargo` dev build (`...\target\debug\...` or `release`).
+/// Returns true if `exe` looks like a local `cargo` dev build (`...\target\debug\...`,
+/// `...\target\release\...`, or `...\target\<triple>\release\...`).
 pub fn is_cargo_target_exe(exe: &Path) -> bool {
-    let lower = exe.to_string_lossy().to_ascii_lowercase();
-    lower.contains(r"\target\debug\") || lower.contains(r"\target\release\")
+    let comps: Vec<String> = exe
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let is_profile = |s: &str| {
+        s == "debug"
+            || s == "release"
+            || s.starts_with("debug-")
+            || s.starts_with("release-")
+    };
+    comps.iter().enumerate().any(|(i, c)| {
+        c == "target"
+            && (comps.get(i + 1).is_some_and(|p| is_profile(p))
+                || comps.get(i + 2).is_some_and(|p| is_profile(p)))
+    })
 }
 
 /// If a Start Menu shortcut already exists and points at an older location, keep it following
@@ -137,8 +154,17 @@ mod tests {
         assert!(is_cargo_target_exe(Path::new(
             r"C:\Projects\Hoversage\target\debug\hoversage.exe"
         )));
+        assert!(is_cargo_target_exe(Path::new(
+            r"C:\Projects\Hoversage\target\x86_64-pc-windows-msvc\release\hoversage.exe"
+        )));
+        assert!(is_cargo_target_exe(Path::new(
+            r"C:\Projects\Hoversage\target\release-lto\hoversage.exe"
+        )));
         assert!(!is_cargo_target_exe(Path::new(
             r"C:\Users\me\AppData\Local\Programs\Hoversage\hoversage.exe"
+        )));
+        assert!(!is_cargo_target_exe(Path::new(
+            r"C:\Users\target\AppData\Local\Programs\Hoversage\hoversage.exe"
         )));
     }
 }

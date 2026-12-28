@@ -15,9 +15,10 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
-    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-    WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_PROXY_INFO,
+    WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_PROXY_INFO,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
 
@@ -74,6 +75,7 @@ unsafe fn system_uses_proxy() -> bool {
 
 pub struct Agent {
     session: Mutex<Option<Arc<WinHttpHandle>>>,
+    direct_session: Mutex<Option<Arc<WinHttpHandle>>>,
     connect_timeout: Duration,
     read_timeout: Duration,
     total_timeout: Duration,
@@ -87,31 +89,37 @@ impl Agent {
     ) -> Self {
         Self {
             session: Mutex::new(None),
+            direct_session: Mutex::new(None),
             connect_timeout,
             read_timeout,
             total_timeout,
         }
     }
 
-    /// Release the cached WinHTTP session between idle refresh intervals so WinHTTP closes
+    /// Release cached WinHTTP sessions between idle refresh intervals so WinHTTP closes
     /// keep-alive sockets/worker threads and picks up any VPN/proxy changes on the next poll.
     pub fn release_idle_session(&self) {
-        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.direct_session.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn session_handle(&self) -> Option<Arc<WinHttpHandle>> {
+    fn session_handle(&self, force_direct: bool) -> Option<Arc<WinHttpHandle>> {
+        let slot = if force_direct {
+            &self.direct_session
+        } else {
+            &self.session
+        };
         {
-            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref h) = *guard {
                 return Some(Arc::clone(h));
             }
         }
         let created = unsafe {
-            let access = if system_uses_proxy() {
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-            } else {
+            let access = if force_direct || !system_uses_proxy() {
                 WINHTTP_ACCESS_TYPE_NO_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
             };
             let mut h = WinHttpOpen(
                 w!("Hoversage"),
@@ -120,7 +128,7 @@ impl Agent {
                 PCWSTR::null(),
                 0,
             );
-            if h.is_null() && access != WINHTTP_ACCESS_TYPE_DEFAULT_PROXY {
+            if h.is_null() && !force_direct && access != WINHTTP_ACCESS_TYPE_DEFAULT_PROXY {
                 h = WinHttpOpen(
                     w!("Hoversage"),
                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -131,6 +139,23 @@ impl Agent {
             }
             if h.is_null() {
                 return None;
+            }
+            // Enforce TLS 1.2+ floor (preferring TLS 1.3 when OS SChannel supports it).
+            let tls_12_13: u32 =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            if WinHttpSetOption(
+                Some(h),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_12_13.to_ne_bytes()),
+            )
+            .is_err()
+            {
+                let tls_12: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                let _ = WinHttpSetOption(
+                    Some(h),
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    Some(&tls_12.to_ne_bytes()),
+                );
             }
             // Automatic OS gzip/deflate decompression.
             let decomp: u32 =
@@ -156,7 +181,7 @@ impl Agent {
             );
             Arc::new(WinHttpHandle(h))
         };
-        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref existing) = *guard {
             return Some(Arc::clone(existing));
         }
@@ -280,7 +305,12 @@ impl<'a> Request<'a> {
         default_content_type: Option<&str>,
     ) -> std::result::Result<Response, Error> {
         let parsed = parse_url(&self.url).ok_or(Error::Transport)?;
-        let session_arc = self.agent.session_handle().ok_or(Error::Transport)?;
+        // Route loopback requests through a dedicated NO_PROXY session so system/PAC/VPN proxies
+        // can never intercept local Antigravity probes or receive x-codeium-csrf-token.
+        let session_arc = self
+            .agent
+            .session_handle(is_loopback_host(parsed.host))
+            .ok_or(Error::Transport)?;
         let session = session_arc.0;
 
         let mut target = if parsed.path_and_query.starts_with('/') {
@@ -404,6 +434,16 @@ impl<'a> Request<'a> {
             if WinHttpSendRequest(req, None, body_ptr, body_len, body_len, 0).is_err() {
                 return Err(Error::Transport);
             }
+            let mut cur_rw_ms = rw_ms;
+            let rem_before_recv = deadline.saturating_duration_since(Instant::now()).as_millis();
+            if rem_before_recv == 0 {
+                return Err(Error::Transport);
+            }
+            let rem_recv_i32 = rem_before_recv.min(i32::MAX as u128).max(1) as i32;
+            if rem_recv_i32 < cur_rw_ms {
+                cur_rw_ms = rem_recv_i32;
+                let _ = WinHttpSetTimeouts(req, connect_ms, connect_ms, cur_rw_ms, cur_rw_ms);
+            }
             if WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
                 return Err(Error::Transport);
             }
@@ -429,10 +469,19 @@ impl<'a> Request<'a> {
             } else {
                 None
             };
+            if status >= 400 {
+                return Err(Error::Status(
+                    status,
+                    Response {
+                        status,
+                        retry_after,
+                        body: Vec::new(),
+                    },
+                ));
+            }
 
             let mut out = Vec::with_capacity(4096);
             let mut chunk = [0u8; 16 * 1024];
-            let mut cur_rw_ms = rw_ms;
             loop {
                 let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis();
                 if rem_ms == 0 {
@@ -465,16 +514,11 @@ impl<'a> Request<'a> {
                 out.extend_from_slice(&chunk[..got as usize]);
             }
 
-            let resp = Response {
+            Ok(Response {
                 status,
                 retry_after,
                 body: out,
-            };
-            if status >= 400 {
-                Err(Error::Status(status, resp))
-            } else {
-                Ok(resp)
-            }
+            })
         }
     }
 }
@@ -518,13 +562,16 @@ fn parse_url(raw: &str) -> Option<ParsedUrl<'_>> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
     let default_port = if secure { 443 } else { 80 };
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open.find(']')?;
-        let h = &after_open[..close];
+        let inner = &after_open[..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
         let rem = &after_open[close + 1..];
         let port = if let Some(p) = rem.strip_prefix(':') {
             p.parse::<u16>().ok().filter(|&p| p > 0)?
@@ -533,8 +580,11 @@ fn parse_url(raw: &str) -> Option<ParsedUrl<'_>> {
         } else {
             return None;
         };
-        (h, port)
+        (&authority[..=close + 1], port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
         let port = p.parse::<u16>().ok().filter(|&p| p > 0)?;
         (h, port)
     } else {
@@ -551,6 +601,23 @@ fn parse_url(raw: &str) -> Option<ParsedUrl<'_>> {
     })
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 fn is_safe_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -559,7 +626,7 @@ fn is_safe_header_name(name: &str) -> bool {
 }
 
 fn is_safe_header_value(val: &str) -> bool {
-    val.bytes().all(|b| b >= 0x20 && b != 0x7F || b == b'\t')
+    !val.is_empty() && val.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t')
 }
 
 fn push_query_encoded(out: &mut String, s: &str) {
@@ -628,9 +695,32 @@ mod tests {
         assert_eq!(f.port, 8443);
         assert_eq!(f.path_and_query, "/v1");
 
+        let v6 = parse_url("http://[::1]:8080/rpc").unwrap();
+        assert!(!v6.secure);
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path_and_query, "/rpc");
+
         assert!(parse_url("file:///etc/passwd").is_none());
         assert!(parse_url("https://user:pass@host/a").is_none());
         assert!(parse_url("https://host/a\r\nEvil: 1").is_none());
+        assert!(parse_url("https://evil.com\\@good.com/a").is_none());
+        assert!(parse_url("http://::1/a").is_none());
+        assert!(parse_url("https://host:443:443/a").is_none());
+        assert!(parse_url("http://[not-ipv6]:80/a").is_none());
+
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.1.5"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::ffff:127.0.0.1]"));
+        assert!(!is_loopback_host("127.evil.com"));
+        assert!(!is_loopback_host("api.anthropic.com"));
+
+        assert!(is_safe_header_value("Bearer abc.123"));
+        assert!(!is_safe_header_value(""));
+        assert!(!is_safe_header_value("bad\r\nvalue"));
+        assert!(!is_safe_header_value("non-ascii-\u{00E9}"));
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {

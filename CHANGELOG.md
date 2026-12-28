@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-28
+
+### Security
+
+- **WinHTTP proxy bypass, TLS 1.2+ floor & parser hardening** — Routed loopback requests (`127.0.0.0/8`, `localhost`, `[::1]`, `[::ffff:127.0.0.0/8]`) through a dedicated `WINHTTP_ACCESS_TYPE_NO_PROXY` session in `src/http.rs` so local Antigravity probes cannot fail or leak `x-codeium-csrf-token` through system/PAC/VPN proxies. Enforced `TLS 1.2 | TLS 1.3` on WinHTTP sessions, restricted request header values to non-empty printable ASCII/tab, preserved IPv6 brackets in `parse_url` while rejecting backslashes and malformed multi-colon authorities, enforced total-timeout clamping before `WinHttpReceiveResponse`, skipped reading 4 MiB error bodies on `>= 400` responses, and released idle WinHTTP sessions at the end of `providers::fetch_selected`.
+- **Consistent local path validation across env vars & `PATH`** — Applied `t3::is_safe_local_path` (rejecting UNC paths, device paths, relative paths, and `..` traversal) to `PATH` and env lookups in `copilot.rs`, `gemini.rs`, `kiro.rs`, `antigravity.rs`, and `localdb.rs`, and switched Copilot OAuth directory discovery to cached Known Folders (`config_dir`/`data_local_dir`).
+
+### Fixed
+
+- **Timezone-aware, panic-safe log caches** — Guarded `LogCache` disk deserialization against invalid `SystemTime` nanoseconds/overflow, oversized `head_len`, and `parsed_offset > len` so corrupt `scan_*.json` files can never panic inside `Once`; invalidated local-date caches automatically on Windows timezone changes across `logs.rs` (`DISK_CACHE_VERSION = 2`), `gemini.rs`, `cline.rs`, `vibe.rs`, and `roo.rs`; trimmed oversized disk caches newest-first instead of silently dropping writes forever.
+- **Provider fallback, serde & persistence edge cases** — Split Copilot's `gh` CLI cache into `Unavailable` vs `Rejected` so 401/403 backoffs return `Expired` without wiping `last_good` or double-spawning `gh.exe`; reused cached `t3` `settings.json` entries on transient read/parse failures; let Antigravity outages flow through `finish_probe`/`with_last_good` to preserve `plan`, `fetched_at`, and 6-hour staleness while clamping loaded bars and preserving local-only/signed-in standalone states; eliminated remaining `serde_json::Value` DOM allocations in `codex.rs`/`antigravity.rs`, tolerated non-string IDs in `claude.rs`, handled `0` totals in `codex.rs`/`vibe.rs`, cached valid zero-token Cline session files, and preserved pending async config saves when synchronous `AppConfig::save()` fails.
+- **Multi-monitor DPI, shell lifecycle & build hygiene** — Resolved per-monitor DPI via `GetDpiForMonitor` in `position_and_resize`, `WM_WINDOWPOSCHANGING`, and `WM_MOVING`; keyed window icons by DPI-scaled `GetSystemMetricsForDpi` sizes and refreshed them on `WM_DPICHANGED`/`ToggleAutoHide`; updated `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`), and `TIMER_SOON_ID` (queuing if busy); flushed pending saves and unregistered hotkeys on panic/exit; expanded `is_cargo_target_exe` for target triples and custom profiles; added `winhttp.dll`/`iphlpapi.dll` to MSVC `/DELAYLOAD`; honored `CARGO_TARGET_DIR` with atomic staged replacement in `install.ps1`.
+
+### Changed
+
+- **UI polish, draggable scrollbar, keyboard UX & text-layout caching** — Keyed `TextLayoutCache` by `(format, quantized width, quantized height)` to eliminate `SetMaxWidth` thrashing and added `draw_text_uncached` for animated/blinking/tooltip strings; stopped unfocused Search/Rename 2 Hz caret wakeups, wasted 2.4s post-open repaints when provider icons are enabled, and header aura jumps between sweeps; fixed Light-mode pace tick and unfilled threshold tick contrast; added clickable/draggable overlay scrollbar, smooth History Top Account hover/press animations, grouped thousands in copied History totals, single-click expand / double-click collapse on cards, `AltGr`-safe keyboard shortcuts, `Ctrl+V` paste and `Delete`/`Left`/`Right`/`Home` in Rename, and `Ctrl+V` + `Up`/`Down`/`PgUp`/`PgDn` scrolling while Search is active.
+
 ## [0.28.0] - 2026-12-27
 
 ### Changed

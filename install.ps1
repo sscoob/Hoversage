@@ -11,7 +11,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Hoversage"
 $InstallExe = Join-Path $InstallDir "hoversage.exe"
-$ReleaseExe = Join-Path $RepoRoot "target\release\hoversage.exe"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$ReleaseExe = Join-Path $TargetDir "release\hoversage.exe"
 
 if (-not $SkipBuild) {
     Write-Host "Building Hoversage (release)..."
@@ -44,13 +45,16 @@ if ($running) {
 }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+$TempExe = "$InstallExe.tmp"
 $copied = $false
 for ($attempt = 1; $attempt -le 5; $attempt++) {
     try {
-        Copy-Item -Path $ReleaseExe -Destination $InstallExe -Force
+        Copy-Item -Path $ReleaseExe -Destination $TempExe -Force
+        Move-Item -Path $TempExe -Destination $InstallExe -Force
         $copied = $true
         break
     } catch {
+        Remove-Item -Path $TempExe -Force -ErrorAction SilentlyContinue
         if ($attempt -eq 5) { throw }
         Start-Sleep -Milliseconds (200 * $attempt)
     }

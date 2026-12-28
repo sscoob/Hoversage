@@ -4,8 +4,12 @@ use chrono::{Local, TimeZone};
 
 fn data_dir(home: &Path, real_home: bool) -> std::path::PathBuf {
     if real_home {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return std::path::PathBuf::from(xdg);
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| t3::is_safe_local_path(p))
+        {
+            return xdg;
         }
     }
     home.join(".local/share")

@@ -9,6 +9,7 @@ const MAX_CACHED_SESSIONS: usize = 4096;
 struct CachedSession {
     len: u64,
     modified: SystemTime,
+    tz_offset_secs: i32,
     day: NaiveDate,
     tokens: u64,
 }
@@ -121,6 +122,7 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         candidates.truncate(MAX_CACHED_SESSIONS);
     }
+    let current_tz = logs::local_tz_offset_secs();
     let cache_lock = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut active = HashSet::new();
     let mut misses = Vec::new();
@@ -130,7 +132,7 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
         for (modified, len, path) in candidates {
             if let Some(hit) = cache
                 .get(&path)
-                .filter(|c| c.len == len && c.modified == modified)
+                .filter(|c| c.len == len && c.modified == modified && c.tz_offset_secs == current_tz)
             {
                 active.insert(path);
                 if hit.tokens > 0 && logs::add_date(&mut summary, today, hit.day, hit.tokens) {
@@ -144,7 +146,8 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     let mut parsed_misses = Vec::with_capacity(misses.len());
     let mut failed_paths = Vec::new();
     for (modified, len, path) in misses {
-        if let Some((day, tokens)) = read(&path).and_then(|v| session_tokens(&v)) {
+        if let Some(v) = read(&path) {
+            let (day, tokens) = session_tokens(&v).unwrap_or((today, 0));
             active.insert(path.clone());
             if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
                 summary.today_sessions = summary.today_sessions.saturating_add(1);
@@ -154,6 +157,7 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                 CachedSession {
                     len,
                     modified,
+                    tz_offset_secs: current_tz,
                     day,
                     tokens,
                 },

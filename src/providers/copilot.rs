@@ -33,30 +33,31 @@ fn gh_candidates(
         }
     };
     if let Some(path) = env_fn("PATH") {
-        for dir in env::split_paths(&path).filter(|d| d.is_absolute()) {
+        for dir in env::split_paths(&path).filter(|d| t3::is_safe_local_path(d)) {
             push(dir.join("gh.exe"));
         }
     }
+    let safe_env = |var: &str| {
+        env_fn(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| t3::is_safe_local_path(p))
+    };
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(pf) = env_fn(var).filter(|v| !v.is_empty()) {
-            push(PathBuf::from(pf).join("GitHub CLI").join("gh.exe"));
+        if let Some(pf) = safe_env(var) {
+            push(pf.join("GitHub CLI").join("gh.exe"));
         }
     }
-    if let Some(local) = env_fn("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        let l = PathBuf::from(local);
+    if let Some(l) = safe_env("LOCALAPPDATA") {
         push(l.join("Programs").join("GitHub CLI").join("gh.exe"));
         push(l.join("Microsoft").join("WinGet").join("Links").join("gh.exe"));
     }
-    if let Some(scoop) = env_fn("SCOOP")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join("scoop")))
-    {
+    if let Some(scoop) = safe_env("SCOOP").or_else(|| home.map(|h| h.join("scoop"))) {
         push(scoop.join("shims").join("gh.exe"));
         push(scoop.join("apps/gh/current/bin/gh.exe"));
     }
-    if let Some(pd) = env_fn("ProgramData").filter(|v| !v.is_empty()) {
-        push(PathBuf::from(pd).join("chocolatey/bin/gh.exe"));
+    if let Some(pd) = safe_env("ProgramData") {
+        push(pd.join("chocolatey/bin/gh.exe"));
     }
     candidates
 }
@@ -92,7 +93,14 @@ fn find_gh_exe() -> Option<PathBuf> {
 
 enum GhTokenCache {
     Token(String, Instant),
-    FailedAt(Instant),
+    Unavailable(Instant),
+    Rejected(Instant),
+}
+
+enum GhTokenResult {
+    Token { value: String, from_cache: bool },
+    Unavailable,
+    Rejected,
 }
 
 const GH_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -193,51 +201,73 @@ fn spawn_gh_token() -> Option<String> {
         .map(str::to_owned)
 }
 
-fn gh_token_cached(force_refresh: bool) -> Option<String> {
+fn gh_token_cached(force_refresh: bool) -> GhTokenResult {
     if !force_refresh {
         let guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(GhTokenCache::Token(t, at)) if at.elapsed() < GH_TOKEN_TTL => {
-                return Some(t.clone())
+                return GhTokenResult::Token {
+                    value: t.clone(),
+                    from_cache: true,
+                };
             }
-            Some(GhTokenCache::FailedAt(at)) if at.elapsed() < GH_FAIL_BACKOFF => return None,
+            Some(GhTokenCache::Unavailable(at)) if at.elapsed() < GH_FAIL_BACKOFF => {
+                return GhTokenResult::Unavailable;
+            }
+            Some(GhTokenCache::Rejected(at)) if at.elapsed() < GH_FAIL_BACKOFF => {
+                return GhTokenResult::Rejected;
+            }
             _ => {}
         }
     }
     let fetched = spawn_gh_token();
     let mut guard = gh_cache().lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(match &fetched {
-        Some(t) => GhTokenCache::Token(t.clone(), Instant::now()),
-        None => GhTokenCache::FailedAt(Instant::now()),
-    });
-    fetched
+    match fetched {
+        Some(t) => {
+            *guard = Some(GhTokenCache::Token(t.clone(), Instant::now()));
+            GhTokenResult::Token {
+                value: t,
+                from_cache: false,
+            }
+        }
+        None => {
+            *guard = Some(GhTokenCache::Unavailable(Instant::now()));
+            GhTokenResult::Unavailable
+        }
+    }
 }
 
-fn token_with_source(home: &Path) -> Option<(String, TokenSource)> {
+fn token_with_source(home: &Path) -> Result<Option<(String, TokenSource, bool)>> {
     for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = env::var(var) {
             if let Some(clean) = balance::clean_token(&value) {
-                return Some((clean.to_owned(), TokenSource::Env));
+                return Ok(Some((clean.to_owned(), TokenSource::Env, false)));
             }
         }
     }
     let dirs = [
-        env::var_os("APPDATA").map(|p| PathBuf::from(p).join("GitHub Copilot")),
-        env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("github-copilot")),
+        crate::win_util::config_dir().map(|p| p.join("GitHub Copilot")),
+        crate::win_util::data_local_dir().map(|p| p.join("github-copilot")),
         Some(home.join(".config/github-copilot")),
     ];
     for dir in dirs.into_iter().flatten() {
         for file in ["apps.json", "hosts.json"] {
             if let Some(value) = read(&dir.join(file)).as_ref().and_then(stored_token) {
-                return Some((value.into(), TokenSource::OAuthFile));
+                return Ok(Some((value.into(), TokenSource::OAuthFile, false)));
             }
         }
     }
-    gh_token_cached(false).map(|t| (t, TokenSource::GhCli))
+    match gh_token_cached(false) {
+        GhTokenResult::Token { value, from_cache } => {
+            Ok(Some((value, TokenSource::GhCli, from_cache)))
+        }
+        GhTokenResult::Unavailable => Ok(None),
+        GhTokenResult::Rejected => Err(EXPIRED),
+    }
 }
 
 pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<()> {
-    let Some((token, source)) = token_with_source(home) else {
+    let Some((token, source, from_cache)) = token_with_source(home)? else {
         return Ok(());
     };
     let call = |tok: &str| {
@@ -252,19 +282,27 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
     };
     let data = match call(&token) {
         Err("Account access denied") if source == TokenSource::GhCli => {
-            if let Some(fresh) = gh_token_cached(true).filter(|t| t != &token) {
+            let fresh = if from_cache {
+                match gh_token_cached(true) {
+                    GhTokenResult::Token { value, .. } if value != token => Some(value),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(fresh) = fresh {
                 match call(&fresh) {
                     Ok(v) => v,
                     Err("Account access denied") => {
                         *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(GhTokenCache::FailedAt(Instant::now()));
+                            Some(GhTokenCache::Rejected(Instant::now()));
                         return Err(EXPIRED);
                     }
                     Err(e) => return Err(e),
                 }
             } else {
                 *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(GhTokenCache::FailedAt(Instant::now()));
+                    Some(GhTokenCache::Rejected(Instant::now()));
                 return Err(EXPIRED);
             }
         }
@@ -489,14 +527,31 @@ mod tests {
         #[cfg(windows)]
         {
             let candidates = gh_candidates(Some(Path::new(r"C:\Users\u")), |k| match k {
+                "PATH" => Some(r"\\evil\share;relative\bin;C:\Tools".into()),
                 "LOCALAPPDATA" => Some(r"C:\Users\u\AppData\Local".into()),
                 "SCOOP" => Some(r"D:\Scoop".into()),
+                "ProgramData" => Some(r"\\attacker\c$".into()),
                 _ => None,
             });
+            assert!(candidates.contains(&PathBuf::from(r"C:\Tools\gh.exe")));
             assert!(candidates.contains(&PathBuf::from(r"D:\Scoop\shims\gh.exe")));
             assert!(candidates.contains(&PathBuf::from(
                 r"C:\Users\u\AppData\Local\Microsoft\WinGet\Links\gh.exe"
             )));
+            assert!(!candidates
+                .iter()
+                .any(|p| p.to_string_lossy().contains("evil")
+                    || p.to_string_lossy().contains("attacker")
+                    || p.to_string_lossy().contains("relative")));
         }
+
+        // Verify rejected vs unavailable gh backoff states don't conflate expired auth with NotDetected.
+        *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(GhTokenCache::Rejected(Instant::now()));
+        assert!(matches!(gh_token_cached(false), GhTokenResult::Rejected));
+        *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(GhTokenCache::Unavailable(Instant::now()));
+        assert!(matches!(gh_token_cached(false), GhTokenResult::Unavailable));
+        clear_backoff();
     }
 }

@@ -228,6 +228,7 @@ fn parse(reader: impl std::io::Read) -> Result<Task> {
 struct CachedTask {
     modified: SystemTime,
     size: u64,
+    tz_offset_secs: i32,
     task: Task,
 }
 
@@ -362,6 +363,7 @@ fn scan_roots_locked(
         file_list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         file_list.truncate(MAX_CACHED_TASKS);
     }
+    let current_tz = logs::local_tz_offset_secs();
     let mut misses = Vec::new();
     let mut active = HashSet::new();
     {
@@ -376,7 +378,7 @@ fn scan_roots_locked(
             }
             if cache
                 .get(path)
-                .is_some_and(|c| c.modified == *modified && c.size == *size)
+                .is_some_and(|c| c.modified == *modified && c.size == *size && c.tz_offset_secs == current_tz)
             {
                 active.insert(path.clone());
             } else {
@@ -403,6 +405,7 @@ fn scan_roots_locked(
             CachedTask {
                 modified,
                 size,
+                tz_offset_secs: current_tz,
                 task,
             },
         ));

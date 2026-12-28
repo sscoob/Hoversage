@@ -75,7 +75,7 @@ fn kiro_exe_candidates(
         }
     };
     if let Some(path) = env_fn("PATH").filter(|v| !v.is_empty()) {
-        for pdir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+        for pdir in std::env::split_paths(&path).filter(|d| t3::is_safe_local_path(d)) {
             push(pdir.join("kiro-cli.exe"));
         }
     }

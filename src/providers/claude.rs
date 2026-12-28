@@ -27,14 +27,14 @@ pub(super) fn persist_scan_cache() {
 struct ClaudeRow<'a> {
     #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
     timestamp: Option<i64>,
-    #[serde(rename = "sessionId", borrow)]
+    #[serde(rename = "sessionId", default, borrow, deserialize_with = "logs::de_flex_opt_cow_str")]
     session_id: Option<Cow<'a, str>>,
     message: Option<ClaudeMsg<'a>>,
 }
 
 #[derive(Deserialize)]
 struct ClaudeMsg<'a> {
-    #[serde(borrow)]
+    #[serde(default, borrow, deserialize_with = "logs::de_flex_opt_cow_str")]
     id: Option<Cow<'a, str>>,
     usage: Option<ClaudeUsage>,
 }

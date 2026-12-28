@@ -7,13 +7,14 @@ use crate::shortcut;
 use crate::types::{AccountKey, ProviderSnapshot, ProviderStatus, UsageReport};
 use crate::ui::anim::ease_out_cubic;
 use crate::ui::renderer::{
-    D2dRenderer, HitZone, UiAction, UiState, ViewMode, HEADER_H, MAX_POPUP_HEIGHT_DIP,
-    MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP, RESIZE_BORDER_DIP,
+    grouped_count, D2dRenderer, HitZone, UiAction, UiState, ViewMode, FOOTER_H, HEADER_H,
+    MAX_POPUP_HEIGHT_DIP, MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP, RESIZE_BORDER_DIP,
 };
 use crate::win_util::{
-    clamp_window_size, copy_text, dip_point, dock_margin, dock_position, dpi_for_window, fit_popup,
-    open_url, query_reduced_motion, set_app_user_model_id, set_window_opacity, snap_edges,
-    system_theme, window_exe, work_area, ComGuard, SnapPreset,
+    clamp_window_size, copy_text, dip_point, dock_margin, dock_position, dpi_for_monitor,
+    dpi_for_window, fit_popup, open_url, query_reduced_motion, read_clipboard_text,
+    set_app_user_model_id, set_window_opacity, snap_edges, system_theme, window_exe, work_area,
+    ComGuard, SnapPreset,
 };
 use chrono::Utc;
 use std::sync::{Arc, Mutex};
@@ -37,13 +38,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
     UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_NEXT, VK_OEM_2,
-    VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
@@ -53,7 +56,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowExW, FindWindowW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
@@ -61,7 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDC_HAND, IDC_SIZENS, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONEXCLAMATION, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SIZE_MINIMIZED, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
@@ -300,6 +305,37 @@ impl RenameEdit {
             self.text.pop();
         }
     }
+
+    fn delete(&mut self) -> bool {
+        self.high_surrogate = None;
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paste(&mut self, raw: &str) -> bool {
+        self.high_surrogate = None;
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        }
+        let remaining = crate::config::NICKNAME_LIMIT.saturating_sub(self.text.chars().count());
+        let mut added = false;
+        for ch in clean.chars().take(remaining) {
+            self.text.push(ch);
+            added = true;
+        }
+        added
+    }
 }
 
 const ALERT_SNOOZE: Duration = Duration::from_secs(3600);
@@ -340,6 +376,7 @@ struct AppState {
     hover_point: Option<(f32, f32)>,
     last_hover_action: Option<UiAction>,
     pressed_action: Option<UiAction>,
+    dragging_scrollbar: bool,
     focused_action: Option<UiAction>,
     hot_only: bool,
     filter_active: bool,
@@ -363,7 +400,7 @@ struct AppState {
     tray_icon_cache: std::collections::HashMap<IconFrameKey, HICON>,
     win_icon_big: Option<HICON>,
     win_icon_small: Option<HICON>,
-    last_win_icon_key: Option<(crate::config::AccentColor, u8, u8)>,
+    last_win_icon_key: Option<(crate::config::AccentColor, u8, u8, i32, i32)>,
     tray_added: bool,
     taskbar_created_msg: u32,
     replace_msg: u32,
@@ -606,16 +643,19 @@ impl AppState {
             _ => 0,
         };
         let fill_step = (crate::icon::fill_for(peak) * 20.0).round() as u8;
-        let key = (self.config.accent, tier, fill_step);
+        let dpi_u32 = self.dpi().round().clamp(96.0, 480.0) as u32;
+        let (big_sz, small_sz) = unsafe {
+            let b = GetSystemMetricsForDpi(SM_CXICON, dpi_u32);
+            let s = GetSystemMetricsForDpi(SM_CXSMICON, dpi_u32);
+            (
+                if b > 0 { b } else { GetSystemMetrics(SM_CXICON) }.clamp(16, 64),
+                if s > 0 { s } else { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 32),
+            )
+        };
+        let key = (self.config.accent, tier, fill_step, big_sz, small_sz);
         if self.last_win_icon_key == Some(key) {
             return;
         }
-        let (big_sz, small_sz) = unsafe {
-            (
-                GetSystemMetrics(SM_CXICON).clamp(16, 64),
-                GetSystemMetrics(SM_CXSMICON).clamp(16, 32),
-            )
-        };
         let big = create_window_icon(big_sz, self.config.accent, peak);
         let small = create_window_icon(small_sz, self.config.accent, peak);
         if big.is_some() && small.is_some() {
@@ -1095,19 +1135,6 @@ impl AppState {
 
     fn position_and_resize(&mut self, place: Place, show: bool) {
         unsafe {
-            let dpi = self.dpi();
-            let scale = dpi / 96.0;
-            let desired_w = (POPUP_WIDTH_DIP * scale).round() as i32;
-            let desired_h_dip = D2dRenderer::desired_height_dip(
-                &self.report,
-                &self.config,
-                self.view,
-                self.filter_active || self.rename.is_some(),
-                &self.filter_query,
-                self.hot_only,
-            );
-            let desired_h = (desired_h_dip * scale).round() as i32;
-
             let mut cursor = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut cursor);
             let mut current = RECT::default();
@@ -1118,6 +1145,7 @@ impl AppState {
                 Place::Open { .. } => self.config.popup_pos,
                 Place::Keep | Place::Snap(_) => None,
             };
+            let approx_w = (POPUP_WIDTH_DIP * self.dpi() / 96.0).round() as i32;
 
             let (anchor, mon) = if keep {
                 (
@@ -1126,7 +1154,7 @@ impl AppState {
                 )
             } else if let Some((x, bottom)) = saved {
                 let probe = POINT {
-                    x: x.saturating_add(desired_w / 2),
+                    x: x.saturating_add(approx_w / 2),
                     y: bottom.saturating_sub(1),
                 };
                 (
@@ -1138,6 +1166,18 @@ impl AppState {
             } else {
                 (None, MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
             };
+            let dpi = dpi_for_monitor(mon, self.dpi());
+            let scale = dpi / 96.0;
+            let desired_w = (POPUP_WIDTH_DIP * scale).round() as i32;
+            let desired_h_dip = D2dRenderer::desired_height_dip(
+                &self.report,
+                &self.config,
+                self.view,
+                self.filter_active || self.rename.is_some(),
+                &self.filter_query,
+                self.hot_only,
+            );
+            let desired_h = (desired_h_dip * scale).round() as i32;
             let work = work_area(mon);
             let top_dock = anchor.is_some() && self.config.popup_docked_top;
             let inset = dock_margin(dpi);
@@ -1250,6 +1290,7 @@ impl AppState {
         self.hover_point = None;
         self.last_hover_action = None;
         self.pressed_action = None;
+        self.dragging_scrollbar = false;
         unsafe {
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -1462,6 +1503,32 @@ impl AppState {
         }
     }
 
+    fn is_in_scrollbar_zone(&self, x: f32, y: f32) -> bool {
+        self.content_height > self.viewport_height + 2.0
+            && x >= POPUP_WIDTH_DIP - 12.0
+            && y >= HEADER_H
+            && y <= HEADER_H + self.viewport_height
+    }
+
+    fn scroll_to_scrollbar_y(&mut self, y: f32) {
+        let max_scroll = (self.content_height - self.viewport_height).max(0.0);
+        if max_scroll <= 0.0 {
+            return;
+        }
+        let ratio = (self.viewport_height / self.content_height).clamp(0.15, 1.0);
+        let track_h = (self.viewport_height - 12.0).max(1.0);
+        let thumb_h = track_h * ratio;
+        let travel = (track_h - thumb_h).max(1.0);
+        let track_top = HEADER_H + 6.0;
+        let frac = ((y - track_top - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+        let next = frac * max_scroll;
+        if (next - self.scroll_y).abs() > 0.1 {
+            self.scroll_y = next;
+            self.snap_scroll(next);
+            self.request_repaint();
+        }
+    }
+
     fn update_filter(&mut self) {
         self.invalidate_dashboard();
         self.focused_action = None;
@@ -1612,7 +1679,7 @@ impl AppState {
                     let text = format!(
                         "{} (30d): {} tokens ({share} of 30d total)",
                         snap.display_name(),
-                        count
+                        grouped_count(count)
                     );
                     if copy_text(self.hwnd, &text) {
                         self.show_flash(format!("Copied 30d: {}", snap.display_name()));
@@ -1822,6 +1889,7 @@ impl AppState {
                 self.config.auto_hide_on_blur = !self.config.auto_hide_on_blur;
                 self.config.save_async();
                 self.sync_window_styles(true, false);
+                self.sync_window_icons();
                 self.show_flash(if self.config.auto_hide_on_blur {
                     "Auto-hide on click away: On"
                 } else {
@@ -2020,6 +2088,7 @@ impl AppState {
                 is_refreshing: self.refresh.is_refreshing,
                 autostart_enabled: self.autostart_enabled,
                 shortcut_enabled: self.shortcut_enabled,
+                window_active: self.window_active,
                 scroll_y: self.scroll_y,
                 hover_point: self.hover_point,
                 pressed_action: self.pressed_action,
@@ -2067,8 +2136,8 @@ impl AppState {
                     let next = match (prev_idx, reverse) {
                         (Some(i), false) if i + 1 < body.len() => Some(body[i + 1].action),
                         (Some(i), true) if i > 0 => Some(body[i - 1].action),
-                        (_, false) => body.last().map(|z| z.action),
-                        (_, true) => body.first().map(|z| z.action),
+                        (_, false) => body.first().map(|z| z.action),
+                        (_, true) => body.last().map(|z| z.action),
                     };
                     if let Some(action) = next {
                         self.focused_action = Some(action);
@@ -2086,7 +2155,7 @@ impl AppState {
                     16
                 } else if outcome.ambient && allow_ambient {
                     84
-                } else if outcome.caret_blink {
+                } else if outcome.caret_blink && self.window_active {
                     outcome.next_wake_ms.map_or(500, |w| w.min(500))
                 } else if allow_ambient || self.flash.is_some() {
                     outcome.next_wake_ms.unwrap_or(0)
@@ -2322,6 +2391,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             hover_point: None,
             last_hover_action: None,
             pressed_action: None,
+            dragging_scrollbar: false,
             focused_action: None,
             hot_only: false,
             filter_active: false,
@@ -2416,6 +2486,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
 
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
         Ok(())
     }
 }
@@ -2448,6 +2521,11 @@ unsafe extern "system" fn wnd_proc(
         Err(_) => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
+                if (*ptr).hotkey_registered {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+                    (*ptr).hotkey_registered = false;
+                }
+                AppConfig::flush_pending_saves();
                 (*ptr).remove_tray();
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -2520,6 +2598,7 @@ unsafe fn wnd_proc_inner(
                 state.hover_point = None;
                 state.last_hover_action = None;
                 state.pressed_action = None;
+                state.dragging_scrollbar = false;
                 state.kill_timer(TIMER_TICK_ID);
                 if state.opacity_timer_on {
                     state.kill_timer(TIMER_OPACITY_ID);
@@ -2555,7 +2634,7 @@ unsafe fn wnd_proc_inner(
                 };
                 let (cx, cy) = clamp_window_size(
                     work_area(mon),
-                    state.dpi(),
+                    dpi_for_monitor(mon, state.dpi()),
                     POPUP_WIDTH_DIP,
                     MIN_POPUP_HEIGHT_DIP,
                     MAX_POPUP_HEIGHT_DIP,
@@ -2671,7 +2750,7 @@ unsafe fn wnd_proc_inner(
                 TIMER_SOON_ID => {
                     let _ = KillTimer(hwnd, TIMER_SOON_ID);
                     state.receive_refresh();
-                    state.trigger_refresh(false);
+                    state.trigger_refresh_inner(false, true);
                 }
                 TIMER_FLASH_ID => {
                     let _ = KillTimer(hwnd, TIMER_FLASH_ID);
@@ -2760,6 +2839,7 @@ unsafe fn wnd_proc_inner(
                 state.window_active = false;
                 state.last_deactivated_at = Some(Instant::now());
                 state.pressed_action = None;
+                state.dragging_scrollbar = false;
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
@@ -2784,8 +2864,16 @@ unsafe fn wnd_proc_inner(
             if theme_changed {
                 state.sync_dwm_style();
             }
-            if theme_changed || rm_changed {
-                state.add_or_update_tray(false);
+            let work_area_changed = wparam.0 == SPI_SETWORKAREA.0 as usize
+                && state.is_visible_unminimized()
+                && state.sizing_start_h_dip.is_none();
+            if work_area_changed {
+                state.position_and_resize(Place::Keep, false);
+            }
+            if theme_changed || rm_changed || work_area_changed {
+                if theme_changed || rm_changed {
+                    state.add_or_update_tray(false);
+                }
                 if rm_changed {
                     state.apply_opacity();
                 }
@@ -2794,6 +2882,7 @@ unsafe fn wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
+            state.refresh_dpi();
             if state.is_visible_unminimized() && state.sizing_start_h_dip.is_none() {
                 state.position_and_resize(Place::Keep, false);
                 state.request_repaint();
@@ -2836,7 +2925,9 @@ unsafe fn wnd_proc_inner(
         }
         WM_KEYDOWN => {
             let first = lparam.0 & (1 << 30) == 0;
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            // Ignore AltGr (Ctrl+Alt on European layouts) so typing `@`/`€` never triggers Ctrl shortcuts.
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && !alt;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let vk = wparam.0 as u16;
 
@@ -2849,8 +2940,18 @@ unsafe fn wnd_proc_inner(
                     k if k == VK_ESCAPE.0 => state.finish_rename(false),
                     k if k == VK_RETURN.0 && first => state.finish_rename(true),
                     k if k == VK_BACK.0 => edit.backspace(ctrl),
-                    k if k == VK_END.0 => edit.selected = false,
+                    k if k == VK_DELETE.0 => {
+                        let _ = edit.delete();
+                    }
+                    k if k == VK_END.0 || k == VK_HOME.0 || k == VK_LEFT.0 || k == VK_RIGHT.0 => {
+                        edit.selected = false;
+                    }
                     k if ctrl && k == u16::from(b'A') => edit.selected = !edit.text.is_empty(),
+                    k if ctrl && k == u16::from(b'V') => {
+                        if let Some(clip) = read_clipboard_text(hwnd) {
+                            let _ = edit.paste(&clip);
+                        }
+                    }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
                 state.request_repaint();
@@ -2899,6 +3000,37 @@ unsafe fn wnd_proc_inner(
                         if changed {
                             state.update_filter();
                         }
+                        return LRESULT(0);
+                    }
+                    k if ctrl && k == u16::from(b'V') => {
+                        state.filter_high_surrogate = None;
+                        if let Some(clip) = read_clipboard_text(hwnd) {
+                            let remaining = 32usize.saturating_sub(state.filter_query.chars().count());
+                            let mut added = false;
+                            for ch in clip.chars().filter(|c| !c.is_control()).take(remaining) {
+                                state.filter_query.push(ch);
+                                added = true;
+                            }
+                            if added {
+                                state.update_filter();
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    k if k == VK_UP.0 => {
+                        state.scroll_by(-42.0);
+                        return LRESULT(0);
+                    }
+                    k if k == VK_DOWN.0 => {
+                        state.scroll_by(42.0);
+                        return LRESULT(0);
+                    }
+                    k if k == VK_PRIOR.0 => {
+                        state.scroll_by(-state.viewport_height);
+                        return LRESULT(0);
+                    }
+                    k if k == VK_NEXT.0 => {
+                        state.scroll_by(state.viewport_height);
                         return LRESULT(0);
                     }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3020,7 +3152,13 @@ unsafe fn wnd_proc_inner(
         }
         WM_MOUSEMOVE => {
             let pt = dip_point(hwnd, lparam);
-            let moved = state.hover_point.replace(pt) != Some(pt);
+            if state.dragging_scrollbar {
+                state.hover_point = Some(pt);
+                state.scroll_to_scrollbar_y(pt.1);
+                return LRESULT(0);
+            }
+            let prev = state.hover_point.replace(pt);
+            let moved = prev != Some(pt);
             if !state.client_leave_armed {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3044,7 +3182,17 @@ unsafe fn wnd_proc_inner(
                     && pt.1 <= HEADER_H + state.viewport_height;
                 let needs_fine = in_body
                     && matches!(state.view, ViewMode::Dashboard | ViewMode::History);
-                if act_changed || needs_fine {
+                let grip_y = HEADER_H + state.viewport_height + FOOTER_H - RESIZE_BORDER_DIP - 2.0;
+                let near_bottom = |p: Option<(f32, f32)>| p.is_some_and(|(_, y)| y >= grip_y);
+                let near_sb = |p: Option<(f32, f32)>| {
+                    state.content_height > state.viewport_height + 2.0
+                        && p.is_some_and(|(x, _)| x >= POPUP_WIDTH_DIP - 18.0)
+                };
+                if act_changed
+                    || needs_fine
+                    || near_bottom(prev) != near_bottom(Some(pt))
+                    || near_sb(prev) != near_sb(Some(pt))
+                {
                     state.request_repaint();
                 }
             }
@@ -3098,9 +3246,8 @@ unsafe fn wnd_proc_inner(
             let hover_act = state.hit_test_action(dip.0, dip.1).map(|(_, a)| a);
             let act_changed = state.last_hover_action != hover_act;
             state.last_hover_action = hover_act;
-            let near_bottom = |p: Option<(f32, f32)>| {
-                p.is_some_and(|(_, y)| y >= HEADER_H + state.viewport_height + 10.0)
-            };
+            let grip_y = HEADER_H + state.viewport_height + FOOTER_H - RESIZE_BORDER_DIP - 2.0;
+            let near_bottom = |p: Option<(f32, f32)>| p.is_some_and(|(_, y)| y >= grip_y);
             if act_changed || near_bottom(prev) != near_bottom(Some(dip)) {
                 state.request_repaint();
             }
@@ -3141,9 +3288,8 @@ unsafe fn wnd_proc_inner(
                 && ScreenToClient(hwnd, &mut pt).as_bool()
                 && {
                     let scale = state.dpi() / 96.0;
-                    state
-                        .hit_test_action(pt.x as f32 / scale, pt.y as f32 / scale)
-                        .is_some()
+                    let (dx, dy) = (pt.x as f32 / scale, pt.y as f32 / scale);
+                    state.hit_test_action(dx, dy).is_some() || state.is_in_scrollbar_zone(dx, dy)
                 };
             SetCursor(if over_hit {
                 state.cursors.hand
@@ -3183,6 +3329,13 @@ unsafe fn wnd_proc_inner(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             state.focused_action = None;
             let (x, y) = dip_point(hwnd, lparam);
+            if state.is_in_scrollbar_zone(x, y) {
+                state.dragging_scrollbar = true;
+                state.pressed_action = None;
+                let _ = SetCapture(hwnd);
+                state.scroll_to_scrollbar_y(y);
+                return LRESULT(0);
+            }
             let hit = state.hit_test_action(x, y).map(|(_, a)| a);
             state.pressed_action = hit;
             if hit.is_some() {
@@ -3195,16 +3348,33 @@ unsafe fn wnd_proc_inner(
                 if state.filter_query.is_empty() {
                     state.position_and_resize(Place::Keep, false);
                 }
+            } else if msg == WM_LBUTTONDBLCLK {
+                if let Some(key) = card_at(state.view, &state.card_bounds, (x, y)) {
+                    let can_toggle = state.report.providers.iter().any(|p| {
+                        p.account_key() == key
+                            && !state.config.is_snapshot_hidden(p)
+                            && (state.config.is_snapshot_collapsed(p) || !p.bars.is_empty())
+                    });
+                    if can_toggle {
+                        state.handle_action(UiAction::ToggleCollapseCard(key));
+                        return LRESULT(0);
+                    }
+                }
             }
             state.request_repaint();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = dip_point(hwnd, lparam);
+            let was_dragging_sb = std::mem::take(&mut state.dragging_scrollbar);
             let clicked = state.hit_test_action(x, y).map(|(_, a)| a);
             let pressed = state.pressed_action.take();
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
+            }
+            if was_dragging_sb {
+                state.request_repaint();
+                return LRESULT(0);
             }
             if let Some(action) = clicked.filter(|action| pressed == Some(*action)) {
                 if state.rename.is_some()
@@ -3231,6 +3401,18 @@ unsafe fn wnd_proc_inner(
                 state.handle_action(action);
             } else if pressed.is_some() {
                 state.request_repaint();
+            } else if clicked.is_none() {
+                // Single-click anywhere on a collapsed card pill expands it smoothly.
+                if let Some(key) = card_at(state.view, &state.card_bounds, (x, y)) {
+                    let is_collapsed = state.report.providers.iter().any(|p| {
+                        p.account_key() == key
+                            && !state.config.is_snapshot_hidden(p)
+                            && state.config.is_snapshot_collapsed(p)
+                    });
+                    if is_collapsed {
+                        state.handle_action(UiAction::ToggleCollapseCard(key));
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -3265,7 +3447,8 @@ unsafe fn wnd_proc_inner(
             hit
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
-            if state.pressed_action.take().is_some() {
+            let was_sb = std::mem::take(&mut state.dragging_scrollbar);
+            if state.pressed_action.take().is_some() || was_sb {
                 state.request_repaint();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3288,7 +3471,7 @@ unsafe fn wnd_proc_inner(
             }
             let r = *proposed;
             let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
-            *proposed = snap_edges(r, work_area(mon), state.dpi());
+            *proposed = snap_edges(r, work_area(mon), dpi_for_monitor(mon, state.dpi()));
             LRESULT(1)
         }
         WM_EXITSIZEMOVE => {
@@ -3354,6 +3537,7 @@ unsafe fn wnd_proc_inner(
             } else {
                 state.position_and_resize(Place::Keep, false);
             }
+            state.sync_window_icons();
             state.request_repaint();
             LRESULT(0)
         }

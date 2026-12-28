@@ -29,8 +29,10 @@ pub(super) fn persist_scan_cache() {
 
 #[derive(Deserialize)]
 struct TranscriptRow {
-    created_at: Option<Value>,
-    timestamp: Option<Value>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    created_at: Option<i64>,
+    #[serde(default, deserialize_with = "logs::de_flex_utc_secs")]
+    timestamp: Option<i64>,
     #[serde(default, deserialize_with = "logs::de_flex_u64")]
     input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "logs::de_flex_u64")]
@@ -63,15 +65,10 @@ fn update_transcript(
         if total == 0 {
             return;
         }
-        let ts = row
-            .created_at
-            .as_ref()
-            .and_then(epoch)
-            .or_else(|| row.timestamp.as_ref().and_then(epoch));
-        let Some(ts) = ts else {
+        let Some(ts_secs) = row.created_at.or(row.timestamp) else {
             return;
         };
-        let day = days.date_for_utc_secs(ts.timestamp());
+        let day = days.date_for_utc_secs(ts_secs);
         let entry = counts.daily_tokens.entry(day).or_default();
         *entry = entry.saturating_add(total);
         counts.active_days.insert(day);
@@ -364,16 +361,22 @@ fn last_bars_file() -> Option<std::path::PathBuf> {
 }
 
 fn load_last_bars(v: &Value) -> HashMap<String, Vec<UsageBar>> {
-    if let Ok(map) = serde_json::from_value::<HashMap<String, Vec<UsageBar>>>(v.clone()) {
-        return map;
-    }
-    // Backward compatibility with v0.5.0/v0.6.0 single-account array format.
-    if let Ok(bars) = serde_json::from_value::<Vec<UsageBar>>(v.clone()) {
+    let mut map = if let Ok(map) = serde_json::from_value::<HashMap<String, Vec<UsageBar>>>(v.clone()) {
+        map
+    } else if let Ok(bars) = serde_json::from_value::<Vec<UsageBar>>(v.clone()) {
+        // Backward compatibility with v0.5.0/v0.6.0 single-account array format.
         let mut map = HashMap::new();
         map.insert(ProviderId::Antigravity.as_str().to_string(), bars);
-        return map;
+        map
+    } else {
+        HashMap::new()
+    };
+    for bars in map.values_mut() {
+        for b in bars {
+            b.used_percent = clamp_percent(b.used_percent);
+        }
     }
-    HashMap::new()
+    map
 }
 
 fn last_bars_map() -> &'static Mutex<HashMap<String, Vec<UsageBar>>> {
@@ -438,12 +441,7 @@ fn merge_last_bars(s: &mut ProviderSnapshot, result: Result<()>) -> (Result<()>,
         fill_from_last(s, entry, result.is_ok(), Utc::now());
         !bars_eq(&prev, entry)
     };
-    let final_res = if s.bars.is_empty() || result == Err(EXPIRED) {
-        result
-    } else {
-        Ok(())
-    };
-    (final_res, changed)
+    (result, changed)
 }
 
 fn has_profile_auth(profile_dir: &Path) -> bool {
@@ -616,9 +614,12 @@ fn fetch_standalone(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         Ok(())
     } else if let Some(config) = discover_legacy_config(home) {
         google_with_oauth(a, config, s)
-    } else if signed_in() && agy_exe(home).is_some() {
+    } else if signed_in() {
         Err("Antigravity quota unavailable")
     } else {
+        if s.local_tokens.is_some() {
+            s.status = ProviderStatus::Connected;
+        }
         Ok(())
     }
 }
@@ -897,7 +898,7 @@ fn agy_exe(home: &Path) -> Option<std::path::PathBuf> {
     let resolved = found.into_iter().next().or_else(|| {
         std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths)
-                .filter(|d| d.is_absolute())
+                .filter(|d| t3::is_safe_local_path(d))
                 .map(|d| d.join("agy.exe"))
                 .find(|p| p.is_file())
         })

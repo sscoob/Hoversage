@@ -13,10 +13,17 @@ fn main() {
         return;
     }
 
-    // Delay-load GUI/COM DLLs so CLI commands (--version, --history, --tokens, --json) don't map them.
+    // Delay-load GUI/COM/network DLLs so local CLI commands (--version, --history, --tokens) don't map them.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-lib=delayimp");
-        for dll in ["d2d1.dll", "dwrite.dll", "ole32.dll", "oleaut32.dll"] {
+        for dll in [
+            "d2d1.dll",
+            "dwrite.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "winhttp.dll",
+            "iphlpapi.dll",
+        ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
     }

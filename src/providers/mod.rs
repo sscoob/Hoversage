@@ -872,6 +872,7 @@ pub fn fetch_selected(
         persist_last_good();
     }
     persist_all_scan_caches();
+    a.release_idle_session();
     let updated_at = Utc::now();
     let today = updated_at.with_timezone(&chrono::Local).date_naive();
     UsageReport {

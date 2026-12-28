@@ -156,6 +156,47 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
     }
 }
 
+pub fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_UTF16_UNITS: usize = 1024;
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(hwnd).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !opened {
+            return None;
+        }
+        let result = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
+            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let bytes = GlobalSize(hmem);
+            if bytes < 2 {
+                return None;
+            }
+            let max_units = (bytes / 2).min(MAX_UTF16_UNITS);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hmem);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 /// Full path of the process that owns `hwnd`.
 pub fn window_exe(hwnd: HWND) -> Option<PathBuf> {
     use windows::Win32::System::Threading::{
@@ -339,6 +380,19 @@ pub fn dpi_for_window(hwnd: HWND) -> f32 {
         } else {
             d as f32
         }
+    }
+}
+
+pub fn dpi_for_monitor(mon: HMONITOR, fallback: f32) -> f32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let mut x = 0u32;
+    let mut y = 0u32;
+    if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok() && x > 0 {
+        x as f32
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        96.0
     }
 }
 
