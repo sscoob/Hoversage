@@ -395,6 +395,7 @@ struct AppState {
     was_minimized: bool,
     syncing_style: bool,
     hiding: bool,
+    in_size_move: bool,
     sizing_start_h_dip: Option<f32>,
     tray_icon: Option<HICON>,
     last_tray_icon_frame: Option<IconFrameKey>,
@@ -1116,7 +1117,7 @@ impl AppState {
             self.add_or_update_tray(false);
         }
         if self.is_visible_unminimized() {
-            if self.sizing_start_h_dip.is_none() {
+            if !self.in_size_move {
                 self.position_and_resize(Place::Keep, false);
             }
             self.request_repaint();
@@ -1293,6 +1294,7 @@ impl AppState {
         self.pressed_action = None;
         self.pressed_collapsed_card = None;
         self.dragging_scrollbar = false;
+        self.in_size_move = false;
         unsafe {
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -2413,6 +2415,7 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             was_minimized: false,
             syncing_style: false,
             hiding: false,
+            in_size_move: false,
             sizing_start_h_dip: None,
             tray_icon: None,
             last_tray_icon_frame: None,
@@ -2872,7 +2875,7 @@ unsafe fn wnd_proc_inner(
             }
             let work_area_changed = wparam.0 == SPI_SETWORKAREA.0 as usize
                 && state.is_visible_unminimized()
-                && state.sizing_start_h_dip.is_none();
+                && !state.in_size_move;
             if work_area_changed {
                 state.position_and_resize(Place::Keep, false);
             }
@@ -2889,7 +2892,7 @@ unsafe fn wnd_proc_inner(
         }
         WM_DISPLAYCHANGE => {
             state.refresh_dpi();
-            if state.is_visible_unminimized() && state.sizing_start_h_dip.is_none() {
+            if state.is_visible_unminimized() && !state.in_size_move {
                 state.position_and_resize(Place::Keep, false);
                 state.request_repaint();
             }
@@ -3494,6 +3497,7 @@ unsafe fn wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ENTERSIZEMOVE => {
+            state.in_size_move = true;
             let mut r = RECT::default();
             state.sizing_start_h_dip = GetWindowRect(hwnd, &mut r)
                 .ok()
@@ -3515,6 +3519,7 @@ unsafe fn wnd_proc_inner(
             LRESULT(1)
         }
         WM_EXITSIZEMOVE => {
+            state.in_size_move = false;
             let start_h_dip = state.sizing_start_h_dip.take();
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {

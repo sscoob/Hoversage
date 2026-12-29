@@ -174,7 +174,11 @@ pub fn crossings(
                 (Some(a), Some(c)) => (a - c).num_minutes().abs() < 10,
                 _ => true,
             };
-            let base = if same_window { prev.used_percent } else { 0.0 };
+            let base = if same_window && prev.used_percent.is_finite() {
+                prev.used_percent
+            } else {
+                0.0
+            };
             if b.used_percent.is_finite()
                 && thresholds.iter().any(|&t| base < t && b.used_percent >= t)
             {

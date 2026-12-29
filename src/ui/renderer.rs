@@ -2989,9 +2989,6 @@ impl D2dRenderer {
             let expanded_h = expanded_card_height(provider, compact);
             let ch = expanded_h + (38.0 - expanded_h) * collapse_t;
             let shown = reveal(state.intro_t, idx, state.reduced_motion);
-            if shown < 1.0 {
-                reveal_busy = true;
-            }
             let top = y + (1.0 - shown) * 14.0;
             let card_rect = D2D_RECT_F {
                 left: PAD_X,
@@ -2999,11 +2996,15 @@ impl D2dRenderer {
                 right: w - PAD_X,
                 bottom: top + ch,
             };
-            // Viewport culling: skip off-screen cards so scrolling stays O(visible) even with 22+ providers.
-            if card_rect.bottom < HEADER_H - 6.0 || card_rect.top > h - FOOTER_H + 6.0 {
+            // Viewport culling: skip off-screen cards before setting `reveal_busy` so culled cards
+            // never keep 60fps running after visible cards finish revealing.
+            if card_rect.bottom < HEADER_H - 6.0 || y > h - FOOTER_H + 6.0 {
                 self.anim.borrow_mut().clear_account_hover(akey);
                 y += ch;
                 continue;
+            }
+            if shown < 1.0 {
+                reveal_busy = true;
             }
 
             // Keep the whole card out of left-click and keyboard navigation.

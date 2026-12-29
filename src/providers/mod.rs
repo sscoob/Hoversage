@@ -304,6 +304,7 @@ pub fn clear_transient_backoffs() {
     antigravity::clear_backoff();
     copilot::clear_backoff();
     cursor::clear_auth_cache();
+    gemini::clear_backoff();
     kiro::clear_backoff();
 }
 

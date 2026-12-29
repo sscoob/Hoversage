@@ -395,17 +395,53 @@ fn google_login(settings: &Value) -> bool {
     string(kind).is_none_or(|k| k == "oauth-personal")
 }
 
-/// Renewed access token, kept in memory only (the CLI owns and rewrites its own file).
-static RENEWED: Mutex<Option<(String, String, i64)>> = Mutex::new(None);
+/// Renewed access token or failure backoff, kept in memory only (the CLI owns and rewrites its own file).
+enum RenewCache {
+    Valid {
+        refresh: String,
+        token: String,
+        exp_ms: i64,
+    },
+    Rejected {
+        refresh: String,
+        at: Instant,
+    },
+    RateLimited(Instant),
+}
+
+const OAUTH_REJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const OAUTH_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+static RENEWED: Mutex<Option<RenewCache>> = Mutex::new(None);
+
+pub(super) fn clear_backoff() {
+    let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(cache.as_ref(), Some(RenewCache::Valid { .. })) {
+        *cache = None;
+    }
+}
 
 fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, bool)> {
     let refresh = balance::clean_token(refresh).ok_or(EXPIRED)?;
     if !force {
         let cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((r, token, exp)) = cache.as_ref() {
-            if r == refresh && *exp > now.saturating_add(60_000) {
+        match cache.as_ref() {
+            Some(RenewCache::Valid {
+                refresh: r,
+                token,
+                exp_ms,
+            }) if r == refresh && *exp_ms > now.saturating_add(60_000) => {
                 return Ok((token.clone(), false));
             }
+            Some(RenewCache::Rejected { refresh: r, at })
+                if r == refresh && at.elapsed() < OAUTH_REJECT_BACKOFF =>
+            {
+                return Err(EXPIRED);
+            }
+            Some(RenewCache::RateLimited(at)) if at.elapsed() < OAUTH_RATE_LIMIT_BACKOFF => {
+                return Err("Too many requests");
+            }
+            _ => {}
         }
     }
     let (id, secret) = client().ok_or(EXPIRED)?;
@@ -419,13 +455,17 @@ fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, boo
         ])
         .map_err(|err| match err {
             http::Error::Status(400 | 401 | 403, _) => {
-                let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.as_ref().is_some_and(|(r, _, _)| r == refresh) {
-                    *cache = None;
-                }
+                *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenewCache::Rejected {
+                    refresh: refresh.to_owned(),
+                    at: Instant::now(),
+                });
                 EXPIRED
             }
-            http::Error::Status(429, _) => "Too many requests",
+            http::Error::Status(429, _) => {
+                *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RenewCache::RateLimited(Instant::now()));
+                "Too many requests"
+            }
             _ => "Usage service unavailable",
         })?;
     if !(200..300).contains(&resp.status()) {
@@ -439,11 +479,11 @@ fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, boo
     let ttl = number(&data["expires_in"])
         .map(|v| v.clamp(0.0, 30.0 * 86_400.0) as i64)
         .unwrap_or(0);
-    *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-        refresh.to_owned(),
-        token.clone(),
-        now.saturating_add(ttl.saturating_mul(1000)),
-    ));
+    *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenewCache::Valid {
+        refresh: refresh.to_owned(),
+        token: token.clone(),
+        exp_ms: now.saturating_add(ttl.saturating_mul(1000)),
+    });
     Ok((token, true))
 }
 
@@ -505,10 +545,11 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
                 let (new_tok, _) = renew(a, r, Utc::now().timestamp_millis(), true)?;
                 call_google(&new_tok, s).map_err(|e| {
                     if e == EXPIRED || e == "Account access denied" {
-                        let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
-                        if cache.as_ref().is_some_and(|(cr, _, _)| cr == r) {
-                            *cache = None;
-                        }
+                        *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(RenewCache::Rejected {
+                                refresh: r.to_owned(),
+                                at: Instant::now(),
+                            });
                         EXPIRED
                     } else {
                         e
@@ -520,10 +561,10 @@ pub(super) fn fetch(a: &Agent, home: &Path, s: &mut ProviderSnapshot) -> Result<
         }
         Err(EXPIRED) | Err("Account access denied") => {
             if let Some(r) = refresh {
-                let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.as_ref().is_some_and(|(cr, _, _)| cr == r) {
-                    *cache = None;
-                }
+                *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenewCache::Rejected {
+                    refresh: r.to_owned(),
+                    at: Instant::now(),
+                });
             }
             Err(EXPIRED)
         }

@@ -116,12 +116,14 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     let mut summary_res = call_summary(&token, &id);
     if matches!(summary_res, Err("Account access denied")) {
         // Retry once with a freshly loaded token from state.vscdb in case Cursor rotated it.
-        if let Ok(Some((fresh_tok, fresh_id))) = load_cursor_auth(&db, true) {
-            if fresh_tok != token {
+        match load_cursor_auth(&db, true) {
+            Ok(Some((fresh_tok, fresh_id))) if fresh_tok != token => {
                 token = fresh_tok;
                 id = fresh_id;
                 summary_res = call_summary(&token, &id);
             }
+            Ok(None) => return Ok(()),
+            _ => {}
         }
     }
     let summary = summary_res.map_err(|e| {

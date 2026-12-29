@@ -269,9 +269,18 @@ struct Cached {
     access: String,
     expires: i64,
 }
+enum OAuthCache {
+    Valid(Cached),
+    Rejected(Instant),
+    RateLimited(Instant),
+}
+
+const OAUTH_REJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const OAUTH_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
 /// Google ended this client's personal sign-in (Gemini CLI moved users to Antigravity).
 pub(super) const UNSUPPORTED: &str = "Google no longer supports this sign-in";
-static CACHE: OnceLock<Mutex<HashMap<Config, Cached>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<Config, OAuthCache>>> = OnceLock::new();
 fn read_oauth_config(path: &Path) -> Option<Config> {
     serde_json::from_value::<Config>(read(path)?).ok().filter(|c| {
         !c.client_id.trim().is_empty()
@@ -301,8 +310,17 @@ fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(St
     let now = Utc::now().timestamp();
     if !force_refresh {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(c).filter(|entry| entry.valid(c, now)) {
-            return Ok((hit.access.clone(), true));
+        match cache.get(c) {
+            Some(OAuthCache::Valid(hit)) if hit.valid(c, now) => {
+                return Ok((hit.access.clone(), true));
+            }
+            Some(OAuthCache::Rejected(at)) if at.elapsed() < OAUTH_REJECT_BACKOFF => {
+                return Err(EXPIRED);
+            }
+            Some(OAuthCache::RateLimited(at)) if at.elapsed() < OAUTH_RATE_LIMIT_BACKOFF => {
+                return Err("Too many requests");
+            }
+            _ => {}
         }
     }
     let resp = a.post(&c.token_uri).send_form(&[
@@ -313,12 +331,25 @@ fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(St
     ]);
     let data = match resp {
         Err(http::Error::Status(400 | 401 | 403, _)) => {
-            cache_lock.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
+            cache_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(c.clone(), OAuthCache::Rejected(Instant::now()));
             return Err(EXPIRED);
+        }
+        Err(http::Error::Status(429, _)) => {
+            cache_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(c.clone(), OAuthCache::RateLimited(Instant::now()));
+            return Err("Too many requests");
         }
         other => capped_response(other).map_err(|e| {
             if e == "Account access denied" {
-                cache_lock.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
+                cache_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(c.clone(), OAuthCache::Rejected(Instant::now()));
                 EXPIRED
             } else {
                 e
@@ -333,11 +364,11 @@ fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(St
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(
             c.clone(),
-            Cached {
+            OAuthCache::Valid(Cached {
                 config: c.clone(),
                 access: token.clone(),
                 expires: now.saturating_add(ttl),
-            },
+            }),
         );
     }
     Ok((token, false))
@@ -351,7 +382,23 @@ fn google_with_oauth(a: &Agent, c: Config, s: &mut ProviderSnapshot) -> Result<(
                 lock.lock().unwrap_or_else(|e| e.into_inner()).remove(&c);
             }
             let (fresh, _) = access_with_refresh(a, &c, true)?;
-            google(a, &fresh, s)
+            let res = google(a, &fresh, s);
+            if res == Err(EXPIRED) {
+                if let Some(lock) = CACHE.get() {
+                    lock.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(c, OAuthCache::Rejected(Instant::now()));
+                }
+            }
+            res
+        }
+        Err(EXPIRED) => {
+            if let Some(lock) = CACHE.get() {
+                lock.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(c, OAuthCache::Rejected(Instant::now()));
+            }
+            Err(EXPIRED)
         }
         other => other,
     }
@@ -982,6 +1029,11 @@ static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) fn clear_backoff() {
     if let Some(lock) = RETRY_AT.get() {
         lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = CACHE.get() {
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| matches!(v, OAuthCache::Valid(_)));
     }
 }
 
