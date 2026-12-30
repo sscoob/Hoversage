@@ -151,7 +151,25 @@ impl UsageBar {
     pub fn pace_label(&self, provider: ProviderId, now: DateTime<Utc>) -> Option<String> {
         let secs = self.projected_exhaustion_secs(provider, now)?;
         let minutes = (secs.saturating_add(30) / 60).max(1);
-        Some(format!("~{}h {}m at pace", minutes / 60, minutes % 60))
+        let hours = minutes / 60;
+        let days = hours / 24;
+        Some(if days > 0 {
+            let rem_h = hours % 24;
+            if rem_h > 0 {
+                format!("~{days}d {rem_h}h at pace")
+            } else {
+                format!("~{days}d at pace")
+            }
+        } else if hours > 0 {
+            let rem_m = minutes % 60;
+            if rem_m > 0 {
+                format!("~{hours}h {rem_m}m at pace")
+            } else {
+                format!("~{hours}h at pace")
+            }
+        } else {
+            format!("~{minutes}m at pace")
+        })
     }
 
     pub fn pace_position(
@@ -471,9 +489,9 @@ pub fn format_elapsed(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
 
 /// Format token counts compactly, e.g. "1.4M", "320K", "850".
 pub fn format_tokens(count: u64) -> String {
-    if count >= 1_000_000_000 {
+    if count >= 999_950_000 {
         format!("{:.1}B", count as f64 / 1_000_000_000.0)
-    } else if count >= 1_000_000 {
+    } else if count >= 999_950 {
         format!("{:.1}M", count as f64 / 1_000_000.0)
     } else if count >= 1_000 {
         format!("{:.1}K", count as f64 / 1_000.0)
@@ -484,6 +502,15 @@ pub fn format_tokens(count: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_tokens_rounds_cleanly_at_unit_boundaries() {
+        assert_eq!(super::format_tokens(999), "999");
+        assert_eq!(super::format_tokens(999_949), "999.9K");
+        assert_eq!(super::format_tokens(999_950), "1.0M");
+        assert_eq!(super::format_tokens(999_949_999), "999.9M");
+        assert_eq!(super::format_tokens(999_950_000), "1.0B");
+    }
+
     #[test]
     fn exhaustion_requires_a_real_window_and_strictly_beats_reset() {
         use chrono::Duration;

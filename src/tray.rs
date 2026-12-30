@@ -1832,6 +1832,7 @@ impl AppState {
                 self.config.cycle_refresh_interval();
                 self.config.save_async();
                 self.reset_refresh_timer();
+                self.schedule_reset_refresh();
                 self.request_repaint();
             }
             UiAction::ToggleAutostart => {
@@ -2140,9 +2141,23 @@ impl AppState {
                         .position(|z| Some(z.action) == self.focused_action);
                     let next = match (prev_idx, reverse) {
                         (Some(i), false) if i + 1 < body.len() => Some(body[i + 1].action),
+                        (Some(_), false) if self.scroll_y >= max_scroll - 0.5 => self
+                            .hit_zones
+                            .get(self.body_zones.end)
+                            .or_else(|| self.hit_zones.first())
+                            .map(|z| z.action),
+                        (Some(_), false) => None,
                         (Some(i), true) if i > 0 => Some(body[i - 1].action),
-                        (_, false) => body.first().map(|z| z.action),
-                        (_, true) => body.last().map(|z| z.action),
+                        (Some(_), true) if self.scroll_y <= 0.5 => self
+                            .body_zones
+                            .start
+                            .checked_sub(1)
+                            .and_then(|i| self.hit_zones.get(i))
+                            .or_else(|| self.hit_zones.last())
+                            .map(|z| z.action),
+                        (Some(_), true) => None,
+                        (None, false) => body.first().map(|z| z.action),
+                        (None, true) => body.last().map(|z| z.action),
                     };
                     if let Some(action) = next {
                         self.focused_action = Some(action);

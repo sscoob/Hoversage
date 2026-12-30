@@ -614,28 +614,30 @@ impl<T> LogCache<T> {
 
         {
             let mut inner = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !newly_parsed.is_empty() {
-                inner.dirty = true;
-            }
-            for (stamp, head_hash, head_len, parsed_offset, data) in newly_parsed {
-                inner.entries.insert(
-                    stamp.path,
-                    CachedEntry {
-                        len: stamp.len.max(parsed_offset),
-                        modified: stamp.modified,
-                        head_hash,
-                        head_len,
-                        parsed_offset,
-                        data,
-                    },
-                );
-            }
-            let before = inner.entries.len();
-            inner.entries.retain(|path, _| {
-                !roots.iter().any(|r| path.starts_with(r)) || seen_paths.contains(path)
-            });
-            if inner.entries.len() != before {
-                inner.dirty = true;
+            if inner.tz_offset_secs == Some(current_tz) {
+                if !newly_parsed.is_empty() {
+                    inner.dirty = true;
+                }
+                for (stamp, head_hash, head_len, parsed_offset, data) in newly_parsed {
+                    inner.entries.insert(
+                        stamp.path,
+                        CachedEntry {
+                            len: stamp.len.max(parsed_offset),
+                            modified: stamp.modified,
+                            head_hash,
+                            head_len,
+                            parsed_offset,
+                            data,
+                        },
+                    );
+                }
+                let before = inner.entries.len();
+                inner.entries.retain(|path, _| {
+                    !roots.iter().any(|r| path.starts_with(r)) || seen_paths.contains(path)
+                });
+                if inner.entries.len() != before {
+                    inner.dirty = true;
+                }
             }
         }
 

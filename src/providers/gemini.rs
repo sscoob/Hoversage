@@ -39,6 +39,7 @@ fn parse_chat_file(
     len: u64,
     modified: SystemTime,
     tz_offset_secs: i32,
+    days: &logs::LocalDayTable,
 ) -> Option<CachedChat> {
     let v = read(path)?;
     let session_id = string(&v["sessionId"])
@@ -63,7 +64,7 @@ fn parse_chat_file(
                     .fold(0u64, u64::saturating_add)
             });
         if total > 0 {
-            let day = logs::local_date(ts);
+            let day = days.date_for_utc_secs(ts.timestamp());
             let entry = daily_tokens.entry(day).or_default();
             *entry = entry.saturating_add(total);
         }
@@ -145,12 +146,15 @@ fn scan_gemini_chats(gemini_dir: &Path, today: NaiveDate) -> TokenSummary {
     }
 
     let mut newly_parsed = Vec::with_capacity(to_parse.len());
-    for (path, len, modified) in to_parse {
-        if let Some(chat) = parse_chat_file(&path, len, modified, current_tz) {
-            let chat = Arc::new(chat);
-            active.insert(path.clone());
-            hits.push(Arc::clone(&chat));
-            newly_parsed.push((path, chat));
+    if !to_parse.is_empty() {
+        let days = logs::LocalDayTable::for_today(today);
+        for (path, len, modified) in to_parse {
+            if let Some(chat) = parse_chat_file(&path, len, modified, current_tz, &days) {
+                let chat = Arc::new(chat);
+                active.insert(path.clone());
+                hits.push(Arc::clone(&chat));
+                newly_parsed.push((path, chat));
+            }
         }
     }
 

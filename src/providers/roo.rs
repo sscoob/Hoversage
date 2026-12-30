@@ -159,17 +159,20 @@ impl Task {
     }
 }
 
-impl<'de> Visitor<'de> for Task {
-    type Value = Self;
+struct TaskVisitor<'a>(&'a logs::LocalDayTable);
+
+impl<'de> Visitor<'de> for TaskVisitor<'_> {
+    type Value = Task;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a Roo Code UI event array")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(
-        mut self,
+        self,
         mut events: A,
-    ) -> std::result::Result<Self, A::Error> {
+    ) -> std::result::Result<Task, A::Error> {
+        let mut task = Task::default();
         let mut pending: Vec<(NaiveDate, Metrics)> = Vec::new();
         while let Some(event) = events.next_element::<Event>()? {
             let metrics = || {
@@ -182,13 +185,13 @@ impl<'de> Visitor<'de> for Task {
             match event.say.as_deref() {
                 Some("api_req_started") => {
                     if let Some(ts) = event.ts.0 {
-                        pending.push((logs::local_date(ts), metrics()));
+                        pending.push((self.0.date_for_utc_secs(ts.timestamp()), metrics()));
                     }
                 }
                 Some("api_req_finished") => {
                     let end = metrics();
                     if let Some((date, start)) = pending.pop() {
-                        self.record(
+                        task.record(
                             date,
                             Metrics {
                                 input: end.input.or(start.input),
@@ -197,32 +200,38 @@ impl<'de> Visitor<'de> for Task {
                             },
                         );
                     } else if let Some(ts) = event.ts.0 {
-                        self.record(logs::local_date(ts), end);
+                        task.record(self.0.date_for_utc_secs(ts.timestamp()), end);
                     }
                 }
                 Some("condense_context") => {
                     if let (Some(ts), Some(metrics)) = (event.ts.0, event.condense) {
-                        self.record(logs::local_date(ts), metrics);
+                        task.record(self.0.date_for_utc_secs(ts.timestamp()), metrics);
                     }
                 }
                 _ => {}
             }
         }
         for (date, metrics) in pending {
-            self.record(date, metrics);
+            task.record(date, metrics);
         }
-        Ok(self)
+        Ok(task)
     }
 }
 
-fn parse(reader: impl std::io::Read) -> Result<Task> {
+fn parse_with_days(reader: impl std::io::Read, days: &logs::LocalDayTable) -> Result<Task> {
     use serde::Deserializer;
     let mut deserializer = serde_json::Deserializer::from_reader(reader);
     let task = (&mut deserializer)
-        .deserialize_seq(Task::default())
+        .deserialize_seq(TaskVisitor(days))
         .map_err(|_| INVALID)?;
     deserializer.end().map_err(|_| INVALID)?;
     Ok(task)
+}
+
+#[cfg(test)]
+fn parse(reader: impl std::io::Read) -> Result<Task> {
+    let days = logs::LocalDayTable::for_today(Local::now().date_naive());
+    parse_with_days(reader, &days)
 }
 
 struct CachedTask {
@@ -387,28 +396,35 @@ fn scan_roots_locked(
         }
     }
     let mut parsed_misses = Vec::with_capacity(misses.len());
-    for (modified, size, path) in misses {
-        use std::io::Read as _;
-        let Some(task) = File::open(&path).ok().and_then(|file| {
-            let meta = file.metadata().ok()?;
-            if !meta.is_file() || meta.len() > MAX_TASK_FILE_BYTES {
-                return None;
-            }
-            parse(std::io::BufReader::new(file.take(MAX_TASK_FILE_BYTES + 1))).ok()
-        }) else {
-            unreadable = unreadable.saturating_add(1);
-            continue;
-        };
-        active.insert(path.clone());
-        parsed_misses.push((
-            path,
-            CachedTask {
-                modified,
-                size,
-                tz_offset_secs: current_tz,
-                task,
-            },
-        ));
+    if !misses.is_empty() {
+        let days = logs::LocalDayTable::for_today(today);
+        for (modified, size, path) in misses {
+            use std::io::Read as _;
+            let Some(task) = File::open(&path).ok().and_then(|file| {
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || meta.len() > MAX_TASK_FILE_BYTES {
+                    return None;
+                }
+                parse_with_days(
+                    std::io::BufReader::new(file.take(MAX_TASK_FILE_BYTES + 1)),
+                    &days,
+                )
+                .ok()
+            }) else {
+                unreadable = unreadable.saturating_add(1);
+                continue;
+            };
+            active.insert(path.clone());
+            parsed_misses.push((
+                path,
+                CachedTask {
+                    modified,
+                    size,
+                    tz_offset_secs: current_tz,
+                    task,
+                },
+            ));
+        }
     }
     {
         let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());

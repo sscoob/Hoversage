@@ -1420,7 +1420,7 @@ mod tests {
         assert_eq!(rows.len(), 3, "{text}");
         assert!(rows[0].contains("in <1m") && rows[0].contains("Codex · Session · 100% used"));
         assert!(rows[1].contains("in 1h 40m") && rows[1].contains("3:40 PM"));
-        assert!(rows[1].ends_with("Claude Code · 5h · 80% used (~0h 50m at pace)"));
+        assert!(rows[1].ends_with("Claude Code · 5h · 80% used (~50m at pace)"));
         assert!(rows[2].contains("Dec 24 2:00 PM") && rows[2].contains("Weekly"));
         assert_eq!(text.matches("at pace").count(), 1);
     }
@@ -1438,7 +1438,7 @@ mod tests {
         p.bars[0].resets_at = Some(now + chrono::Duration::minutes(100));
         let text = format_cli_summary(&report(vec![p.clone()]), now, false);
         assert!(
-            text.contains("resets in 1h 40m (~0h 50m at pace)"),
+            text.contains("resets in 1h 40m (~50m at pace)"),
             "{text}"
         );
         p.bars[0].used_percent = 69.;

@@ -33,14 +33,23 @@ type CursorDbStamp = (
     Option<(u64, std::time::SystemTime)>,
 );
 
-struct CachedCursorAuth {
-    stamp: Option<CursorDbStamp>,
-    token: String,
-    user_id: String,
-    fetched: Instant,
+enum CursorAuthCache {
+    Valid {
+        stamp: Option<CursorDbStamp>,
+        token: String,
+        user_id: String,
+        fetched: Instant,
+    },
+    Rejected {
+        stamp: Option<CursorDbStamp>,
+        at: Instant,
+    },
 }
 
-static CURSOR_AUTH_CACHE: OnceLock<Mutex<Option<CachedCursorAuth>>> = OnceLock::new();
+const CURSOR_AUTH_TTL: Duration = Duration::from_secs(15 * 60);
+const CURSOR_REJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+static CURSOR_AUTH_CACHE: OnceLock<Mutex<Option<CursorAuthCache>>> = OnceLock::new();
 
 pub(super) fn clear_auth_cache() {
     if let Some(lock) = CURSOR_AUTH_CACHE.get() {
@@ -58,15 +67,27 @@ fn cursor_db_stamp(db: &Path) -> Option<CursorDbStamp> {
     Some((m.len(), m.modified().ok()?, wal))
 }
 
-fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, String)>> {
+fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, String, bool)>> {
     let stamp = cursor_db_stamp(db);
     let lock = CURSOR_AUTH_CACHE.get_or_init(|| Mutex::new(None));
     if !force_reload {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = guard.as_ref() {
-            if hit.stamp == stamp && hit.fetched.elapsed() < Duration::from_secs(15 * 60) {
-                return Ok(Some((hit.token.clone(), hit.user_id.clone())));
+        match guard.as_ref() {
+            Some(CursorAuthCache::Valid {
+                stamp: cached_stamp,
+                token,
+                user_id,
+                fetched,
+            }) if *cached_stamp == stamp && fetched.elapsed() < CURSOR_AUTH_TTL => {
+                return Ok(Some((token.clone(), user_id.clone(), true)));
             }
+            Some(CursorAuthCache::Rejected {
+                stamp: cached_stamp,
+                at,
+            }) if *cached_stamp == stamp && at.elapsed() < CURSOR_REJECT_BACKOFF => {
+                return Err(EXPIRED);
+            }
+            _ => {}
         }
     }
     let raw_token = sqlite::query_one(
@@ -80,13 +101,13 @@ fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, Str
     }
     let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
     let id = user_id(token).ok_or("Invalid Cursor session")?;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCursorAuth {
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CursorAuthCache::Valid {
         stamp,
         token: token.to_owned(),
         user_id: id.clone(),
         fetched: Instant::now(),
     });
-    Ok(Some((token.to_owned(), id)))
+    Ok(Some((token.to_owned(), id, false)))
 }
 
 pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
@@ -97,7 +118,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     if !db.is_file() {
         return Ok(());
     }
-    let Some((mut token, mut id)) = load_cursor_auth(&db, false)? else {
+    let Some((mut token, mut id, from_cache)) = load_cursor_auth(&db, false)? else {
         return Ok(());
     };
     let call_summary = |token: &str, id: &str| {
@@ -114,10 +135,10 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
         )
     };
     let mut summary_res = call_summary(&token, &id);
-    if matches!(summary_res, Err("Account access denied")) {
+    if matches!(summary_res, Err("Account access denied")) && from_cache {
         // Retry once with a freshly loaded token from state.vscdb in case Cursor rotated it.
         match load_cursor_auth(&db, true) {
-            Ok(Some((fresh_tok, fresh_id))) if fresh_tok != token => {
+            Ok(Some((fresh_tok, fresh_id, _))) if fresh_tok != token => {
                 token = fresh_tok;
                 id = fresh_id;
                 summary_res = call_summary(&token, &id);
@@ -128,9 +149,11 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
     }
     let summary = summary_res.map_err(|e| {
         if e == "Account access denied" {
-            if let Some(lock) = CURSOR_AUTH_CACHE.get() {
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
+            let lock = CURSOR_AUTH_CACHE.get_or_init(|| Mutex::new(None));
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CursorAuthCache::Rejected {
+                stamp: cursor_db_stamp(&db),
+                at: Instant::now(),
+            });
             EXPIRED
         } else {
             e

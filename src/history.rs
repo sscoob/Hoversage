@@ -236,11 +236,10 @@ fn populate_at(
     providers: &mut [ProviderSnapshot],
     record: bool,
 ) -> Vec<(NaiveDate, u64)> {
-    let local_offset = *chrono::Local::now().offset();
     let samples: Vec<_> = if record {
         providers
             .iter()
-            .filter(|p| p.fetched_at.with_timezone(&local_offset).date_naive() == today)
+            .filter(|p| p.fetched_at.with_timezone(&chrono::Local).date_naive() == today)
             .filter_map(|p| Some((p.key(), p.local_tokens.as_ref()?.today_tokens)))
             .collect()
     } else {

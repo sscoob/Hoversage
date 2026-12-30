@@ -1768,7 +1768,15 @@ impl D2dRenderer {
                             continue;
                         }
                         for (bar_idx, bar) in p.bars.iter().enumerate() {
-                            if bar.used_percent >= 95.0 {
+                            if !bar.used_percent.is_finite() {
+                                continue;
+                            }
+                            let target_fill = match state.config.percent_display {
+                                PercentDisplay::Used => bar.used_percent as f32 / 100.0,
+                                PercentDisplay::Remaining => bar.remaining_percent() as f32 / 100.0,
+                            };
+                            let has_fill = target_fill.is_finite() && target_fill > 0.005;
+                            if bar.used_percent >= 95.0 && has_fill {
                                 needs_continuous = true;
                                 break;
                             }
@@ -1781,11 +1789,7 @@ impl D2dRenderer {
                                 needs_continuous = true;
                                 break;
                             }
-                            let target_fill = match state.config.percent_display {
-                                PercentDisplay::Used => bar.used_percent as f32 / 100.0,
-                                PercentDisplay::Remaining => bar.remaining_percent() as f32 / 100.0,
-                            };
-                            if !target_fill.is_finite() || target_fill <= 0.005 {
+                            if !has_fill {
                                 continue;
                             }
                             let rem = (state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
@@ -4720,16 +4724,16 @@ unsafe fn veil_section(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TokenShareSegment {
-    label: String,
+struct TokenShareSegment<'a> {
+    label: Cow<'a, str>,
     tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TotalTokensBreakdown {
+struct TotalTokensBreakdown<'a> {
     count: usize,
     active_total: u64,
-    segments: Vec<TokenShareSegment>,
+    segments: Vec<TokenShareSegment<'a>>,
 }
 
 fn tokens_for_period(tok: &TokenSummary, period: TokenPeriod) -> u64 {
@@ -4827,11 +4831,11 @@ fn total_tokens_card_height(
     )
 }
 
-fn total_tokens_breakdown(
-    visible: &[&ProviderSnapshot],
+fn total_tokens_breakdown<'a>(
+    visible: &[&'a ProviderSnapshot],
     period: TokenPeriod,
     trend: bool,
-) -> Option<TotalTokensBreakdown> {
+) -> Option<TotalTokensBreakdown<'a>> {
     let (today, week, month, count) = total_tokens_summary(visible, trend)?;
     let active_total = match period {
         TokenPeriod::Today => today,
@@ -4845,13 +4849,13 @@ fn total_tokens_breakdown(
             segments: Vec::new(),
         });
     }
-    let mut contributors: Vec<TokenShareSegment> = visible
+    let mut contributors: Vec<TokenShareSegment<'a>> = visible
         .iter()
         .filter_map(|p| {
             let tok = p.local_tokens.as_ref()?;
             let amount = tokens_for_period(tok, period);
             (amount > 0).then(|| TokenShareSegment {
-                label: p.tooltip_label().into_owned(),
+                label: p.tooltip_label(),
                 tokens: amount,
             })
         })
@@ -4864,7 +4868,7 @@ fn total_tokens_breakdown(
         contributors.truncate(3);
         if other > 0 {
             contributors.push(TokenShareSegment {
-                label: "Other".to_string(),
+                label: Cow::Borrowed("Other"),
                 tokens: other,
             });
         }
