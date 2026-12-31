@@ -403,6 +403,7 @@ pub(crate) fn matches_provider(p: &ProviderSnapshot, query: &str) -> bool {
         || p.account_label
             .as_deref()
             .is_some_and(|lbl| contains_icase(lbl, query))
+        || p.with_key(|k| contains_icase(k, query))
 }
 
 /// Filter a usage report by case-insensitive substring match on provider id, display name, or account label.
@@ -436,7 +437,7 @@ pub fn history_for_query(report: &UsageReport, query: Option<&str>, n: usize) ->
     let matched: Vec<_> = report
         .providers
         .iter()
-        .filter(|p| matches_provider(p, &q) || p.with_key(|k| contains_icase(k, &q)))
+        .filter(|p| matches_provider(p, &q))
         .collect();
     let days: Vec<_> = recent
         .iter()
@@ -1665,5 +1666,21 @@ mod tests {
         assert!(row.contains("'  +cmd|' /C calc'!A0"), "{row}");
         assert!(row.contains("'@SUM(A1:A2)"), "{row}");
         assert!(row.contains(",12.5,"), "{row}");
+    }
+
+    #[test]
+    fn matches_provider_supports_composite_canonical_account_key() {
+        let mut claude_work = snap(ProviderId::Claude, ProviderStatus::Connected, &[]);
+        claude_work.account_id = Some("work".into());
+        let mut codex_work = snap(ProviderId::Codex, ProviderStatus::Connected, &[]);
+        codex_work.account_id = Some("work".into());
+
+        let filtered = filter_report_by_provider(
+            &report(vec![claude_work, codex_work]),
+            "claude:work",
+        );
+        assert_eq!(filtered.providers.len(), 1);
+        assert_eq!(filtered.providers[0].id, ProviderId::Claude);
+        assert_eq!(filtered.providers[0].account_id.as_deref(), Some("work"));
     }
 }

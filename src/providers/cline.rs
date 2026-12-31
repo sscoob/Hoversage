@@ -61,7 +61,7 @@ fn sum_usage(usage: &Value) -> Option<u64> {
     Some(total)
 }
 
-fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
+fn session_tokens(v: &Value, days: &logs::LocalDayTable) -> Option<(NaiveDate, u64)> {
     let ts = epoch(&v["ended_at"])
         .or_else(|| epoch(&v["updated_at"]))
         .or_else(|| epoch(&v["started_at"]))?;
@@ -69,7 +69,7 @@ fn session_tokens(v: &Value) -> Option<(NaiveDate, u64)> {
     let total = sum_usage(&meta["aggregateUsage"])
         .filter(|&n| n > 0)
         .or_else(|| sum_usage(&meta["usage"]))?;
-    Some((logs::local_date(ts), total))
+    Some((days.date_for_utc_secs(ts.timestamp()), total))
 }
 
 fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
@@ -145,25 +145,28 @@ fn scan_cline_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     }
     let mut parsed_misses = Vec::with_capacity(misses.len());
     let mut failed_paths = Vec::new();
-    for (modified, len, path) in misses {
-        if let Some(v) = read(&path) {
-            let (day, tokens) = session_tokens(&v).unwrap_or((today, 0));
-            active.insert(path.clone());
-            if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
-                summary.today_sessions = summary.today_sessions.saturating_add(1);
+    if !misses.is_empty() {
+        let days = logs::LocalDayTable::for_today(today);
+        for (modified, len, path) in misses {
+            if let Some(v) = read(&path) {
+                let (day, tokens) = session_tokens(&v, &days).unwrap_or((today, 0));
+                active.insert(path.clone());
+                if tokens > 0 && logs::add_date(&mut summary, today, day, tokens) {
+                    summary.today_sessions = summary.today_sessions.saturating_add(1);
+                }
+                parsed_misses.push((
+                    path,
+                    CachedSession {
+                        len,
+                        modified,
+                        tz_offset_secs: current_tz,
+                        day,
+                        tokens,
+                    },
+                ));
+            } else {
+                failed_paths.push(path);
             }
-            parsed_misses.push((
-                path,
-                CachedSession {
-                    len,
-                    modified,
-                    tz_offset_secs: current_tz,
-                    day,
-                    tokens,
-                },
-            ));
-        } else {
-            failed_paths.push(path);
         }
     }
     {
@@ -453,7 +456,8 @@ mod tests {
                 "usage": {"inputTokens": 30, "outputTokens": 12}
             }
         });
-        assert_eq!(session_tokens(&v), Some((logs::local_date(now), 42)));
+        let days = logs::LocalDayTable::for_today(Local::now().date_naive());
+        assert_eq!(session_tokens(&v, &days), Some((logs::local_date(now), 42)));
 
         let home = std::env::temp_dir().join(format!(
             "hs-cline-empty-tasks-{}-{}",

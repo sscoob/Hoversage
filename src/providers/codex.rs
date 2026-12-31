@@ -216,6 +216,7 @@ fn prune_old_date_dir(path: &Path, cutoff: NaiveDate) -> bool {
                 .and_then(|p| p.parent())
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
+                .filter(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_digit()))
             {
                 if let (Ok(y), Ok(m)) = (gp.parse::<i32>(), parent_name.parse::<u32>()) {
                     if let Some(d) = NaiveDate::from_ymd_opt(y, m, val) {
@@ -286,7 +287,7 @@ fn codex_account_key(dir: &Path) -> Option<String> {
     if let Some(tok) = data.pointer("/tokens/access_token").and_then(string) {
         return Some(format!("tok:{tok}"));
     }
-    has_codex_account(&data).then(|| format!("dir:{}", dir.display()))
+    has_codex_account(&data).then(|| t3::dir_account_key(dir))
 }
 
 pub(super) fn fetch_local_tokens_only(

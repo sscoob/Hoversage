@@ -21,6 +21,21 @@ pub(super) struct T3Profile {
 /// A hidden row has no credential path. Keep it in Settings so the user can restore it.
 type Target = (ProviderSnapshot, Option<PathBuf>);
 
+pub(super) fn dir_account_key(dir: &Path) -> String {
+    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut s = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s = s.replace('/', "\\").to_ascii_lowercase();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_owned();
+        }
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+    }
+    format!("dir:{s}")
+}
+
 /// Read a JSON credential file, retrying once briefly if it exists but fails to parse
 /// (e.g. a concurrent non-atomic rewrite by a provider CLI).
 pub(super) fn read_stable_json(path: &Path) -> Option<Value> {
@@ -861,5 +876,12 @@ mod tests {
             .filter_map(|p| p.display_name.as_deref())
             .collect();
         assert_eq!(names, ["Claude Alpha", "Claude Beta"]);
+    }
+
+    #[test]
+    fn dir_account_key_normalizes_separators_and_case() {
+        let a = dir_account_key(Path::new(r"C:\Users\TestUser\.claude\"));
+        let b = dir_account_key(Path::new("c:/users/testuser/.claude"));
+        assert_eq!(a, b);
     }
 }

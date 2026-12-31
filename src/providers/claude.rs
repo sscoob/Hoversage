@@ -157,7 +157,7 @@ fn claude_account_key(dir: &Path) -> Option<String> {
     if let Some(tok) = string(&oauth["accessToken"]) {
         return Some(format!("tok:{tok}"));
     }
-    has_claude_account(oauth).then(|| format!("dir:{}", dir.display()))
+    has_claude_account(oauth).then(|| t3::dir_account_key(dir))
 }
 
 pub(super) fn fetch_local_tokens_only(

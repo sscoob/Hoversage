@@ -109,11 +109,9 @@ impl Agent {
         } else {
             &self.session
         };
-        {
-            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref h) = *guard {
-                return Some(Arc::clone(h));
-            }
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref h) = *guard {
+            return Some(Arc::clone(h));
         }
         let created = unsafe {
             let access = if force_direct || !system_uses_proxy() {
@@ -181,10 +179,6 @@ impl Agent {
             );
             Arc::new(WinHttpHandle(h))
         };
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref existing) = *guard {
-            return Some(Arc::clone(existing));
-        }
         *guard = Some(Arc::clone(&created));
         Some(created)
     }

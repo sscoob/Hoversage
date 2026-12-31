@@ -146,7 +146,10 @@ fn meta_timestamp(v: &Value) -> Option<DateTime<Utc>> {
 /// Returns `Err(())` on transient file I/O errors so callers do not poison the cache,
 /// `Ok(None)` when the file was read cleanly but contains no usable token stats,
 /// and `Ok(Some(map))` when token stats were extracted.
-fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<NaiveDate, u64>>, ()> {
+fn parse_summary_or_meta(
+    path: &Path,
+    days: &logs::LocalDayTable,
+) -> std::result::Result<Option<HashMap<NaiveDate, u64>>, ()> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|_| ())?;
     let meta = file.metadata().map_err(|_| ())?;
@@ -176,7 +179,7 @@ fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<Naiv
             return Ok(None);
         };
         let mut daily = HashMap::new();
-        daily.insert(logs::local_date(ts), tokens);
+        daily.insert(days.date_for_utc_secs(ts.timestamp()), tokens);
         return Ok(Some(daily));
     }
     let Some(ts) = meta_timestamp(&v) else {
@@ -193,7 +196,7 @@ fn parse_summary_or_meta(path: &Path) -> std::result::Result<Option<HashMap<Naiv
         return Ok(None);
     };
     let mut daily = HashMap::new();
-    daily.insert(logs::local_date(ts), tokens);
+    daily.insert(days.date_for_utc_secs(ts.timestamp()), tokens);
     Ok(Some(daily))
 }
 
@@ -415,34 +418,36 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
     }
 
     let mut to_store: Vec<(PathBuf, CachedSession)> = Vec::new();
-    for item in work {
-        match item {
-            WorkItem::Summary(path, modified, len) => {
-                if let Ok(parsed) = parse_summary_or_meta(&path) {
-                    let arc = parsed.map(Arc::new);
-                    record_daily(path.clone(), arc.as_deref());
-                    to_store.push((
-                        path,
-                        CachedSession {
-                            len,
-                            modified,
-                            tz_offset_secs: current_tz,
-                            daily_tokens: arc,
-                        },
-                    ));
+    if !work.is_empty() {
+        let days = logs::LocalDayTable::for_today(today);
+        for item in work {
+            match item {
+                WorkItem::Summary(path, modified, len) => {
+                    if let Ok(parsed) = parse_summary_or_meta(&path, &days) {
+                        let arc = parsed.map(Arc::new);
+                        record_daily(path.clone(), arc.as_deref());
+                        to_store.push((
+                            path,
+                            CachedSession {
+                                len,
+                                modified,
+                                tz_offset_secs: current_tz,
+                                daily_tokens: arc,
+                            },
+                        ));
+                    }
                 }
-            }
-            WorkItem::Legacy {
-                meta,
-                meta_stamp,
-                meta_cached,
-                messages,
-                messages_stamp,
-                messages_cached,
-            } => {
-                if meta_cached.is_none() {
-                    if let Some((meta_mod, meta_len)) = meta_stamp {
-                        if let Ok(parsed) = parse_summary_or_meta(&meta) {
+                WorkItem::Legacy {
+                    meta,
+                    meta_stamp,
+                    meta_cached,
+                    messages,
+                    messages_stamp,
+                    messages_cached,
+                } => {
+                    if meta_cached.is_none() {
+                        if let Some((meta_mod, meta_len)) = meta_stamp {
+                            if let Ok(parsed) = parse_summary_or_meta(&meta, &days) {
                             let arc = parsed.map(Arc::new);
                             let has_stats = arc.is_some();
                             record_daily(meta.clone(), arc.as_deref());
@@ -472,15 +477,16 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                 if let Some(parsed) = parse_messages_jsonl(&messages, fallback_ts, msg_mod) {
                     let arc = Arc::new(parsed);
                     record_daily(messages.clone(), Some(arc.as_ref()));
-                    to_store.push((
-                        messages,
-                        CachedSession {
-                            len: msg_len,
-                            modified: msg_mod,
-                            tz_offset_secs: current_tz,
-                            daily_tokens: Some(arc),
-                        },
-                    ));
+                        to_store.push((
+                            messages,
+                            CachedSession {
+                                len: msg_len,
+                                modified: msg_mod,
+                                tz_offset_secs: current_tz,
+                                daily_tokens: Some(arc),
+                            },
+                        ));
+                    }
                 }
             }
         }

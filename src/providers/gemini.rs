@@ -427,14 +427,14 @@ pub(super) fn clear_backoff() {
 
 fn renew(a: &Agent, refresh: &str, now: i64, force: bool) -> Result<(String, bool)> {
     let refresh = balance::clean_token(refresh).ok_or(EXPIRED)?;
-    if !force {
+    {
         let cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_ref() {
             Some(RenewCache::Valid {
                 refresh: r,
                 token,
                 exp_ms,
-            }) if r == refresh && *exp_ms > now.saturating_add(60_000) => {
+            }) if !force && r == refresh && *exp_ms > now.saturating_add(60_000) => {
                 return Ok((token.clone(), false));
             }
             Some(RenewCache::Rejected { refresh: r, at })
@@ -706,5 +706,27 @@ const OAUTH_CLIENT_SECRET = "s-2";"#;
         assert_eq!(s.note.as_deref(), Some("Sessions 1 today · API key mode"));
         assert_eq!(s.local_tokens.unwrap().today_tokens, 20);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn forced_renew_still_respects_rejected_and_rate_limit_backoffs() {
+        let now_ms = Utc::now().timestamp_millis();
+        *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenewCache::Rejected {
+            refresh: "revoked-refresh-tok".into(),
+            at: Instant::now(),
+        });
+        assert_eq!(
+            renew(agent(), "revoked-refresh-tok", now_ms, true),
+            Err(EXPIRED)
+        );
+
+        *RENEWED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(RenewCache::RateLimited(Instant::now()));
+        assert_eq!(
+            renew(agent(), "any-refresh-tok", now_ms, true),
+            Err("Too many requests")
+        );
+
+        clear_backoff();
     }
 }

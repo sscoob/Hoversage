@@ -53,6 +53,7 @@ use windows::Win32::UI::Shell::{
     NIIF_NOSOUND, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    WindowFromPoint,
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowExW, FindWindowW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
@@ -3216,7 +3217,10 @@ unsafe fn wnd_proc_inner(
                 state.last_hover_action = hover_act;
                 let in_body = pt.1 >= HEADER_H
                     && pt.1 <= HEADER_H + state.viewport_height;
-                let needs_fine = in_body
+                let was_in_body = prev.is_some_and(|(_, y)| {
+                    y >= HEADER_H && y <= HEADER_H + state.viewport_height
+                });
+                let needs_fine = (in_body || was_in_body)
                     && matches!(state.view, ViewMode::Dashboard | ViewMode::History);
                 let grip_y = HEADER_H + state.viewport_height + FOOTER_H - RESIZE_BORDER_DIP - 2.0;
                 let near_bottom = |p: Option<(f32, f32)>| p.is_some_and(|(_, y)| y >= grip_y);
@@ -3242,13 +3246,7 @@ unsafe fn wnd_proc_inner(
             state.client_leave_armed = false;
             let still_in_window = {
                 let mut pt = POINT::default();
-                let mut rc = RECT::default();
-                GetCursorPos(&mut pt).is_ok()
-                    && GetWindowRect(hwnd, &mut rc).is_ok()
-                    && pt.x >= rc.left
-                    && pt.x < rc.right
-                    && pt.y >= rc.top
-                    && pt.y < rc.bottom
+                GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == hwnd
             };
             if !still_in_window {
                 state.tracking_mouse = false;
@@ -3286,9 +3284,12 @@ unsafe fn wnd_proc_inner(
             let hover_act = state.hit_test_action(dip.0, dip.1).map(|(_, a)| a);
             let act_changed = state.last_hover_action != hover_act;
             state.last_hover_action = hover_act;
+            let was_in_body = prev.is_some_and(|(_, y)| {
+                y >= HEADER_H && y <= HEADER_H + state.viewport_height
+            });
             let grip_y = HEADER_H + state.viewport_height + FOOTER_H - RESIZE_BORDER_DIP - 2.0;
             let near_bottom = |p: Option<(f32, f32)>| p.is_some_and(|(_, y)| y >= grip_y);
-            if act_changed || near_bottom(prev) != near_bottom(Some(dip)) {
+            if act_changed || was_in_body || near_bottom(prev) != near_bottom(Some(dip)) {
                 state.request_repaint();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3297,13 +3298,7 @@ unsafe fn wnd_proc_inner(
             state.nc_leave_armed = false;
             let still_in_window = {
                 let mut pt = POINT::default();
-                let mut rc = RECT::default();
-                GetCursorPos(&mut pt).is_ok()
-                    && GetWindowRect(hwnd, &mut rc).is_ok()
-                    && pt.x >= rc.left
-                    && pt.x < rc.right
-                    && pt.y >= rc.top
-                    && pt.y < rc.bottom
+                GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == hwnd
             };
             if !still_in_window {
                 state.tracking_mouse = false;
@@ -3370,7 +3365,7 @@ unsafe fn wnd_proc_inner(
             state.focused_action = None;
             state.pressed_collapsed_card = None;
             let (x, y) = dip_point(hwnd, lparam);
-            if state.is_in_scrollbar_zone(x, y) {
+            if state.rename.is_none() && state.is_in_scrollbar_zone(x, y) {
                 state.dragging_scrollbar = true;
                 state.pressed_action = None;
                 let _ = SetCapture(hwnd);

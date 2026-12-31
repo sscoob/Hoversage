@@ -557,7 +557,11 @@ fn with_last_good(
                     "Last synced {} ago",
                     format_elapsed(now, old.fetched_at)
                 ));
-                old.local_tokens = s.local_tokens.or(old.local_tokens);
+                let same_local_day = old.fetched_at.with_timezone(&chrono::Local).date_naive()
+                    == now.with_timezone(&chrono::Local).date_naive();
+                old.local_tokens = s
+                    .local_tokens
+                    .or_else(|| same_local_day.then_some(old.local_tokens).flatten());
                 old
             }
             _ if s.note.as_deref() == Some(EXPIRED) => ProviderSnapshot {
@@ -1380,5 +1384,37 @@ mod tests {
         assert!(epoch(&serde_json::json!(0)).is_none());
         assert!(epoch(&serde_json::json!(-500)).is_none());
         assert_eq!(number(&serde_json::json!("  42.5 ")), Some(42.5));
+    }
+
+    #[test]
+    fn last_good_does_not_leak_yesterday_local_tokens_across_midnight() {
+        let now = Utc::now();
+        let yesterday = now - chrono::Duration::hours(25);
+        let mut old = snapshot(ProviderId::Claude);
+        old.status = ProviderStatus::Connected;
+        old.fetched_at = yesterday;
+        old.bars.push(UsageBar {
+            window_seconds: Some(604_800),
+            label: "7d Weekly".into(),
+            used_percent: 40.0,
+            resets_at: Some(now + chrono::Duration::days(3)),
+            detail: None,
+        });
+        old.local_tokens = Some(TokenSummary {
+            today_tokens: 999,
+            week_tokens: 2000,
+            month_tokens: 5000,
+            today_sessions: 3,
+        });
+
+        let mut cache = HashMap::from([(old.key(), old)]);
+        let mut err = snapshot(ProviderId::Claude);
+        err.status = ProviderStatus::Error;
+        err.note = Some(EXPIRED.into());
+        err.local_tokens = None;
+
+        let shown = with_last_good(err, &mut cache, now);
+        assert_eq!(shown.status, ProviderStatus::Stale);
+        assert!(shown.local_tokens.is_none());
     }
 }
