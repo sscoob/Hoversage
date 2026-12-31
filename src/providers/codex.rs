@@ -267,6 +267,25 @@ pub(super) fn scan_codex_logs(
     (summary, fallback_val)
 }
 
+fn has_codex_account(creds: &Value) -> bool {
+    let tokens = &creds["tokens"];
+    string(&tokens["access_token"]).is_some()
+        || string(&tokens["refresh_token"]).is_some()
+        || string(&tokens["id_token"]).is_some()
+        || string(&tokens["account_id"]).is_some()
+}
+
+fn codex_account_key(dir: &Path) -> Option<String> {
+    let data = t3::read_stable_json(&dir.join("auth.json"))?;
+    if let Some(acct) = resolve_account_id(&data) {
+        return Some(format!("acct:{acct}"));
+    }
+    if let Some(tok) = data.pointer("/tokens/access_token").and_then(string) {
+        return Some(format!("tok:{tok}"));
+    }
+    has_codex_account(&data).then(|| format!("dir:{}", dir.display()))
+}
+
 pub(super) fn fetch_local_tokens_only(
     home: &Path,
     skip_accounts: &HashSet<String>,
@@ -281,10 +300,7 @@ pub(super) fn fetch_local_tokens_only(
         skip_accounts,
         aliases,
         codex_auth_dir,
-        |dir| {
-            let data = t3::read_stable_json(&dir.join("auth.json"))?;
-            string(data.pointer("/tokens/access_token")?).map(str::to_owned)
-        },
+        codex_account_key,
     );
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
@@ -357,10 +373,7 @@ pub(super) fn fetch_all(
         skip_accounts,
         aliases,
         codex_auth_dir,
-        |dir| {
-            let data = t3::read_stable_json(&dir.join("auth.json"))?;
-            string(data.pointer("/tokens/access_token")?).map(str::to_owned)
-        },
+        codex_account_key,
     );
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
@@ -453,16 +466,23 @@ fn refreshed_codex_creds(path: &Path, prev_token: &str) -> Option<(String, Optio
 fn fetch_dir(a: &Agent, codex_dir: &Path, s: &mut ProviderSnapshot) -> Result<()> {
     let auth_path = codex_dir.join("auth.json");
     let creds = t3::read_stable_json(&auth_path).unwrap_or_default();
+    let today = Local::now().date_naive();
+    let sessions_dir = codex_dir.join("sessions");
     let Some(raw_token) = string(&creds["tokens"]["access_token"]) else {
+        if has_codex_account(&creds) {
+            let (summary, _) = scan_codex_logs(&sessions_dir, today);
+            s.local_tokens = Some(summary);
+            return Err(EXPIRED);
+        }
         return Ok(());
     };
     let Some(initial_token) = balance::clean_token(raw_token) else {
+        let (summary, _) = scan_codex_logs(&sessions_dir, today);
+        s.local_tokens = Some(summary);
         return Err(EXPIRED);
     };
     let mut token = initial_token.to_owned();
     let mut account = resolve_account_id(&creds);
-    let today = Local::now().date_naive();
-    let sessions_dir = codex_dir.join("sessions");
 
     let key = s.key();
     let backoff_lock = BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
@@ -920,5 +940,66 @@ mod tests {
         .unwrap();
         assert_eq!(zero_win.bars[0].label, "5h Session");
         assert_eq!(zero_win.bars[0].window_seconds, None);
+    }
+
+    #[test]
+    fn expired_empty_access_token_keeps_codex_account_visible() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-codex-empty-tok-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let default_dir = root.join("default");
+        let second_dir = root.join("second");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        std::fs::write(
+            default_dir.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "",
+                    "account_id": "acct-primary"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            second_dir.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "tok-second",
+                    "account_id": "acct-second"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profiles = vec![t3::T3Profile {
+            id: "codex_2".into(),
+            display_name: Some("Codex 2".into()),
+            dir: second_dir,
+            is_primary: false,
+        }];
+        let targets = t3::account_targets(
+            ProviderId::Codex,
+            default_dir.clone(),
+            profiles.into_iter(),
+            &HashSet::new(),
+            &HashMap::new(),
+            codex_auth_dir,
+            codex_account_key,
+        );
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0.key(), "codex");
+        assert_eq!(targets[1].0.key(), "codex:codex_2");
+
+        let a = agent();
+        let mut s = snapshot(ProviderId::Codex);
+        assert_eq!(fetch_dir(a, &default_dir, &mut s), Err(EXPIRED));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

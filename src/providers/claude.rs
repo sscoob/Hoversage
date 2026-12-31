@@ -137,6 +137,28 @@ pub(super) fn scan_claude_logs(root: &Path, today: NaiveDate) -> TokenSummary {
     summary
 }
 
+fn has_claude_account(oauth: &Value) -> bool {
+    string(&oauth["accessToken"]).is_some()
+        || string(&oauth["refreshToken"]).is_some()
+        || string(&oauth["accountUuid"]).is_some()
+        || string(&oauth["organizationUuid"]).is_some()
+        || string(&oauth["subscriptionType"]).is_some()
+        || string(&oauth["rateLimitTier"]).is_some()
+        || string(&oauth["loginEnded"]).is_some()
+}
+
+fn claude_account_key(dir: &Path) -> Option<String> {
+    let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
+    let oauth = data.get("claudeAiOauth")?;
+    if let Some(uuid) = string(&oauth["accountUuid"]) {
+        return Some(format!("uuid:{uuid}"));
+    }
+    if let Some(tok) = string(&oauth["accessToken"]) {
+        return Some(format!("tok:{tok}"));
+    }
+    has_claude_account(oauth).then(|| format!("dir:{}", dir.display()))
+}
+
 pub(super) fn fetch_local_tokens_only(
     home: &Path,
     skip_accounts: &HashSet<String>,
@@ -155,10 +177,7 @@ pub(super) fn fetch_local_tokens_only(
         skip_accounts,
         aliases,
         claude_creds_dir,
-        |dir| {
-            let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
-            string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
-        },
+        claude_account_key,
     );
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
@@ -235,10 +254,7 @@ pub(super) fn fetch_all(
         skip_accounts,
         aliases,
         claude_creds_dir,
-        |dir| {
-            let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
-            string(data.pointer("/claudeAiOauth/accessToken")?).map(str::to_owned)
-        },
+        claude_account_key,
     );
     if targets.len() > 1 {
         if let Some((default, _)) = targets.first_mut() {
@@ -350,15 +366,22 @@ fn fetch_dir(a: &Agent, claude_dir: &Path, s: &mut ProviderSnapshot) -> Result<(
     let creds_path = claude_dir.join(".credentials.json");
     let creds = t3::read_stable_json(&creds_path).unwrap_or_default();
     let oauth = &creds["claudeAiOauth"];
+    let today = Local::now().date_naive();
+    let projects_dir = claude_dir.join("projects");
     let Some(raw_token) = string(&oauth["accessToken"]) else {
+        if has_claude_account(oauth) {
+            s.plan = parse_plan(oauth);
+            s.local_tokens = Some(scan_claude_logs(&projects_dir, today));
+            return Err(EXPIRED);
+        }
         return Ok(());
     };
     let Some(initial_token) = balance::clean_token(raw_token) else {
+        s.plan = parse_plan(oauth);
+        s.local_tokens = Some(scan_claude_logs(&projects_dir, today));
         return Err(EXPIRED);
     };
     s.plan = parse_plan(oauth);
-    let today = Local::now().date_naive();
-    let projects_dir = claude_dir.join("projects");
     // Claude Code renews its own short-lived login the next time it runs; until then the
     // last numbers still hold (nothing was used meanwhile).
     let now = Utc::now();
@@ -736,5 +759,87 @@ mod tests {
         );
         assert_eq!(counts.file.daily_tokens.len(), 1);
         assert_eq!(counts.file.daily_sessions.len(), 1);
+    }
+
+    #[test]
+    fn expired_login_ended_account_stays_visible_with_plan_and_tokens() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-claude-login-ended-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let default_dir = root.join("default");
+        let pro2_dir = root.join("pro2");
+        let proj_dir = default_dir.join("projects/demo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&pro2_dir).unwrap();
+
+        std::fs::write(
+            default_dir.join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "",
+                    "refreshToken": "",
+                    "expiresAt": 0,
+                    "subscriptionType": "pro",
+                    "rateLimitTier": "default_claude_ai",
+                    "accountUuid": "89073f9e-0000-0000-0000-000000000001",
+                    "loginEnded": "time_limit"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pro2_dir.join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-pro2",
+                    "expiresAt": (Utc::now() + chrono::Duration::hours(2)).timestamp(),
+                    "subscriptionType": "pro",
+                    "accountUuid": "20929279-0000-0000-0000-000000000002"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("session.jsonl"),
+            json!({
+                "timestamp": Utc::now().to_rfc3339(),
+                "sessionId": "s1",
+                "message": { "id": "m1", "usage": { "input_tokens": 1200, "output_tokens": 300 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profiles = vec![t3::T3Profile {
+            id: "claudeAgent_claude_pro_2".into(),
+            display_name: Some("Claude Pro 2".into()),
+            dir: pro2_dir.clone(),
+            is_primary: false,
+        }];
+        let targets = t3::account_targets(
+            ProviderId::Claude,
+            default_dir.clone(),
+            profiles.into_iter(),
+            &HashSet::new(),
+            &HashMap::new(),
+            claude_creds_dir,
+            claude_account_key,
+        );
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0.key(), "claude");
+        assert_eq!(targets[1].0.key(), "claude:claudeAgent_claude_pro_2");
+
+        let a = agent();
+        let mut s = snapshot(ProviderId::Claude);
+        let res = fetch_dir(a, &default_dir, &mut s);
+        assert_eq!(res, Err(EXPIRED));
+        assert_eq!(s.plan.as_deref(), Some("Pro"));
+        assert_eq!(s.local_tokens.map(|t| t.today_tokens), Some(1500));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

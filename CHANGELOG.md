@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-31
+
+### Fixed
+
+- **Expired / `loginEnded` Claude & Codex accounts no longer vanish** — Keyed multi-account discovery in `src/providers/claude.rs` and `src/providers/codex.rs` by stable account identity (`accountUuid` / `account_id`, falling back to token or profile metadata) instead of requiring a non-empty `accessToken`, and returned `Expired` (preserving `plan`, `last_good` unexpired bars, and local `projects/`/`sessions/` token totals) whenever `.credentials.json` or `auth.json` has an active account record whose `accessToken` was cleared (such as Claude Code's `loginEnded: "time_limit"`). Prevents default or secondary accounts from disappearing from the Dashboard, Settings, Total Tokens, and `last_good.json` when a session times out alongside another profile.
+
 ## [0.29.0] - 2026-12-28
 
 ### Security
