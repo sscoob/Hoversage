@@ -277,8 +277,11 @@ fn has_codex_account(creds: &Value) -> bool {
 
 fn codex_account_key(dir: &Path) -> Option<String> {
     let data = t3::read_stable_json(&dir.join("auth.json"))?;
-    if let Some(acct) = resolve_account_id(&data) {
-        return Some(format!("acct:{acct}"));
+    // `account_id` is a workspace/org ID shared by all members of a Team/Edu/Enterprise workspace,
+    // so only use it together with the per-user JWT identity (`chatgpt_user_id` / `sub`).
+    if let Some(user) = resolve_user_id(&data) {
+        let acct = resolve_account_id(&data).unwrap_or_default();
+        return Some(format!("seat:{user}:{acct}"));
     }
     if let Some(tok) = data.pointer("/tokens/access_token").and_then(string) {
         return Some(format!("tok:{tok}"));
@@ -421,11 +424,29 @@ fn codex_response(
     serde_json::from_slice(body).map_err(|_| (INVALID, None))
 }
 
-fn jwt_account_id(jwt: &str) -> Option<String> {
+fn jwt_claims(jwt: &str) -> Option<Value> {
     let payload = jwt.split('.').nth(1)?.trim_end_matches('=');
     let bytes = decode_base64url(payload)?;
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn jwt_account_id(jwt: &str) -> Option<String> {
+    let claims = jwt_claims(jwt)?;
     string(&claims["https://api.openai.com/auth"]["chatgpt_account_id"]).map(str::to_owned)
+}
+
+fn jwt_user_id(jwt: &str) -> Option<String> {
+    let claims = jwt_claims(jwt)?;
+    string(&claims["https://api.openai.com/auth"]["chatgpt_user_id"])
+        .or_else(|| string(&claims["sub"]))
+        .map(str::to_owned)
+}
+
+fn resolve_user_id(creds: &Value) -> Option<String> {
+    let tokens = &creds["tokens"];
+    string(&tokens["id_token"])
+        .and_then(jwt_user_id)
+        .or_else(|| string(&tokens["access_token"]).and_then(jwt_user_id))
 }
 
 fn resolve_account_id(creds: &Value) -> Option<String> {
@@ -1001,5 +1022,99 @@ mod tests {
         assert_eq!(fetch_dir(a, &default_dir, &mut s), Err(EXPIRED));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_workspace_account_id_does_not_merge_distinct_users() {
+        let root = std::env::temp_dir().join(format!(
+            "hs-codex-shared-ws-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let user_a_dir = root.join("user_a");
+        let user_b_dir = root.join("user_b");
+        std::fs::create_dir_all(&user_a_dir).unwrap();
+        std::fs::create_dir_all(&user_b_dir).unwrap();
+
+        // Two different users in the same Edu/Team workspace share `account_id`,
+        // but have distinct `chatgpt_user_id` claims in their JWTs.
+        let jwt_a = format!(
+            "eyJhbGciOiJub25lIn0.{}.sig",
+            b64url(
+                br#"{"sub":"user-a","https://api.openai.com/auth":{"chatgpt_user_id":"user-A","chatgpt_account_id":"ws-shared-edu"}}"#
+            )
+        );
+        let jwt_b = format!(
+            "eyJhbGciOiJub25lIn0.{}.sig",
+            b64url(
+                br#"{"sub":"user-b","https://api.openai.com/auth":{"chatgpt_user_id":"user-B","chatgpt_account_id":"ws-shared-edu"}}"#
+            )
+        );
+        std::fs::write(
+            user_a_dir.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "tok-a",
+                    "id_token": jwt_a,
+                    "account_id": "ws-shared-edu"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            user_b_dir.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "tok-b",
+                    "id_token": jwt_b,
+                    "account_id": "ws-shared-edu"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profiles = vec![t3::T3Profile {
+            id: "codex_2".into(),
+            display_name: Some("Codex JOSHUA".into()),
+            dir: user_b_dir,
+            is_primary: false,
+        }];
+        let targets = t3::account_targets(
+            ProviderId::Codex,
+            user_a_dir,
+            profiles.into_iter(),
+            &HashSet::new(),
+            &HashMap::new(),
+            codex_auth_dir,
+            codex_account_key,
+        );
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0.key(), "codex");
+        assert_eq!(targets[1].0.key(), "codex:codex_2");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 63) as usize] as char);
+            }
+        }
+        out
     }
 }

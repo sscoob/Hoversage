@@ -151,7 +151,8 @@ fn claude_account_key(dir: &Path) -> Option<String> {
     let data = t3::read_stable_json(&dir.join(".credentials.json"))?;
     let oauth = data.get("claudeAiOauth")?;
     if let Some(uuid) = string(&oauth["accountUuid"]) {
-        return Some(format!("uuid:{uuid}"));
+        let org = string(&oauth["organizationUuid"]).unwrap_or_default();
+        return Some(format!("uuid:{uuid}:{org}"));
     }
     if let Some(tok) = string(&oauth["accessToken"]) {
         return Some(format!("tok:{tok}"));

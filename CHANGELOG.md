@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-31
+
+### Fixed
+
+- **Shared-workspace Codex accounts no longer collapse into one card** — Keyed Codex multi-account deduplication in `src/providers/codex.rs` on `(chatgpt_user_id / sub, account_id)` instead of `account_id` alone (since `account_id` is a workspace/organization ID shared across all members of a ChatGPT Edu/Team/Enterprise workspace), and included `organizationUuid` alongside `accountUuid` in `src/providers/claude.rs` for multi-org Claude seats. Fixes distinct accounts in the same workspace (e.g., two Edu seats) being merged as aliases.
+
 ## [0.29.1] - 2026-12-31
 
 ### Fixed
