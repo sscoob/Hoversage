@@ -11,7 +11,15 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Hoversage"
 $InstallExe = Join-Path $InstallDir "hoversage.exe"
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$TargetDir = if ($env:CARGO_TARGET_DIR) {
+    if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $RepoRoot $env:CARGO_TARGET_DIR
+    }
+} else {
+    Join-Path $RepoRoot "target"
+}
 $ReleaseExe = Join-Path $TargetDir "release\hoversage.exe"
 
 if (-not $SkipBuild) {

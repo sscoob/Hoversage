@@ -7,8 +7,9 @@ use crate::shortcut;
 use crate::types::{AccountKey, ProviderSnapshot, ProviderStatus, UsageReport};
 use crate::ui::anim::ease_out_cubic;
 use crate::ui::renderer::{
-    grouped_count, D2dRenderer, HitZone, UiAction, UiState, ViewMode, FOOTER_H, HEADER_H,
-    MAX_POPUP_HEIGHT_DIP, MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP, RESIZE_BORDER_DIP,
+    card_has_collapsible_body, grouped_count, D2dRenderer, HitZone, UiAction, UiState, ViewMode,
+    FOOTER_H, HEADER_H, MAX_POPUP_HEIGHT_DIP, MIN_POPUP_HEIGHT_DIP, POPUP_WIDTH_DIP,
+    RESIZE_BORDER_DIP,
 };
 use crate::win_util::{
     clamp_window_size, copy_text, dip_point, dock_margin, dock_position, dpi_for_monitor,
@@ -1317,6 +1318,8 @@ impl AppState {
             self.kill_timer(TIMER_OPACITY_ID);
             self.opacity_timer_on = false;
         }
+        let rest = self.config.window_opacity as f32;
+        self.opacity_anim = (rest, rest, Instant::now());
         // Free GPU/Direct2D swapchain while hidden so idle RAM stays tiny
         self.discard_renderer_target();
         self.hiding = false;
@@ -1509,7 +1512,8 @@ impl AppState {
     }
 
     fn is_in_scrollbar_zone(&self, x: f32, y: f32) -> bool {
-        self.content_height > self.viewport_height + 2.0
+        self.rename.is_none()
+            && self.content_height > self.viewport_height + 2.0
             && x >= POPUP_WIDTH_DIP - 12.0
             && y >= HEADER_H
             && y <= HEADER_H + self.viewport_height
@@ -2628,6 +2632,8 @@ unsafe fn wnd_proc_inner(
                     state.kill_timer(TIMER_OPACITY_ID);
                     state.opacity_timer_on = false;
                 }
+                let rest = state.config.window_opacity as f32;
+                state.opacity_anim = (rest, rest, Instant::now());
                 state.set_anim_interval(0);
                 state.discard_renderer_target();
             } else {
@@ -3365,7 +3371,7 @@ unsafe fn wnd_proc_inner(
             state.focused_action = None;
             state.pressed_collapsed_card = None;
             let (x, y) = dip_point(hwnd, lparam);
-            if state.rename.is_none() && state.is_in_scrollbar_zone(x, y) {
+            if state.is_in_scrollbar_zone(x, y) {
                 state.dragging_scrollbar = true;
                 state.pressed_action = None;
                 let _ = SetCapture(hwnd);
@@ -3386,13 +3392,12 @@ unsafe fn wnd_proc_inner(
                 }
             } else if msg == WM_LBUTTONDBLCLK {
                 if let Some(key) = card_at(state.view, &state.card_bounds, (x, y)) {
+                    let compact = state.config.compact_mode;
                     let can_toggle = state.report.providers.iter().any(|p| {
                         p.account_key() == key
                             && !state.config.is_snapshot_hidden(p)
                             && (state.config.is_snapshot_collapsed(p)
-                                || !p.bars.is_empty()
-                                || p.note.is_some()
-                                || p.local_tokens.is_some())
+                                || card_has_collapsible_body(p, compact))
                     });
                     if can_toggle {
                         state.handle_action(UiAction::ToggleCollapseCard(key));

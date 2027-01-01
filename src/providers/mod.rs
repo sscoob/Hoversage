@@ -473,6 +473,11 @@ pub fn cached_report(
 fn fresh_or_cached(mut s: ProviderSnapshot, now: DateTime<Utc>) -> ProviderSnapshot {
     // Windows that already reset no longer show their old numbers.
     s.bars.retain(|b| b.resets_at.is_none_or(|r| r > now));
+    if s.fetched_at.with_timezone(&chrono::Local).date_naive()
+        != now.with_timezone(&chrono::Local).date_naive()
+    {
+        s.local_tokens = None;
+    }
     if now - s.fetched_at >= chrono::Duration::minutes(10) {
         s.status = ProviderStatus::Stale;
         s.note = Some(format!(
@@ -1416,5 +1421,8 @@ mod tests {
         let shown = with_last_good(err, &mut cache, now);
         assert_eq!(shown.status, ProviderStatus::Stale);
         assert!(shown.local_tokens.is_none());
+
+        let cached = fresh_or_cached(cache.remove("claude").unwrap(), now);
+        assert!(cached.local_tokens.is_none());
     }
 }

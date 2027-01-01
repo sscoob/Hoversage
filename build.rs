@@ -26,6 +26,11 @@ fn main() {
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
+        // Only the main GUI binary imports dwmapi.dll / gdi32.dll (avoid LNK4199 on perf_bench & unit test builds).
+        println!("cargo:rustc-link-arg-bin=hoversage=/IGNORE:4199");
+        for dll in ["dwmapi.dll", "gdi32.dll"] {
+            println!("cargo:rustc-link-arg-bin=hoversage=/DELAYLOAD:{dll}");
+        }
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

@@ -40,8 +40,12 @@ enum CursorAuthCache {
         user_id: String,
         fetched: Instant,
     },
+    Empty {
+        stamp: Option<CursorDbStamp>,
+    },
     Rejected {
         stamp: Option<CursorDbStamp>,
+        token: String,
         at: Instant,
     },
 }
@@ -81,9 +85,15 @@ fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, Str
             }) if *cached_stamp == stamp && fetched.elapsed() < CURSOR_AUTH_TTL => {
                 return Ok(Some((token.clone(), user_id.clone(), true)));
             }
+            Some(CursorAuthCache::Empty {
+                stamp: cached_stamp,
+            }) if *cached_stamp == stamp => {
+                return Ok(None);
+            }
             Some(CursorAuthCache::Rejected {
                 stamp: cached_stamp,
                 at,
+                ..
             }) if *cached_stamp == stamp && at.elapsed() < CURSOR_REJECT_BACKOFF => {
                 return Err(EXPIRED);
             }
@@ -96,17 +106,34 @@ fn load_cursor_auth(db: &Path, force_reload: bool) -> Result<Option<(String, Str
     )
     .ok_or("Cursor usage database unavailable")?;
     if raw_token.trim().is_empty() {
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CursorAuthCache::Empty { stamp });
         return Ok(None);
     }
     let token = balance::clean_token(&raw_token).ok_or("Invalid Cursor session")?;
     let id = user_id(token).ok_or("Invalid Cursor session")?;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CursorAuthCache::Valid {
-        stamp,
-        token: token.to_owned(),
-        user_id: id.clone(),
-        fetched: Instant::now(),
-    });
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_reload {
+            if let Some(CursorAuthCache::Rejected {
+                token: prev,
+                at,
+                stamp: cached_stamp,
+            }) = guard.as_mut()
+            {
+                if prev == token && at.elapsed() < CURSOR_REJECT_BACKOFF {
+                    // Unrelated state.vscdb/-wal writes changed the stamp, but the rejected token is unchanged.
+                    *cached_stamp = stamp;
+                    return Err(EXPIRED);
+                }
+            }
+        }
+        *guard = Some(CursorAuthCache::Valid {
+            stamp,
+            token: token.to_owned(),
+            user_id: id.clone(),
+            fetched: Instant::now(),
+        });
+    }
     Ok(Some((token.to_owned(), id, false)))
 }
 
@@ -152,6 +179,7 @@ pub(super) fn fetch(a: &Agent, s: &mut ProviderSnapshot) -> Result<()> {
             let lock = CURSOR_AUTH_CACHE.get_or_init(|| Mutex::new(None));
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(CursorAuthCache::Rejected {
                 stamp: cursor_db_stamp(&db),
+                token: token.clone(),
                 at: Instant::now(),
             });
             EXPIRED

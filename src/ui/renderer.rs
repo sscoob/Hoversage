@@ -3056,8 +3056,7 @@ impl D2dRenderer {
             let hdr_bot = hdr_top + 22.0;
             let hdr_mid = (hdr_top + hdr_bot) * 0.5;
 
-            let has_collapsible_body = !provider.bars.is_empty()
-                || card_footer_lines(provider, compact).iter().any(Option::is_some);
+            let has_collapsible_body = card_has_collapsible_body(provider, compact);
             let show_icons = state.config.show_provider_icons;
             let chev_right = inner_l + if show_icons { 22.0 } else { 14.0 };
             let chev_r = D2D_RECT_F {
@@ -5048,6 +5047,10 @@ fn card_footer_lines(p: &ProviderSnapshot, compact: bool) -> [Option<FooterLine<
         _ if p.id == ProviderId::RooCode => [tokens, note],
         _ => [tokens.or(note), None],
     }
+}
+
+pub fn card_has_collapsible_body(p: &ProviderSnapshot, compact: bool) -> bool {
+    !p.bars.is_empty() || card_footer_lines(p, compact).iter().any(Option::is_some)
 }
 
 fn expanded_card_height(p: &ProviderSnapshot, compact: bool) -> f32 {

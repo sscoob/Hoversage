@@ -648,7 +648,7 @@ impl AppConfig {
         };
         let mut guard = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending = Some((path, bytes));
-        mailbox.1.notify_one();
+        mailbox.1.notify_all();
     }
 
     /// Synchronously drain any pending async config write (called on WM_DESTROY / WM_ENDSESSION).
