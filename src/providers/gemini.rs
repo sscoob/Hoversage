@@ -249,17 +249,19 @@ fn discover_client_roots(
     roots
 }
 
+enum ClientCache {
+    Empty,
+    Found(String, String),
+    Missing(Instant),
+}
+
+static CLIENT: Mutex<ClientCache> = Mutex::new(ClientCache::Empty);
+
 /// Gemini CLI's own OAuth client, read from its installed code (needed to renew its login).
 /// Caches a found client indefinitely and backs off misses for 5 minutes so installing
 /// Gemini CLI after Hoversage starts still works without rescanning PATH every poll.
 fn client() -> Option<(String, String)> {
     const MISS_BACKOFF: Duration = Duration::from_secs(5 * 60);
-    enum ClientCache {
-        Empty,
-        Found(String, String),
-        Missing(Instant),
-    }
-    static CLIENT: Mutex<ClientCache> = Mutex::new(ClientCache::Empty);
     {
         let cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
         match &*cache {
@@ -422,6 +424,10 @@ pub(super) fn clear_backoff() {
     let mut cache = RENEWED.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(cache.as_ref(), Some(RenewCache::Valid { .. })) {
         *cache = None;
+    }
+    let mut client_cache = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*client_cache, ClientCache::Missing(_)) {
+        *client_cache = ClientCache::Empty;
     }
 }
 

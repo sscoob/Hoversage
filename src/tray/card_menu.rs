@@ -22,6 +22,8 @@ pub(super) fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
     } else {
         "Pin to Top"
     };
+    let can_collapse =
+        config.is_snapshot_collapsed(p) || card_has_collapsible_body(p, config.compact_mode);
     let collapse = if config.is_snapshot_collapsed(p) {
         "Expand Card"
     } else {
@@ -34,7 +36,10 @@ pub(super) fn card_menu(p: &ProviderSnapshot, config: &AppConfig) -> CardMenu {
             "Open Usage Dashboard",
             p.id.usage_url().map(|_| UiAction::OpenUsagePage(key)),
         ),
-        (collapse, Some(UiAction::ToggleCollapseCard(key))),
+        (
+            collapse,
+            can_collapse.then_some(UiAction::ToggleCollapseCard(key)),
+        ),
         ("Rename Account...", Some(UiAction::RenameAccount(key))),
         ("Hide Account", Some(UiAction::ToggleAccountVisibility(key))),
         ("Refresh Now", Some(UiAction::Refresh)),

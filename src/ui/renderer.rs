@@ -1750,7 +1750,6 @@ impl D2dRenderer {
                 if state.open_t < 2.4 && has_connected && !state.config.show_provider_icons {
                     ambient = true;
                 } else if state.config.ambient_motion {
-                    let now = Utc::now();
                     let visible_connected = visible.iter().any(|p| {
                         matches!(
                             p.status,
@@ -1760,48 +1759,53 @@ impl D2dRenderer {
                     let mut needs_continuous =
                         !state.config.show_provider_icons && visible_connected;
                     let mut min_wait_secs = f32::INFINITY;
-                    let cycle = 8.5f32;
-                    for (idx, p) in visible.iter().enumerate() {
-                        if state.config.is_snapshot_collapsed(p)
-                            || !card_bounds.iter().any(|(_, k)| *k == p.account_key())
-                        {
-                            continue;
-                        }
-                        for (bar_idx, bar) in p.bars.iter().enumerate() {
-                            if !bar.used_percent.is_finite() {
-                                continue;
-                            }
-                            let target_fill = match state.config.percent_display {
-                                PercentDisplay::Used => bar.used_percent as f32 / 100.0,
-                                PercentDisplay::Remaining => bar.remaining_percent() as f32 / 100.0,
-                            };
-                            let has_fill = target_fill.is_finite() && target_fill > 0.005;
-                            if bar.used_percent >= 95.0 && has_fill {
-                                needs_continuous = true;
-                                break;
-                            }
-                            if bar.used_percent >= 80.0
-                                && bar.resets_at.is_some_and(|r| {
-                                    let secs = (r - now).num_seconds();
-                                    secs > 0 && secs <= 1800
-                                })
+                    if !needs_continuous {
+                        let now = Utc::now();
+                        let cycle = 8.5f32;
+                        for (idx, p) in visible.iter().enumerate() {
+                            if state.config.is_snapshot_collapsed(p)
+                                || !card_bounds.iter().any(|(_, k)| *k == p.account_key())
                             {
-                                needs_continuous = true;
-                                break;
-                            }
-                            if !has_fill {
                                 continue;
                             }
-                            let rem = (state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
-                                .rem_euclid(cycle);
-                            if rem <= 0.92 {
-                                needs_continuous = true;
+                            for (bar_idx, bar) in p.bars.iter().enumerate() {
+                                if !bar.used_percent.is_finite() {
+                                    continue;
+                                }
+                                let target_fill = match state.config.percent_display {
+                                    PercentDisplay::Used => bar.used_percent as f32 / 100.0,
+                                    PercentDisplay::Remaining => {
+                                        bar.remaining_percent() as f32 / 100.0
+                                    }
+                                };
+                                let has_fill = target_fill.is_finite() && target_fill > 0.005;
+                                if bar.used_percent >= 95.0 && has_fill {
+                                    needs_continuous = true;
+                                    break;
+                                }
+                                if bar.used_percent >= 80.0
+                                    && bar.resets_at.is_some_and(|r| {
+                                        let secs = (r - now).num_seconds();
+                                        secs > 0 && secs <= 1800
+                                    })
+                                {
+                                    needs_continuous = true;
+                                    break;
+                                }
+                                if !has_fill {
+                                    continue;
+                                }
+                                let rem = (state.time + idx as f32 * 0.16 + bar_idx as f32 * 0.08)
+                                    .rem_euclid(cycle);
+                                if rem <= 0.92 {
+                                    needs_continuous = true;
+                                    break;
+                                }
+                                min_wait_secs = min_wait_secs.min(cycle - rem);
+                            }
+                            if needs_continuous {
                                 break;
                             }
-                            min_wait_secs = min_wait_secs.min(cycle - rem);
-                        }
-                        if needs_continuous {
-                            break;
                         }
                     }
                     if needs_continuous {
@@ -3964,6 +3968,12 @@ impl D2dRenderer {
                 {
                     let ftop = row_y + 1.0 + line as f32 * 16.0;
                     if ftop + 16.0 <= HEADER_H || ftop >= h - FOOTER_H {
+                        if matches!(footer, FooterLine::Tokens(_)) {
+                            let mut a = self.anim.borrow_mut();
+                            for i in 0..7usize {
+                                a.hover(HoverKey::AccountTrend(akey, i), false, true);
+                            }
+                        }
                         continue;
                     }
                     let mut foot_text = footer.text(state.config.token_period);

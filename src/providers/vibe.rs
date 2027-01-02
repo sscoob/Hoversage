@@ -213,10 +213,13 @@ fn parse_messages_jsonl(
     path: &Path,
     fallback_ts: Option<DateTime<Utc>>,
     modified: SystemTime,
+    days: &logs::LocalDayTable,
 ) -> Option<HashMap<NaiveDate, u64>> {
-    let default_day =
-        logs::local_date(fallback_ts.unwrap_or_else(|| DateTime::<Utc>::from(modified)));
-    let days = logs::LocalDayTable::for_today(Local::now().date_naive());
+    let default_day = days.date_for_utc_secs(
+        fallback_ts
+            .unwrap_or_else(|| DateTime::<Utc>::from(modified))
+            .timestamp(),
+    );
     let mut daily: HashMap<NaiveDate, u64> = HashMap::new();
     let ok = logs::scan_lines_from(path, 0, "okens\"", |slice| {
         let Ok(row) = serde_json::from_slice::<Value>(slice) else {
@@ -474,7 +477,7 @@ fn scan_vibe_sessions(dir: &Path, today: NaiveDate) -> TokenSummary {
                     continue;
                 }
                 let fallback_ts = read(&meta).as_ref().and_then(meta_timestamp);
-                if let Some(parsed) = parse_messages_jsonl(&messages, fallback_ts, msg_mod) {
+                    if let Some(parsed) = parse_messages_jsonl(&messages, fallback_ts, msg_mod, &days) {
                     let arc = Arc::new(parsed);
                     record_daily(messages.clone(), Some(arc.as_ref()));
                         to_store.push((

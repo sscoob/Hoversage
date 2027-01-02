@@ -3877,6 +3877,18 @@ mod tests {
         let mut account = snap_with_reset(ProviderId::Claude, None);
         account.account_id = Some("work".into());
         let key = account.account_key();
+        // Header-only card (no bars or footer) disables Collapse Card.
+        let header_only = card_menu(&account, &cfg);
+        assert_eq!(card_command(&header_only, 4), None);
+
+        // Card with a bar enables Collapse Card.
+        account.bars.push(crate::types::UsageBar {
+            window_seconds: None,
+            label: "5h Session".into(),
+            used_percent: 25.0,
+            resets_at: None,
+            detail: None,
+        });
         let items = card_menu(&account, &cfg);
         assert_eq!(items[0].0, "Pin to Top");
         assert_eq!(items[3].0, "Collapse Card");

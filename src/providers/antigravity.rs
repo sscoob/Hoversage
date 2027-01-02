@@ -308,10 +308,10 @@ fn access_with_refresh(a: &Agent, c: &Config, force_refresh: bool) -> Result<(St
     }
     let cache_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Utc::now().timestamp();
-    if !force_refresh {
+    {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         match cache.get(c) {
-            Some(OAuthCache::Valid(hit)) if hit.valid(c, now) => {
+            Some(OAuthCache::Valid(hit)) if !force_refresh && hit.valid(c, now) => {
                 return Ok((hit.access.clone(), true));
             }
             Some(OAuthCache::Rejected(at)) if at.elapsed() < OAUTH_REJECT_BACKOFF => {
@@ -921,10 +921,11 @@ fn desktop_quota(
     )
 }
 
+type AgyCacheEntry = (PathBuf, Option<PathBuf>, Instant);
+static AGY_CACHE: OnceLock<Mutex<Option<AgyCacheEntry>>> = OnceLock::new();
+
 /// Newest Antigravity CLI (`agy`), as installed by T3 Code or on PATH (cached with TTL).
 fn agy_exe(home: &Path) -> Option<std::path::PathBuf> {
-    type AgyCacheEntry = (PathBuf, Option<PathBuf>, Instant);
-    static AGY_CACHE: OnceLock<Mutex<Option<AgyCacheEntry>>> = OnceLock::new();
     let lock = AGY_CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1034,6 +1035,12 @@ pub(super) fn clear_backoff() {
         lock.lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, v| matches!(v, OAuthCache::Valid(_)));
+    }
+    if let Some(lock) = AGY_CACHE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.as_ref(), Some((_, None, _))) {
+            *guard = None;
+        }
     }
 }
 

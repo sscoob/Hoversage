@@ -63,9 +63,13 @@ fn gh_candidates(
 }
 
 #[cfg(windows)]
+type GhCacheEntry = (Option<PathBuf>, Instant);
+
+#[cfg(windows)]
+static GH_EXE: OnceLock<Mutex<Option<GhCacheEntry>>> = OnceLock::new();
+
+#[cfg(windows)]
 fn find_gh_exe() -> Option<PathBuf> {
-    type GhCacheEntry = (Option<PathBuf>, Instant);
-    static GH_EXE: OnceLock<Mutex<Option<GhCacheEntry>>> = OnceLock::new();
     let lock = GH_EXE.get_or_init(|| Mutex::new(None));
     {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,6 +117,13 @@ fn gh_cache() -> &'static Mutex<Option<GhTokenCache>> {
 
 pub(super) fn clear_backoff() {
     *gh_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(windows)]
+    if let Some(lock) = GH_EXE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.as_ref(), Some((None, _))) {
+            *guard = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
